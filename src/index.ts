@@ -15,7 +15,9 @@ import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
 import { forwardMention } from "./forwarder.ts";
 import { captureNotifyChatId } from "./notify-chat.ts";
-import { startReplyServer } from "./server.ts";
+import { SentMessageStore } from "./sent-messages.ts";
+import { startReplyServer, type BridgeHealth } from "./server.ts";
+import { createSlashHandler } from "./slash-panel.ts";
 
 function log(event: string, data: Record<string, unknown> = {}): void {
   const line = { ts: new Date().toISOString(), event, ...data };
@@ -60,14 +62,56 @@ async function main(): Promise<void> {
     }
   };
 
+  // Group/thread trigger policy, fixed at start (change .env + restart).
+  const group = {
+    policy: config.groupPolicy,
+    keywords: config.groupKeywords,
+    replyTrigger: config.replyTrigger,
+  };
+
+  // The ids of every message this bridge sends, so REPLY_TRIGGER still knows
+  // the second half of a thread after a restart.
+  const sentMessages = new SentMessageStore({ path: config.stateFile, log });
+
   // Declared before the bridge so the card callback can reach it; assigned below.
   let cards: CardService | undefined;
+
+  // One snapshot source for GET /health and `/status`, so the two never drift.
+  const connectionHealth = (): BridgeHealth => {
+    const connection = feishu.connectionHealth();
+    return {
+      feishu_connected: connection.connected,
+      feishu_connection_state: connection.state,
+      feishu_reconnect_attempts: connection.reconnect_attempts,
+    };
+  };
+
+  // `/help` and `/status`, answered by the bridge instead of Orca.
+  const handleSlashCommand = createSlashHandler({
+    health: connectionHealth,
+    notifyChatConfigured: () => Boolean(notifyChatId),
+    notifyChatId: () => notifyChatId,
+    inboxDir: config.inboxDir,
+    group,
+    log,
+  });
+  const onSlashCommand = async (
+    event: Parameters<typeof handleSlashCommand>[0],
+    actions: Parameters<typeof handleSlashCommand>[1],
+  ): Promise<boolean> => {
+    // A DM is how the owner claims the notify chat; `/help` counts as a message.
+    if (event.chatType === "p2p") captureNotifyChat(event.chatId, "p2p");
+    return handleSlashCommand(event, actions);
+  };
 
   const feishu = new FeishuBridge({
     appId: config.feishuAppId,
     appSecret: config.feishuAppSecret,
     domain: config.domain,
     inboxDir: config.inboxDir,
+    group,
+    sentMessages,
+    onSlashCommand,
     log,
     onMention: async (payload) => {
       rememberMention(payload.message_id, payload.root_id, payload.chat_id);
@@ -112,6 +156,8 @@ async function main(): Promise<void> {
     cards: {
       create: async ({ chatId, replyToMessageId }) => {
         const state = await cardService.create({ chatId, replyToMessageId });
+        // A reply to the streaming card must count as a reply to the bot.
+        sentMessages.remember(state.messageId);
         return { cardId: state.cardId, messageId: state.messageId };
       },
       update: async (cardId, text) => {
@@ -123,14 +169,7 @@ async function main(): Promise<void> {
         return { status: state.status };
       },
     },
-    health: () => {
-      const connection = feishu.connectionHealth();
-      return {
-        feishu_connected: connection.connected,
-        feishu_connection_state: connection.state,
-        feishu_reconnect_attempts: connection.reconnect_attempts,
-      };
-    },
+    health: connectionHealth,
   });
 
   log("bridge.started", {
@@ -140,6 +179,10 @@ async function main(): Promise<void> {
     notifyChatConfigured: Boolean(config.notifyChatId),
     notifyChatPending: !config.notifyChatId,
     inboxDir: config.inboxDir,
+    groupPolicy: group.policy,
+    groupKeywords: group.keywords,
+    replyTrigger: group.replyTrigger,
+    stateFile: config.stateFile,
   });
 
   try {
@@ -156,6 +199,7 @@ async function main(): Promise<void> {
     log("bridge.stopping", { signal });
     await server.close();
     await feishu.stop();
+    sentMessages.dispose();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));

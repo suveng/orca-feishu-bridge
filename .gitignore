@@ -4,6 +4,10 @@ node_modules/
 *.log
 .DS_Store
 
+# Outbound message ids remembered for REPLY_TRIGGER (no secrets, but per-bridge).
+.bridge-state.json
+.bridge-state.json.tmp
+
 # Downloads of Feishu attachments (images, files, zips), one directory per
 # message id. Local data only: never commit what a user sent.
 inbox/

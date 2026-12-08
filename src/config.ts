@@ -2,6 +2,7 @@
  * All runtime configuration comes from the environment.
  * Nothing is read from disk and no credential has a default.
  */
+import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
 
 export type FeishuDomain = "feishu" | "lark";
 
@@ -26,13 +27,41 @@ export type BridgeConfig = {
    * Defaults to `<cwd>/inbox`, overridable with BRIDGE_INBOX_DIR.
    */
   inboxDir: string;
+  /**
+   * Who may wake the automation in a group/thread: `mention` (default) needs
+   * @bot, a GROUP_KEYWORDS hit or a reply to a bot message; `open` takes every
+   * message (needs the im:message.group_msg scope). DMs always pass.
+   */
+  groupPolicy: GroupPolicy;
+  /** Keywords that trigger without @ under `mention` (comma/semicolon separated). */
+  groupKeywords: string[];
+  /** REPLY_TRIGGER: replying to a bot message continues without @. */
+  replyTrigger: boolean;
+  /**
+   * Where the outbound message ids are remembered (REPLY_TRIGGER needs them
+   * after a restart). Defaults to `.bridge-state.json` next to `.env`.
+   */
+  stateFile: string;
 };
 
 import { defaultInboxDir } from "./inbox.ts";
+import { defaultStateFilePath } from "./sent-messages.ts";
 
 const REQUIRED = ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "ORCA_WEBHOOK_URL", "BRIDGE_SECRET"] as const;
 
 const DEFAULT_PORT = 19800;
+
+const TRUTHY = new Set(["1", "true", "yes", "on", "开", "是"]);
+const FALSY = new Set(["0", "false", "no", "off", ""]);
+
+/** `REPLY_TRIGGER=on` / `1` / `true`; anything unset means off. */
+export function parseEnvFlag(value: string | undefined, key: string, fallback = false): boolean {
+  const raw = value?.trim().toLowerCase();
+  if (raw === undefined) return fallback;
+  if (TRUTHY.has(raw)) return true;
+  if (FALSY.has(raw)) return false;
+  throw new Error(`${key} must be on/off (or 1/0, true/false), got "${value}"`);
+}
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): BridgeConfig {
   const missing = REQUIRED.filter((key) => !env[key]?.trim());
@@ -59,6 +88,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const domain: FeishuDomain = env.FEISHU_DOMAIN?.trim().toLowerCase() === "lark" ? "lark" : "feishu";
 
+  // Group trigger policy: an unknown value is a config error, not a silent
+  // fallback — silently answering every group message is a security problem.
+  const rawPolicy = env.GROUP_POLICY?.trim().toLowerCase() || undefined;
+  if (rawPolicy !== undefined && !isGroupPolicy(rawPolicy)) {
+    throw new Error(`GROUP_POLICY must be mention or open, got "${env.GROUP_POLICY}"`);
+  }
+  const groupPolicy: GroupPolicy = isGroupPolicy(rawPolicy) ? rawPolicy : "mention";
+
   return {
     feishuAppId: env.FEISHU_APP_ID!.trim(),
     feishuAppSecret: env.FEISHU_APP_SECRET!.trim(),
@@ -68,5 +105,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     domain,
     notifyChatId: env.FEISHU_NOTIFY_CHAT_ID?.trim() || undefined,
     inboxDir: defaultInboxDir(env as NodeJS.ProcessEnv),
+    groupPolicy,
+    groupKeywords: parseGroupKeywords(env.GROUP_KEYWORDS),
+    replyTrigger: parseEnvFlag(env.REPLY_TRIGGER, "REPLY_TRIGGER"),
+    stateFile: defaultStateFilePath(env as NodeJS.ProcessEnv),
   };
 }

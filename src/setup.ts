@@ -23,6 +23,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
+import { parseEnvFlag } from "./config.ts";
 import { readEnvValue, upsertEnv } from "./env-file.ts";
 
 /**
@@ -160,6 +162,11 @@ export function isValidChatId(value: string | undefined): boolean {
   return /^oc_[A-Za-z0-9_-]+$/.test(chatId);
 }
 
+/** `--group-policy` values; an unknown one is rejected instead of defaulted. */
+export function isValidGroupPolicy(value: string | undefined): boolean {
+  return isGroupPolicy(value?.trim().toLowerCase());
+}
+
 export function generateBridgeSecret(): string {
   return randomBytes(32).toString("hex");
 }
@@ -168,6 +175,12 @@ export type SetupArgs = {
   orcaWebhook?: string;
   notifyChat?: string;
   port?: string;
+  /** GROUP_POLICY: mention | open. */
+  groupPolicy?: string;
+  /** GROUP_KEYWORDS: comma/semicolon separated, empty string clears it. */
+  groupKeywords?: string;
+  /** REPLY_TRIGGER: on | off. */
+  replyTrigger?: string;
   /** Create a new app even when .env already has usable credentials. */
   rescan: boolean;
   help: boolean;
@@ -193,6 +206,15 @@ export function parseArgs(argv: string[]): SetupArgs {
       case "--port":
         args.port = value();
         break;
+      case "--group-policy":
+        args.groupPolicy = value();
+        break;
+      case "--group-keywords":
+        args.groupKeywords = value();
+        break;
+      case "--reply-trigger":
+        args.replyTrigger = value();
+        break;
       case "--rescan":
         args.rescan = true;
         break;
@@ -215,6 +237,12 @@ export const USAGE = `Usage: npm run setup -- [options]
   --notify-chat <id>    where POST /notify lands (oc_…); otherwise the running
                         bridge captures it from the first DM/@mention
   --port <number>       local HTTP port (default ${DEFAULT_PORT})
+  --group-policy <p>    mention (default) = only @bot triggers in a group;
+                        open = every group/thread message (needs the sensitive
+                        im:message.group_msg scope). DMs always pass
+  --group-keywords <s>  comma-separated words that trigger without @ in a
+                        group; pass "" to clear
+  --reply-trigger <s>   on/off: replying to a bot message continues without @
   --rescan              create another app even if .env already has credentials
   -h, --help            this text`;
 
@@ -250,6 +278,10 @@ export type SetupResult = {
   notifyChatId?: string;
   /** True when the running bridge still has to capture the chat id. */
   notifyChatPending: boolean;
+  /** Effective group trigger policy written to / read from .env. */
+  groupPolicy: GroupPolicy;
+  groupKeywords: string[];
+  replyTrigger: boolean;
   updatedKeys: string[];
 };
 
@@ -331,6 +363,43 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     set("FEISHU_NOTIFY_CHAT_ID", notifyChatId);
   }
 
+  // 4b. Group trigger policy: the flags are the only reason to write these keys.
+  //     Without them the bridge uses GROUP_POLICY=mention / REPLY_TRIGGER=off
+  //     and the values already in .env (or its seeded template) stay untouched.
+  const rawPolicy = read("GROUP_POLICY")?.trim().toLowerCase();
+  let groupPolicy: GroupPolicy = isGroupPolicy(rawPolicy) ? rawPolicy : "mention";
+  if (args.groupPolicy !== undefined) {
+    if (!isValidGroupPolicy(args.groupPolicy)) {
+      throw new Error(`--group-policy must be mention or open, got "${args.groupPolicy}"`);
+    }
+    groupPolicy = args.groupPolicy.trim().toLowerCase() as GroupPolicy;
+    set("GROUP_POLICY", groupPolicy);
+  }
+
+  let groupKeywords = parseGroupKeywords(read("GROUP_KEYWORDS"));
+  if (args.groupKeywords !== undefined) {
+    groupKeywords = parseGroupKeywords(args.groupKeywords);
+    // Empty is a legitimate value here: it clears the keywords.
+    set("GROUP_KEYWORDS", groupKeywords.join(","));
+  }
+
+  let replyTrigger: boolean;
+  try {
+    replyTrigger = parseEnvFlag(read("REPLY_TRIGGER"), "REPLY_TRIGGER");
+  } catch {
+    // A junk value in .env must not block setup: treat it as off and say so.
+    notify(`REPLY_TRIGGER in .env is not on/off; treating it as off (pass --reply-trigger to rewrite it).`);
+    replyTrigger = false;
+  }
+  if (args.replyTrigger !== undefined) {
+    try {
+      replyTrigger = parseEnvFlag(args.replyTrigger, "--reply-trigger");
+    } catch {
+      throw new Error(`--reply-trigger must be on or off, got "${args.replyTrigger}"`);
+    }
+    set("REPLY_TRIGGER", replyTrigger ? "on" : "off");
+  }
+
   if (!existed && !seededFromExample && updatedKeys.length === 0) {
     throw new Error("nothing to write: no app credentials and no values given");
   }
@@ -404,6 +473,9 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     webhookMissing,
     notifyChatId,
     notifyChatPending: notifyChatId === undefined,
+    groupPolicy,
+    groupKeywords,
+    replyTrigger,
     updatedKeys,
   };
 }
@@ -485,6 +557,14 @@ async function main(): Promise<void> {
     );
   }
   console.log(`Local endpoint: http://127.0.0.1:${result.port} (/reply, /notify, /card/*, /health)`);
+  console.log(
+    `Group policy: ${result.groupPolicy}`
+      + (result.groupKeywords.length > 0 ? ` (keywords: ${result.groupKeywords.join(", ")})` : "")
+      + (result.replyTrigger ? ", reply-trigger on" : ""),
+  );
+  if (result.groupPolicy === "open") {
+    console.log("  `open` needs the sensitive im:message.group_msg scope; without it Feishu only sends @mentions.");
+  }
 
   console.log("");
   console.log("Next steps");
@@ -492,7 +572,8 @@ async function main(): Promise<void> {
   console.log("   then have an admin approve it. The bot receives nothing before that.");
   console.log("2. Events & Callbacks → Event Configuration: keep the long-connection mode and add");
   console.log("   the event im.message.receive_v1 and (for the card stop button) card.action.trigger.");
-  console.log("   Features → Bot: enable the bot capability.");
+  console.log("   Features → Bot: enable the bot capability. After the first publish the bridge also");
+  console.log("   registers /help and /status in the `/` dropdown (logged as feishu.slash_registered).");
   if (result.webhookMissing) {
     console.log(`3. The automation URL is still missing: click Copy URL on the automation card and`);
     console.log(`   run: npm run setup -- --orca-webhook '<url>'`);

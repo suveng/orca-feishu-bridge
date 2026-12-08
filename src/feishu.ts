@@ -6,10 +6,20 @@
 import * as lark from "@larksuiteoapi/node-sdk";
 import { createSdkCardKitApi, type CardKitApi } from "./card-kit.ts";
 import type { FeishuDomain } from "./config.ts";
+import {
+  decideGroupTrigger,
+  extractTriggerText,
+  mentionTargetsBot,
+  mentionsAll,
+  type GroupPolicy,
+  type GroupTriggerReason,
+} from "./group-policy.ts";
 import { buildMarkdownCardParts, buildPostMessages, chooseMessageMode } from "./markdown.ts";
 import { collectContext, errorMessage, type QuotedContext } from "./message-context.ts";
 import type { MentionPayload } from "./payload.ts";
 import { extractTextFromMsgType } from "./quoted.ts";
+import { autoSyncSlashCommands, parseSlashCommand, type SlashEvent } from "./slash-commands.ts";
+import type { SlashActions } from "./slash-panel.ts";
 
 export type { BridgeAttachment, MentionPayload } from "./payload.ts";
 
@@ -32,6 +42,22 @@ type FeishuBridgeOptions = {
    * which is how the button disappears after it was pressed.
    */
   onCardAction?: (event: CardActionEvent) => Promise<object | undefined>;
+  /**
+   * `/help`, `/status` and any future panel command. Returns true when the
+   * command was answered; false/undefined lets the text continue to Orca.
+   */
+  onSlashCommand?: (event: SlashEvent, actions: SlashActions) => Promise<boolean | void>;
+  /** Group/thread trigger policy; a DM always reaches the automation. */
+  group?: {
+    policy: GroupPolicy;
+    keywords?: string[];
+    replyTrigger?: boolean;
+  };
+  /** Persistent memory of the messages this bridge sent (REPLY_TRIGGER). */
+  sentMessages?: {
+    remember: (messageId: string | undefined) => void;
+    has: (messageId: string) => boolean;
+  };
   /** Where attachments land: `<dir>/<message_id>/<name>`. */
   inboxDir: string;
   /** Cap for `quote`, same default as the pi bridge. */
@@ -42,6 +68,8 @@ type FeishuBridgeOptions = {
 /** Feishu rejects text messages above this; longer answers are split. */
 const REPLY_CHUNK_CHARS = 6000;
 const EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000;
+/** Outbound ids kept in memory for reply-trigger detection. */
+const OUTBOUND_MEMORY = 500;
 const NAME_TTL_MS = 6 * 60 * 60 * 1000;
 const NAME_MISS_TTL_MS = 10 * 60 * 1000;
 const NAME_LOOKUP_TIMEOUT_MS = 2000;
@@ -55,6 +83,14 @@ export class FeishuBridge {
   private running = false;
   private readonly seenEvents = new Map<string, number>();
   private readonly nameCache = new Map<string, { name?: string; expires: number }>();
+  /**
+   * Messages this bridge sent in this process, newest last. The persistent
+   * store holds the same ids across restarts; this set keeps reply-trigger
+   * detection working in tests and when no state file is configured.
+   * Optional fields: a test may build the class without the constructor.
+   */
+  private outboundIds?: Set<string>;
+  private outboundOrder?: string[];
 
   constructor(options: FeishuBridgeOptions) {
     this.options = options;
@@ -79,6 +115,11 @@ export class FeishuBridge {
     // Fail fast: without the bot's open_id we cannot tell "@this bot" from
     // "@someone else", and guessing would answer every group message.
     this.botOpenId = await this.probeBotOpenId();
+
+    // Slash-command panel (the `/` menu): background, idempotent, never fatal.
+    // Without application:app_slash_command:write or before the app is
+    // published this only logs; `/help` and `/status` still work as messages.
+    autoSyncSlashCommands(this.client, { log: this.options.log });
 
     const dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }).register({
       "im.message.receive_v1": async (data: unknown) => this.handleEvent(data),
@@ -115,9 +156,22 @@ export class FeishuBridge {
         data: { msg_type: "text", content: JSON.stringify({ text: chunk }) },
       });
       lastId = res?.data?.message_id ?? lastId;
+      this.rememberOutbound(res?.data?.message_id);
       this.options.log("feishu.replied", { replyToMessageId, messageId: lastId, chars: chunk.length, mode: "text" });
     }
     return lastId;
+  }
+
+  /** Reply with one interactive card (used by `/help`, `/status`). */
+  async replyCard(replyToMessageId: string, card: object): Promise<string | undefined> {
+    const res = await this.client.im.message.reply({
+      path: { message_id: replyToMessageId },
+      data: { msg_type: "interactive", content: JSON.stringify(card) },
+    });
+    const messageId = res?.data?.message_id;
+    this.rememberOutbound(messageId);
+    this.options.log("feishu.card_sent", { replyToMessageId, messageId });
+    return messageId;
   }
 
   /**
@@ -141,6 +195,7 @@ export class FeishuBridge {
         data: message,
       });
       lastId = res?.data?.message_id ?? lastId;
+      this.rememberOutbound(res?.data?.message_id);
       this.options.log("feishu.replied", {
         replyToMessageId,
         messageId: lastId,
@@ -165,7 +220,10 @@ export class FeishuBridge {
         data: { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text: chunk }) },
       });
       const messageId = res?.data?.message_id;
-      if (messageId) messageIds.push(messageId);
+      if (messageId) {
+        messageIds.push(messageId);
+        this.rememberOutbound(messageId);
+      }
       this.options.log("feishu.sent", { chatId, messageId, chars: chunk.length });
     }
     return messageIds;
@@ -320,19 +378,61 @@ export class FeishuBridge {
     }
 
     const chatType = message.chat_type === "p2p" ? "p2p" : "group";
-    // A DM is addressed to the bot by definition; a group needs an @mention.
-    if (chatType === "group" && !this.isBotMentioned(message.mentions)) {
-      // chat_id is logged here on purpose: it is how the owner finds the id for
-      // FEISHU_NOTIFY_CHAT_ID without knowing an OpenAPI call.
-      this.options.log("feishu.ignored", {
-        reason: "not_mentioned",
+    const text = extractText(message, this.botOpenId);
+
+    // Group/thread trigger policy. A DM is addressed to the bot by definition;
+    // a group needs @bot, a keyword hit, a reply to a bot message (REPLY_TRIGGER)
+    // or GROUP_POLICY=open. Feishu reports threads as chat_type=group too, and
+    // the decision is the same there: what folds a thread is `root_id`, below.
+    if (chatType === "group") {
+      const mentioned = mentionTargetsBot(message.mentions, this.botOpenId);
+      const decision = decideGroupTrigger({
+        chatType,
+        groupPolicy: this.options.group?.policy ?? "mention",
+        mentioned,
+        mentionAllOnly: !mentioned && mentionsAll(message.mentions, message.content),
+        text: text || extractTriggerText(message.message_type, message.content),
+        keywords: this.options.group?.keywords ?? [],
+        replyTrigger: Boolean(this.options.group?.replyTrigger),
+        replyToBot: this.isReplyToBot(message),
+      });
+      if (!decision.accept) {
+        // chat_id is logged here on purpose: it is how the owner finds the id for
+        // FEISHU_NOTIFY_CHAT_ID without knowing an OpenAPI call.
+        this.logIgnored(decision.reason, message);
+        return;
+      }
+      this.options.log("feishu.group_trigger", {
         messageId: message.message_id,
         chatId: message.chat_id,
+        reason: decision.reason,
+        policy: this.options.group?.policy ?? "mention",
       });
-      return;
     }
 
-    const text = extractText(message, this.botOpenId);
+    // `/help` and `/status` belong to the bridge itself, never to Orca. An
+    // unknown `/command` returns false and is forwarded as ordinary text.
+    const slash = parseSlashCommand(text);
+    if (slash && this.options.onSlashCommand) {
+      const event: SlashEvent = {
+        name: slash.name,
+        args: slash.args,
+        messageId: message.message_id,
+        chatId: message.chat_id,
+        chatType,
+        ...(message.root_id ? { rootId: message.root_id } : {}),
+      };
+      const actions: SlashActions = {
+        replyText: (messageId, body) => this.replyText(messageId, body),
+        replyCard: (messageId, card) => this.replyCard(messageId, card),
+      };
+      const handled = await this.options.onSlashCommand(event, actions).catch((error) => {
+        this.options.log("feishu.slash_failed", { command: slash.name, error: errorMessage(error) });
+        return false;
+      });
+      if (handled) return;
+    }
+
     const senderOpenId = sender?.sender_id?.open_id ?? "unknown";
     const base = {
       chat_id: message.chat_id,
@@ -394,12 +494,45 @@ export class FeishuBridge {
     });
   }
 
-  private isBotMentioned(mentions: unknown): boolean {
-    if (!Array.isArray(mentions) || mentions.length === 0) return false;
-    return mentions.some((mention) => {
-      const id = (mention as any)?.id;
-      return id?.open_id === this.botOpenId || id?.union_id === this.botOpenId;
+  /** Companion to the group trigger: same log shape for every drop reason. */
+  private logIgnored(reason: GroupTriggerReason, message: any): void {
+    this.options.log("feishu.ignored", {
+      reason,
+      messageId: message.message_id,
+      chatId: message.chat_id,
+      rootId: message.root_id,
+      parentId: message.parent_id,
+      policy: this.options.group?.policy ?? "mention",
     });
+  }
+
+  /** parent_id/root_id points at a message this bridge sent (persisted too). */
+  private isReplyToBot(message: any): boolean {
+    const parentId = typeof message.parent_id === "string" ? message.parent_id : "";
+    const rootId = typeof message.root_id === "string" ? message.root_id : "";
+    return this.hasOutbound(parentId) || this.hasOutbound(rootId);
+  }
+
+  /** Remember a message id the Feishu API just gave us (reply/create/card). */
+  rememberOutbound(messageId: string | undefined): void {
+    if (!messageId) return;
+    this.options.sentMessages?.remember(messageId);
+    const ids = (this.outboundIds ??= new Set<string>());
+    const order = (this.outboundOrder ??= []);
+    if (ids.has(messageId)) return;
+    ids.add(messageId);
+    order.push(messageId);
+    // Same cap as the state file: reply-trigger only matters within a thread
+    // that is still alive.
+    while (order.length > OUTBOUND_MEMORY) {
+      const oldest = order.shift();
+      if (oldest) ids.delete(oldest);
+    }
+  }
+
+  private hasOutbound(messageId: string): boolean {
+    if (!messageId) return false;
+    return this.outboundIds?.has(messageId) === true || this.options.sentMessages?.has(messageId) === true;
   }
 
   private isDuplicate(messageId: string): boolean {
