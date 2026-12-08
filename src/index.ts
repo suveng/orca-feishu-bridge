@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+/**
+ * orca-feishu-bridge: Feishu @mention -> Orca webhook -> reply back in Feishu.
+ *
+ *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
+ *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
+ */
+import { loadConfig } from "./config.ts";
+import { errorMessage, FeishuBridge } from "./feishu.ts";
+import { forwardMention } from "./forwarder.ts";
+import { startReplyServer } from "./server.ts";
+
+function log(event: string, data: Record<string, unknown> = {}): void {
+  const line = { ts: new Date().toISOString(), event, ...data };
+  process.stdout.write(`${JSON.stringify(line)}\n`);
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+
+  const feishu = new FeishuBridge({
+    appId: config.feishuAppId,
+    appSecret: config.feishuAppSecret,
+    domain: config.domain,
+    log,
+    onMention: async (payload) => {
+      await forwardMention({
+        webhookUrl: config.orcaWebhookUrl,
+        secret: config.bridgeSecret,
+        payload,
+        log,
+      });
+    },
+  });
+
+  const server = await startReplyServer({
+    port: config.port,
+    secret: config.bridgeSecret,
+    log,
+    reply: async (chatId, replyToMessageId, text) => {
+      log("reply.received", { chatId, replyToMessageId, chars: text.length });
+      return feishu.replyText(replyToMessageId, text);
+    },
+  });
+
+  log("bridge.started", {
+    port: server.port,
+    domain: config.domain,
+    webhookHost: new URL(config.orcaWebhookUrl).host,
+  });
+
+  try {
+    await feishu.start();
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
+
+  let stopping = false;
+  const shutdown = async (signal: string) => {
+    if (stopping) return;
+    stopping = true;
+    log("bridge.stopping", { signal });
+    await server.close();
+    await feishu.stop();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+main().catch((error) => {
+  log("bridge.failed", { error: errorMessage(error) });
+  process.exit(1);
+});

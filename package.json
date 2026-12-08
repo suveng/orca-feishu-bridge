@@ -1,0 +1,41 @@
+{
+  "name": "orca-feishu-bridge",
+  "version": "0.1.0",
+  "description": "Feishu ↔ Orca bridge: @mention a Feishu bot, wake an Orca automation over its webhook, post the answer back in the thread",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "orca-feishu-bridge": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    ".env.example",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/suveng/orca-feishu-bridge.git"
+  },
+  "keywords": [
+    "feishu",
+    "lark",
+    "orca",
+    "bridge",
+    "webhook"
+  ],
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/index.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.74.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "typescript": "^5.9.2"
+  }
+}
