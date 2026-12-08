@@ -124,7 +124,6 @@ test("final: push last text, close streaming, repaint header, no stop button", a
 });
 
 test("final(failed) and final(stopped) repaint with their own header", async () => {
-  const { calls } = service();
   const first = service();
   await first.cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
   const failed = await first.cards.final("card-1", "boom", "failed");
@@ -133,13 +132,12 @@ test("final(failed) and final(stopped) repaint with their own header", async () 
   assert.equal(failedCard.header.title.content, "出错了");
   assert.equal(failedCard.header.template, "red");
 
-  await service();
   const second = service();
   await second.cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
   const stopped = await second.cards.final("card-1", "已中止", "stopped");
   assert.equal(stopped.status, "stopped");
   assert.equal(second.calls.find((call) => call.op === "putCard").card.header.title.content, "已停止");
-  assert.equal(calls.length, 0);
+  assert.equal(second.calls.find((call) => call.op === "putCard").card.header.template, "grey");
 });
 
 test("unknown card ids are rejected instead of silently ignored", async () => {
