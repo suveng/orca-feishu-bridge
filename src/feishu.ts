@@ -101,6 +101,36 @@ export class FeishuBridge {
     return lastId;
   }
 
+  /**
+   * Send a plain message into a chat with no thread and no @mention: the
+   * surface for Orca background wakes (PR watches, reminders, worker reports).
+   * Long text is chunked exactly like a reply.
+   */
+  async sendText(chatId: string, text: string): Promise<string[]> {
+    const chunks = splitText(text, REPLY_CHUNK_CHARS);
+    const messageIds: string[] = [];
+    for (const chunk of chunks) {
+      const res = await this.client.im.message.create({
+        params: { receive_id_type: "chat_id" },
+        data: { receive_id: chatId, msg_type: "text", content: JSON.stringify({ text: chunk }) },
+      });
+      const messageId = res?.data?.message_id;
+      if (messageId) messageIds.push(messageId);
+      this.options.log("feishu.sent", { chatId, messageId, chars: chunk.length });
+    }
+    return messageIds;
+  }
+
+  /** Snapshot for GET /health: is the long connection actually up? */
+  connectionHealth(): { connected: boolean; state: string; reconnect_attempts: number } {
+    const status = this.wsClient.getConnectionStatus();
+    return {
+      connected: this.running && status.state === "connected",
+      state: status.state,
+      reconnect_attempts: status.reconnectAttempts,
+    };
+  }
+
   private async probeBotOpenId(): Promise<string> {
     const res = (await this.client.request({
       method: "GET",
@@ -123,18 +153,32 @@ export class FeishuBridge {
     }
     // Our own replies come back as events; never forward them.
     if (sender?.sender_type === "bot" || sender?.sender_type === "app") {
-      this.options.log("feishu.ignored", { reason: "from_bot", messageId: message.message_id });
+      this.options.log("feishu.ignored", {
+        reason: "from_bot",
+        messageId: message.message_id,
+        chatId: message.chat_id,
+      });
       return;
     }
     if (this.isDuplicate(message.message_id)) {
-      this.options.log("feishu.ignored", { reason: "redelivered", messageId: message.message_id });
+      this.options.log("feishu.ignored", {
+        reason: "redelivered",
+        messageId: message.message_id,
+        chatId: message.chat_id,
+      });
       return;
     }
 
     const chatType = message.chat_type === "p2p" ? "p2p" : "group";
     // A DM is addressed to the bot by definition; a group needs an @mention.
     if (chatType === "group" && !this.isBotMentioned(message.mentions)) {
-      this.options.log("feishu.ignored", { reason: "not_mentioned", messageId: message.message_id });
+      // chat_id is logged here on purpose: it is how the owner finds the id for
+      // FEISHU_NOTIFY_CHAT_ID without knowing an OpenAPI call.
+      this.options.log("feishu.ignored", {
+        reason: "not_mentioned",
+        messageId: message.message_id,
+        chatId: message.chat_id,
+      });
       return;
     }
 
@@ -143,6 +187,7 @@ export class FeishuBridge {
       this.options.log("feishu.ignored", {
         reason: "empty_text",
         messageId: message.message_id,
+        chatId: message.chat_id,
         msgType: message.message_type,
       });
       return;

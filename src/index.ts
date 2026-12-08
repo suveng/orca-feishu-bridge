@@ -36,10 +36,24 @@ async function main(): Promise<void> {
   const server = await startReplyServer({
     port: config.port,
     secret: config.bridgeSecret,
+    notifyChatId: config.notifyChatId,
     log,
     reply: async (chatId, replyToMessageId, text) => {
       log("reply.received", { chatId, replyToMessageId, chars: text.length });
       return feishu.replyText(replyToMessageId, text);
+    },
+    // Background wakes: no thread to reply into, no @mention to wait for.
+    notify: async (chatId, text) => {
+      log("notify.received", { chatId, chars: text.length });
+      return feishu.sendText(chatId, text);
+    },
+    health: () => {
+      const connection = feishu.connectionHealth();
+      return {
+        feishu_connected: connection.connected,
+        feishu_connection_state: connection.state,
+        feishu_reconnect_attempts: connection.reconnect_attempts,
+      };
     },
   });
 
@@ -47,6 +61,7 @@ async function main(): Promise<void> {
     port: server.port,
     domain: config.domain,
     webhookHost: new URL(config.orcaWebhookUrl).host,
+    notifyChatConfigured: Boolean(config.notifyChatId),
   });
 
   try {

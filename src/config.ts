@@ -16,6 +16,11 @@ export type BridgeConfig = {
   port: number;
   /** feishu = open.feishu.cn (China), lark = open.larksuite.com (international). */
   domain: FeishuDomain;
+  /**
+   * Default chat for POST /notify (owner DM or a designated group). Optional:
+   * without it a /notify call must carry chat_id itself.
+   */
+  notifyChatId?: string;
 };
 
 const REQUIRED = ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "ORCA_WEBHOOK_URL", "BRIDGE_SECRET"] as const;
@@ -54,5 +59,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     bridgeSecret: env.BRIDGE_SECRET!.trim(),
     port,
     domain,
+    notifyChatId: env.FEISHU_NOTIFY_CHAT_ID?.trim() || undefined,
   };
 }

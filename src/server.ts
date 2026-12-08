@@ -1,6 +1,9 @@
 /**
- * Local reply endpoint: the Orca run POSTs its answer here and the bridge puts
- * it back in the Feishu thread. Bound to 127.0.0.1, bearer-authenticated.
+ * Local HTTP endpoint of the bridge. Bound to 127.0.0.1, bearer-authenticated.
+ *
+ *   POST /reply   Orca run's answer  -> into the Feishu thread it answers
+ *   POST /notify  Orca background wake -> a plain Feishu message (no @mention)
+ *   GET  /health  is the long connection up, is a notify chat configured
  */
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -8,10 +11,26 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
+/** Health snapshot the bridge provides; the Feishu parts come from the WS client. */
+export type BridgeHealth = {
+  feishu_connected: boolean;
+  /** SDK lifecycle state: idle | connecting | connected | reconnecting | failed. */
+  feishu_connection_state: string;
+  /** Consecutive reconnect attempts in the current loop. */
+  feishu_reconnect_attempts: number;
+};
+
 export type ReplyServerOptions = {
   port: number;
   secret: string;
+  /** Reply inside the thread of the message that woke the run. */
   reply: (chatId: string, replyToMessageId: string, text: string) => Promise<string | undefined>;
+  /** Send a plain text message into a chat; returns the created message ids. */
+  notify: (chatId: string, text: string) => Promise<string[]>;
+  /** Default chat for /notify bodies without chat_id (FEISHU_NOTIFY_CHAT_ID). */
+  notifyChatId?: string;
+  /** Snapshot for GET /health. */
+  health: () => BridgeHealth;
   log: (event: string, data?: Record<string, unknown>) => void;
 };
 
@@ -23,6 +42,11 @@ export type ReplyServer = {
 type ReplyRequest = {
   chat_id: string;
   reply_to_message_id: string;
+  text: string;
+};
+
+type NotifyRequest = {
+  chat_id: string;
   text: string;
 };
 
@@ -54,7 +78,15 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
   const path = (req.url ?? "/").split("?")[0];
 
   if (req.method === "GET" && path === "/health") {
-    sendJson(res, 200, { ok: true });
+    sendJson(res, 200, {
+      ok: true,
+      ...options.health(),
+      notify_chat_configured: Boolean(options.notifyChatId),
+    });
+    return;
+  }
+  if (path === "/notify") {
+    await handleNotify(req, res, options);
     return;
   }
   if (path !== "/reply") {
@@ -75,9 +107,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
   let parsed: ReplyRequest;
   try {
     const body = JSON.parse(await readBody(req));
-    parsed = validate(body);
+    parsed = validateReply(body);
   } catch (error) {
-    sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
     return;
   }
 
@@ -85,13 +117,51 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
     const messageId = await options.reply(parsed.chat_id, parsed.reply_to_message_id, parsed.text);
     sendJson(res, 200, { ok: true, message_id: messageId ?? null });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    options.log("reply.failed", { replyTo: parsed.reply_to_message_id, error: message });
-    sendJson(res, 502, { ok: false, error: message });
+    options.log("reply.failed", { replyTo: parsed.reply_to_message_id, error: errorMessage(error) });
+    sendJson(res, 502, { ok: false, error: errorMessage(error) });
   }
 }
 
-function validate(body: unknown): ReplyRequest {
+/**
+ * POST /notify: push a result into Feishu without waiting for anybody to
+ * @mention the bot. Same bearer auth as /reply, same 6000-char chunking.
+ */
+async function handleNotify(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ReplyServerOptions,
+): Promise<void> {
+  if (req.method !== "POST") {
+    res.setHeader("allow", "POST");
+    sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+    return;
+  }
+  if (!isAuthorized(req, options.secret)) {
+    options.log("notify.unauthorized", { remote: req.socket.remoteAddress });
+    sendJson(res, 401, { ok: false, error: "unauthorized" });
+    return;
+  }
+
+  let parsed: NotifyRequest;
+  try {
+    const body = JSON.parse(await readBody(req));
+    parsed = validateNotify(body, options.notifyChatId);
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
+    return;
+  }
+
+  try {
+    const messageIds = await options.notify(parsed.chat_id, parsed.text);
+    options.log("notify.sent", { chatId: parsed.chat_id, chars: parsed.text.length, messages: messageIds.length });
+    sendJson(res, 200, { ok: true, chat_id: parsed.chat_id, message_ids: messageIds });
+  } catch (error) {
+    options.log("notify.failed", { chatId: parsed.chat_id, error: errorMessage(error) });
+    sendJson(res, 502, { ok: false, error: errorMessage(error) });
+  }
+}
+
+function validateReply(body: unknown): ReplyRequest {
   if (!body || typeof body !== "object") throw new Error("body must be a JSON object");
   const { chat_id, reply_to_message_id, text } = body as Record<string, unknown>;
   if (typeof chat_id !== "string" || !chat_id.trim()) throw new Error("chat_id is required");
@@ -104,6 +174,23 @@ function validate(body: unknown): ReplyRequest {
     reply_to_message_id: reply_to_message_id.trim(),
     text,
   };
+}
+
+function validateNotify(body: unknown, defaultChatId: string | undefined): NotifyRequest {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("body must be a JSON object");
+  }
+  const { chat_id, text } = body as Record<string, unknown>;
+  if (typeof text !== "string" || !text.trim()) throw new Error("text is required");
+  if (chat_id !== undefined && chat_id !== null && typeof chat_id !== "string") {
+    throw new Error("chat_id must be a string");
+  }
+  const chatId =
+    typeof chat_id === "string" && chat_id.trim() ? chat_id.trim() : defaultChatId?.trim() || undefined;
+  if (!chatId) {
+    throw new Error("chat_id is required: no chat_id in the body and FEISHU_NOTIFY_CHAT_ID is not set");
+  }
+  return { chat_id: chatId, text };
 }
 
 function isAuthorized(req: IncomingMessage, secret: string): boolean {
@@ -129,6 +216,10 @@ async function readBody(req: IncomingMessage): Promise<string> {
     chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString("utf8");
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
