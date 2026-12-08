@@ -18,7 +18,7 @@ Feishu chat   ◄──im.v1.message.create── this bridge ◄──POST /not
   endpoint (`/reply`, `/notify`, `/health`).
 - No credentials in the repo: everything comes from env (`.env` is gitignored).
 
-## 1. Create the Feishu app (QR, one command)
+## 1. One command: app + config, no file editing
 
 Use a **new, separate app** for this bridge. The Feishu long connection lets
 several clients connect with the same app id, and the platform then splits
@@ -32,21 +32,44 @@ npm install
 npm run setup        # = node src/setup.ts
 ```
 
-`npm run setup` prints a QR code in the terminal (and the URL behind it):
+That single command walks the whole connection setup. In order:
 
-1. Scan it with Feishu/Lark (mobile app → **+** → scan), or open the URL on a
-   machine where you are logged in.
-2. The confirm page shows the app the platform will create **plus** the extra
-   permissions this bridge asks for. Approve them:
+1. **QR scan creates the app.** The QR (and the URL behind it) is printed in the
+   terminal; scan it with Feishu/Lark (mobile app → **+** → scan) or open the URL
+   where you are logged in. On the confirm page approve the extra permissions:
    - `application:app_slash_command:write` — slash-command panel registration.
    - `im:message.group_msg` — **sensitive**: all messages in a group, not only
-     the ones that @mention the bot. Feishu needs an admin to approve this on
-     that page.
-3. When the app exists, the credentials are written into `.env`:
-   `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, `FEISHU_DOMAIN` (feishu vs lark comes
-   from the tenant the platform reports). Nothing else in `.env` is touched —
-   `BRIDGE_SECRET`, `PORT`, `ORCA_WEBHOOK_URL` and `FEISHU_NOTIFY_CHAT_ID` keep
-   their values (a missing `.env` is seeded from `.env.example`, mode `0600`).
+     the ones that @mention the bot; Feishu needs an admin's approval there.
+
+   `FEISHU_APP_ID`, `FEISHU_APP_SECRET` and `FEISHU_DOMAIN` (feishu vs lark comes
+   from the tenant the platform reports) are written into `.env`.
+2. **`BRIDGE_SECRET` is generated** (64 hex chars) if it is missing or still a
+   placeholder, and **`PORT` is defaulted** to `19800` if missing/invalid.
+3. **The Orca automation command is printed** with the secret read from `.env`
+   (`set -a; . ./.env; set +a` — it is never echoed or pasted). If the automation
+   does not exist yet, run that command now.
+4. **It asks for the automation URL.** In Orca open the automation card and click
+   **Copy URL**, then paste it. The value is validated as an `http(s)` URL before
+   it is written; a wrong paste is refused and asked again.
+5. **`FEISHU_NOTIFY_CHAT_ID` stays empty on purpose.** The chat id does not exist
+   until the bot has seen a message, so the bridge captures it from the first DM
+   or @mention, logs `bridge.notify_chat_captured`, and writes it back into `.env`
+   — from then on `POST /notify` without a `chat_id` lands in that same chat.
+
+So the human does exactly two things: scan a QR code and paste one URL. `.env`
+is written by setup, not by hand.
+
+Setup is re-runnable and idempotent: it reuses the app already in `.env` (no
+second app, no second scan), keeps every value that is already valid, and only
+fills what is missing. Flags for the non-interactive cases:
+
+| Flag | Effect |
+| --- | --- |
+| `--orca-webhook <url>` | write this automation URL instead of asking |
+| `--notify-chat <oc_…>` | pin the notify chat instead of waiting for the first message |
+| `--port <number>` | local HTTP port (default `19800`) |
+| `--rescan` | create another app even though `.env` already has credentials |
+| `-h`, `--help` | usage |
 
 If the tenant refuses the extra permissions (sensitive scope not approved, or
 the platform has not enabled the additive-scope gray-scale), setup says so and
@@ -54,8 +77,10 @@ the platform has not enabled the additive-scope gray-scale), setup says so and
 still gets created. You can add 「获取群组中所有消息」 later in the developer
 console (权限管理) and publish a new version.
 
-What the QR flow cannot do for you — finish these in the developer console
-(`npm run setup` prints the same list):
+### What only a human can do in the Feishu console
+
+Not file editing, but not automatable either (`npm run setup` prints the same
+list, and the QR flow cannot finish them):
 
 1. **Version Management → Create version → Publish**, then have an admin
    approve it. The bot does nothing until the version is published.
@@ -64,13 +89,13 @@ What the QR flow cannot do for you — finish these in the developer console
 3. **Add features → Bot**: enable the bot capability (the QR template usually
    does this; check it).
 4. Add the bot to a group (group settings → Bots → Add bot) or open a DM with
-   it.
+   it — that first message is what the bridge captures as the notify chat.
 
 <details>
 <summary>Prefer to create the app by hand?</summary>
 
 Open <https://open.feishu.cn/app> (or <https://open.larksuite.com/app> for
-Lark) → **Create custom app**, then add the same scopes:
+Lark) → **Create custom app**, add the same scopes:
 
 - `im:message.receive_v1` (receive messages, the event subscription scope)
 - `im:message` + `im:message:send_as_bot` (reply as the bot)
@@ -79,41 +104,42 @@ Lark) → **Create custom app**, then add the same scopes:
   display name in the payload. Without it the bridge falls back to the
   sender's `open_id`.
 
-Then do the four console steps above and fill `FEISHU_APP_ID` /
-`FEISHU_APP_SECRET` in `.env` yourself.
+Do the console steps above, then run `npm run setup`: it sees the app id/secret
+already in `.env` (paste them there once) and skips the scan, still generating
+the secret, the port and asking for the automation URL.
 </details>
 
-## 2. Configure the bridge
+## 2. What setup wrote into `.env`
 
-```sh
-cp .env.example .env      # skip if `npm run setup` already wrote it
-```
+Reference only — setup maintains this file:
 
 | Variable | Meaning |
 | --- | --- |
-| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | Credentials of the **new** app; `npm run setup` fills them |
-| `FEISHU_DOMAIN` | `feishu` (default, open.feishu.cn) or `lark` (open.larksuite.com); setup fills it |
-| `ORCA_WEBHOOK_URL` | The automation's webhook URL (Orca UI → **Copy URL** on the automation card; no CLI prints it) |
-| `BRIDGE_SECRET` | Long random string; sent to Orca as `X-Bridge-Secret`, required as bearer on `/reply` and `/notify` |
+| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | Credentials of the **new** app (from the QR scan) |
+| `FEISHU_DOMAIN` | `feishu` (default, open.feishu.cn) or `lark` (open.larksuite.com) |
+| `ORCA_WEBHOOK_URL` | The automation's webhook URL (automation card → **Copy URL**) |
+| `BRIDGE_SECRET` | Generated by setup if missing; sent to Orca as `X-Bridge-Secret`, required as bearer on `/reply` and `/notify` |
 | `PORT` | Local HTTP port, default `19800`, bound to `127.0.0.1` |
-| `FEISHU_NOTIFY_CHAT_ID` | **Optional.** Where `POST /notify` lands when the body has no `chat_id`: an owner DM or a designated group (`oc_...`) |
+| `FEISHU_NOTIFY_CHAT_ID` | Where `POST /notify` lands when the body has no `chat_id`; empty until the first DM/@mention is captured, override with `npm run setup -- --notify-chat oc_…` |
+| `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory |
 
-Generate the secret with `openssl rand -hex 32`.
+A `.env` that does not exist yet is seeded from `.env.example` and created with
+mode `0600`. Placeholder values (`cli_xxx…`, `change-me…`, `<…>`) are treated as
+unset, so an `.env.example` copy can never leak a fake secret into Orca.
 
-### Getting `FEISHU_NOTIFY_CHAT_ID`
+### How `FEISHU_NOTIFY_CHAT_ID` fills itself
 
-The chat id is not shown in the Feishu client; take it from the bridge's own
-log. Start the bridge, then in the chat you want notifications in either DM the
-bot or @mention it once:
+Start the bridge, then DM the bot (or @mention it in the group you want
+notifications in). The bridge logs:
 
+```json
+{"ts":"…","event":"bridge.notify_chat_captured","chatId":"oc_…","chatType":"p2p","persisted":true,"note":"saved to .env; POST /notify without chat_id now lands here"}
 ```
-{"ts":"…","event":"feishu.mention","messageId":"om_…","chatId":"oc_…",…}
-```
 
-Copy `chatId` into `.env`. A group's id also shows up as
-`feishu.ignored not_mentioned` with `chatId`, so a plain (non-@) message in the
-group is enough once the bot is a member. DM the bot → the DM's
-`chatId` is the "owner DM"; a group → that group gets the notifications.
+and writes the id into `.env`, so the next start already knows it. A DM gives
+you the owner DM; an @mention gives you that group. `persisted:false` means the
+env came from the process environment instead of a file — set
+`FEISHU_NOTIFY_CHAT_ID` (or `BRIDGE_ENV_FILE`) yourself in that case.
 
 ## 3. What the bridge sends to Orca
 
@@ -141,24 +167,32 @@ events are filtered by message id.
 
 ## 4. Create the Orca automation
 
-The automation owns the webhook, so create it first, then copy its URL into
-`.env`. It only starts when the header matches the shared secret, and it folds
-same-thread calls by `body.root_id`:
+The automation owns the webhook: `npm run setup` asks for its URL, so if it does
+not exist yet, create it during setup (the command is printed right before the
+URL prompt) or run `npm run setup` again afterwards. It only starts when the
+header matches the shared secret, and it folds same-thread calls by
+`body.root_id`. The secret is read from `.env`, so it never has to be pasted:
 
 ```sh
+set -a; . ./.env; set +a
+
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on 'webhook.call where="headers.x-bridge-secret = <BRIDGE_SECRET>" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text' \
+  --on "webhook.call where=\"headers.x-bridge-secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text" \
   --prompt '<see the prompt template below>'
 ```
+
+Then click **Copy URL** on the new automation card; that is the URL setup asks
+for (`npm run setup -- --orca-webhook '<url>'` if you already left setup).
 
 Notes:
 
 - Replace `<your-bot>` with the bot that should do the work (`orca bot list`).
   `--on` replaces `--trigger`; this automation has no schedule.
-- `where="headers.x-bridge-secret = <secret>"` is the auth filter. Keep
-  `--on` in single quotes: the value contains spaces.
+- `where="headers.x-bridge-secret = $BRIDGE_SECRET"` is the auth filter (the
+  printed command reads the secret from `.env`). Keep the `--on` value in double
+  quotes inside the shell: it contains spaces.
 - `subject-from=body.root_id` is what folds a thread into one run.
 - `pick=` keeps the prompt small; every entry is a full path (`body.chat_id`,
   not `chat_id` — Orca rejects bare keys as not-a-path). The full body is also
@@ -203,10 +237,11 @@ Keep the answer in the language the person used.
 ## 5. Run it
 
 ```sh
-npm start            # node --env-file-if-exists=.env src/index.ts
-npm run dev          # same, with --watch
-npm run check        # tsc --noEmit
-npm test             # endpoint + .env-writing tests, no Feishu app needed
+npm start               # node --env-file-if-exists=.env src/index.ts
+npm run dev             # same, with --watch
+npm run setup -- --help # setup flags
+npm run check           # tsc --noEmit
+npm test                # endpoint + setup tests, no Feishu app needed
 ```
 
 The bridge listens on `127.0.0.1:$PORT` and holds one Feishu long connection.
@@ -250,7 +285,8 @@ curl -sS -X POST http://127.0.0.1:19800/notify \
 
 - `text` (required): sent as Feishu plain text; longer than ~6000 characters is
   split into several messages, same chunking as `/reply`.
-- `chat_id` (optional): target chat. Defaults to `FEISHU_NOTIFY_CHAT_ID`; with
+- `chat_id` (optional): target chat. Defaults to `FEISHU_NOTIFY_CHAT_ID`, which
+  setup leaves empty until the bridge captures it from the first DM/@mention; with
   neither you get `400 … FEISHU_NOTIFY_CHAT_ID is not set`.
 - Returns the created message ids so a caller can log what it delivered.
 - Errors: `400` bad body / no target chat, `401` bad secret, `502` Feishu
@@ -265,7 +301,8 @@ curl -sS http://127.0.0.1:19800/health
 
 `feishu_connected` turns `false` when the long connection drops
 (`feishu_connection_state` is then `connecting`/`reconnecting`/`failed`).
-`notify_chat_configured` mirrors `FEISHU_NOTIFY_CHAT_ID`. Useful as the
+`notify_chat_configured` mirrors `FEISHU_NOTIFY_CHAT_ID` (it flips to `true` the
+moment the first DM/@mention is captured, no restart needed). Useful as the
 pre-flight check of a notification automation: no point posting if the bridge
 cannot deliver.
 
@@ -273,8 +310,9 @@ cannot deliver.
 
 A wake (PR watch, reminder, scheduled run, worker report) has no incoming
 @mention, so there is no thread to reply into — send it to `/notify` instead.
-The target is `FEISHU_NOTIFY_CHAT_ID` (owner DM or a dedicated group), so one
-group can hold both bridges' background noise and human conversations.
+The target is `FEISHU_NOTIFY_CHAT_ID` — the owner DM, or the group where you first
+@mentioned the bot (captured automatically) — so one chat can hold both bridges'
+background noise and human conversations.
 
 Curl an automation prompt should use — it reads the secret from `.env` and
 never prints it:
@@ -308,11 +346,13 @@ Notes for the automation prompt:
 
 ## End-to-end test
 
-1. `npm start` → log line `bridge.started` (with `notifyChatConfigured`), then
-   `feishu.connected`.
-2. Create the automation (step 4), put its URL in `.env`, restart the bridge.
+1. `npm run setup` → QR scan, generated secret, pasted automation URL; `.env` is
+   complete without any hand-editing.
+2. `npm start` → log line `bridge.started` (with `notifyChatConfigured`,
+   `notifyChatPending:true` on a fresh install), then `feishu.connected`.
 3. In a group with the bot, send `@<bot> 1+1 等于几` → bridge logs
-   `feishu.mention` + `orca.forwarded` (HTTP 200) → Orca run appears in the
+   `bridge.notify_chat_captured` (first message: this group is now the notify
+   chat), `feishu.mention`, `orca.forwarded` (HTTP 200) → Orca run appears in the
    automation's run history.
 4. The run POSTs `/reply` → bridge logs `reply.received` then `feishu.replied`,
    and the answer shows up in the Feishu thread under your message.
@@ -337,7 +377,9 @@ Notes for the automation prompt:
 | Events arrive in only one of two bridges | same Feishu app id used by both; long connections split events |
 | `feishu.forward_failed ... 404/401` | webhook URL wrong/rotated, or `X-Bridge-Secret` does not match the `--on` rule |
 | `502` on `/reply` | Feishu refused the reply: check `im:message:send_as_bot`, and that the bot is still in the chat |
-| `400 … FEISHU_NOTIFY_CHAT_ID is not set` | set it in `.env`, or pass `chat_id` in the `/notify` body |
+| `400 … FEISHU_NOTIFY_CHAT_ID is not set` | nobody has messaged the bot yet (the bridge captures the first DM/@mention), or pass `chat_id` in the `/notify` body |
+| `bridge.notify_chat_captured … "persisted":false` | env came from the process, not from a file: set `FEISHU_NOTIFY_CHAT_ID` or point `BRIDGE_ENV_FILE` at the `.env` |
+| Setup asked for a URL and there was no automation yet | it wrote everything else; create the automation, then `npm run setup -- --orca-webhook '<url>'` (no second scan) |
 | `502` on `/notify` | bot not in that chat, or the version with `im:message:send_as_bot` was never published |
 | `/health` says `feishu_connected:false` | long connection down (network, or another client stole the events); check `feishu_connection_state` |
 

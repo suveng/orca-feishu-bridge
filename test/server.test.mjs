@@ -20,7 +20,7 @@ before(async () => {
   server = await startReplyServer({
     port: 0,
     secret: SECRET,
-    notifyChatId: DEFAULT_CHAT,
+    notifyChatId: () => DEFAULT_CHAT,
     reply: async (chatId, replyToMessageId, text) => {
       replied.push({ chatId, replyToMessageId, text });
       return "om_reply";

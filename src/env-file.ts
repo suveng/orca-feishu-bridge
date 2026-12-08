@@ -6,6 +6,7 @@
  * blank lines) must survive untouched. So instead of rewriting the file from a
  * template, replace the lines of the keys we set and append the rest.
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 /** `KEY=value` / `export KEY=value` at the start of a line. */
 const KEY_LINE = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
@@ -74,4 +75,19 @@ export function readEnvValue(text: string, key: string): string | undefined {
       .replace(/^"(.*)"$/, "$1");
   }
   return found;
+}
+
+/**
+ * Read-modify-write one `.env`. Used by the running bridge to persist the chat
+ * id it captured, and by setup for the values it owns. Returns `undefined` when
+ * the file does not exist (env came from the process, not from a file).
+ */
+export function updateEnvFile(
+  envPath: string,
+  updates: Record<string, string>,
+): EnvUpsertResult | undefined {
+  if (!existsSync(envPath)) return undefined;
+  const result = upsertEnv(readFileSync(envPath, "utf8"), updates);
+  writeFileSync(envPath, result.text);
+  return result;
 }

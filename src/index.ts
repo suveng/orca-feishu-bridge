@@ -4,10 +4,13 @@
  *
  *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
+ *   Orca wake  --(POST /notify)-->  this process  --(im.message.create)-->  Feishu chat
  */
+import { resolve } from "node:path";
 import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
 import { forwardMention } from "./forwarder.ts";
+import { captureNotifyChatId } from "./notify-chat.ts";
 import { startReplyServer } from "./server.ts";
 
 function log(event: string, data: Record<string, unknown> = {}): void {
@@ -15,8 +18,27 @@ function log(event: string, data: Record<string, unknown> = {}): void {
   process.stdout.write(`${JSON.stringify(line)}\n`);
 }
 
+/**
+ * Where the bridge may persist the chat id it captured. `npm start` loads `.env`
+ * from the working directory, so that is the file to update; BRIDGE_ENV_FILE
+ * overrides it for other layouts.
+ */
+function envFilePath(): string {
+  return process.env.BRIDGE_ENV_FILE?.trim() || resolve(process.cwd(), ".env");
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
+
+  // Captured at runtime when FEISHU_NOTIFY_CHAT_ID is unset: the owner should not
+  // have to hunt for a chat id, so the first DM/@mention becomes the notify target.
+  let notifyChatId = config.notifyChatId;
+  const captureNotifyChat = (chatId: string, chatType: "group" | "p2p"): void => {
+    if (notifyChatId || !chatId) return;
+    // Point /notify at this chat immediately, then try to remember it on disk.
+    notifyChatId = chatId;
+    captureNotifyChatId({ envPath: envFilePath(), chatId, chatType, log });
+  };
 
   const feishu = new FeishuBridge({
     appId: config.feishuAppId,
@@ -24,6 +46,7 @@ async function main(): Promise<void> {
     domain: config.domain,
     log,
     onMention: async (payload) => {
+      captureNotifyChat(payload.chat_id, payload.chat_type);
       await forwardMention({
         webhookUrl: config.orcaWebhookUrl,
         secret: config.bridgeSecret,
@@ -36,7 +59,7 @@ async function main(): Promise<void> {
   const server = await startReplyServer({
     port: config.port,
     secret: config.bridgeSecret,
-    notifyChatId: config.notifyChatId,
+    notifyChatId: () => notifyChatId,
     log,
     reply: async (chatId, replyToMessageId, text) => {
       log("reply.received", { chatId, replyToMessageId, chars: text.length });
@@ -62,6 +85,7 @@ async function main(): Promise<void> {
     domain: config.domain,
     webhookHost: new URL(config.orcaWebhookUrl).host,
     notifyChatConfigured: Boolean(config.notifyChatId),
+    notifyChatPending: !config.notifyChatId,
   });
 
   try {

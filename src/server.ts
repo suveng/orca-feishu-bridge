@@ -27,8 +27,12 @@ export type ReplyServerOptions = {
   reply: (chatId: string, replyToMessageId: string, text: string) => Promise<string | undefined>;
   /** Send a plain text message into a chat; returns the created message ids. */
   notify: (chatId: string, text: string) => Promise<string[]>;
-  /** Default chat for /notify bodies without chat_id (FEISHU_NOTIFY_CHAT_ID). */
-  notifyChatId?: string;
+  /**
+   * Default chat for /notify bodies without chat_id. Read per request: the
+   * bridge captures it from the first DM/@mention and starts using it without a
+   * restart, so this is a getter rather than a value.
+   */
+  notifyChatId?: () => string | undefined;
   /** Snapshot for GET /health. */
   health: () => BridgeHealth;
   log: (event: string, data?: Record<string, unknown>) => void;
@@ -81,7 +85,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
     sendJson(res, 200, {
       ok: true,
       ...options.health(),
-      notify_chat_configured: Boolean(options.notifyChatId),
+      notify_chat_configured: Boolean(options.notifyChatId?.()),
     });
     return;
   }
@@ -145,7 +149,7 @@ async function handleNotify(
   let parsed: NotifyRequest;
   try {
     const body = JSON.parse(await readBody(req));
-    parsed = validateNotify(body, options.notifyChatId);
+    parsed = validateNotify(body, options.notifyChatId?.());
   } catch (error) {
     sendJson(res, 400, { ok: false, error: errorMessage(error) });
     return;
