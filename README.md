@@ -94,7 +94,7 @@ same-thread calls by `body.root_id`:
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on 'webhook.call where="headers.x-bridge-secret = <BRIDGE_SECRET>" subject-from=body.root_id pick=chat_id,message_id,root_id,sender_name,text' \
+  --on 'webhook.call where="headers.x-bridge-secret = <BRIDGE_SECRET>" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text' \
   --prompt '<see the prompt template below>'
 ```
 
@@ -105,8 +105,9 @@ Notes:
 - `where="headers.x-bridge-secret = <secret>"` is the auth filter. Keep
   `--on` in single quotes: the value contains spaces.
 - `subject-from=body.root_id` is what folds a thread into one run.
-- `pick=` keeps the prompt small; the full body is also saved as a file in the
-  bot's folder (`orca webhooks calls` lists calls).
+- `pick=` keeps the prompt small; every entry is a full path (`body.chat_id`,
+  not `chat_id` — Orca rejects bare keys as not-a-path). The full body is also
+  saved as a file in the bot's folder (`orca webhooks calls` lists calls).
 - To rotate the secret, edit the automation's `--on` rule and `BRIDGE_SECRET`
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
