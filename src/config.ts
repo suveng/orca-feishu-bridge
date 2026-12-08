@@ -21,7 +21,14 @@ export type BridgeConfig = {
    * without it a /notify call must carry chat_id itself.
    */
   notifyChatId?: string;
+  /**
+   * Attachment landing zone: `<inboxDir>/<message_id>/<name>`.
+   * Defaults to `<cwd>/inbox`, overridable with BRIDGE_INBOX_DIR.
+   */
+  inboxDir: string;
 };
+
+import { defaultInboxDir } from "./inbox.ts";
 
 const REQUIRED = ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "ORCA_WEBHOOK_URL", "BRIDGE_SECRET"] as const;
 
@@ -60,5 +67,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     port,
     domain,
     notifyChatId: env.FEISHU_NOTIFY_CHAT_ID?.trim() || undefined,
+    inboxDir: defaultInboxDir(env as NodeJS.ProcessEnv),
   };
 }

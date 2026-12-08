@@ -1,13 +1,21 @@
 /**
  * Local HTTP endpoint of the bridge. Bound to 127.0.0.1, bearer-authenticated.
  *
- *   POST /reply   Orca run's answer  -> into the Feishu thread it answers
- *   POST /notify  Orca background wake -> a plain Feishu message (no @mention)
- *   GET  /health  is the long connection up, is a notify chat configured
+ *   POST /reply        Orca run's answer -> into the Feishu thread it answers
+ *   POST /notify       Orca background wake -> a plain Feishu message (no @mention)
+ *   POST /card/create  start the "正在回复…" CardKit card in the thread
+ *   POST /card/update  stream the growing answer into that card
+ *   POST /card/final   finish it: done | failed | stopped
+ *   GET  /health       is the long connection up, is a notify chat configured
+ *
+ * /reply stays the simple path (one POST, one rendered answer); the /card/*
+ * trio is what an automation calls while it works, to show progress.
  */
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { CardFinalStatus } from "./card.ts";
+import { CardNotFoundError } from "./card-kit.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -20,6 +28,13 @@ export type BridgeHealth = {
   feishu_reconnect_attempts: number;
 };
 
+/** The card operations the endpoint exposes; CardService implements it. */
+export type CardApi = {
+  create: (input: { chatId: string; replyToMessageId: string }) => Promise<{ cardId: string; messageId?: string }>;
+  update: (cardId: string, text: string) => Promise<{ chars: number; pushed: boolean }>;
+  final: (cardId: string, text: string | undefined, status: CardFinalStatus) => Promise<{ status: string }>;
+};
+
 export type ReplyServerOptions = {
   port: number;
   secret: string;
@@ -27,6 +42,8 @@ export type ReplyServerOptions = {
   reply: (chatId: string, replyToMessageId: string, text: string) => Promise<string | undefined>;
   /** Send a plain text message into a chat; returns the created message ids. */
   notify: (chatId: string, text: string) => Promise<string[]>;
+  /** CardKit endpoints; omitted only in tests that do not exercise them. */
+  cards?: CardApi;
   /**
    * Default chat for /notify bodies without chat_id. Read per request: the
    * bridge captures it from the first DM/@mention and starts using it without a
@@ -53,6 +70,12 @@ type NotifyRequest = {
   chat_id: string;
   text: string;
 };
+
+type CardCreateRequest = { chat_id: string; reply_to_message_id: string };
+type CardUpdateRequest = { card_id: string; text: string };
+type CardFinalRequest = { card_id: string; text?: string; status: CardFinalStatus };
+
+const FINAL_STATUSES: readonly string[] = ["done", "failed", "stopped"];
 
 export async function startReplyServer(options: ReplyServerOptions): Promise<ReplyServer> {
   const handler = (req: IncomingMessage, res: ServerResponse) => void handle(req, res, options);
@@ -89,24 +112,28 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
     });
     return;
   }
-  if (path === "/notify") {
-    await handleNotify(req, res, options);
-    return;
+  switch (path) {
+    case "/notify":
+      await handleNotify(req, res, options);
+      return;
+    case "/card/create":
+      await handleCardCreate(req, res, options);
+      return;
+    case "/card/update":
+      await handleCardUpdate(req, res, options);
+      return;
+    case "/card/final":
+      await handleCardFinal(req, res, options);
+      return;
+    case "/reply":
+      break;
+    default:
+      sendJson(res, 404, { ok: false, error: "not_found" });
+      return;
   }
-  if (path !== "/reply") {
-    sendJson(res, 404, { ok: false, error: "not_found" });
-    return;
-  }
-  if (req.method !== "POST") {
-    res.setHeader("allow", "POST");
-    sendJson(res, 405, { ok: false, error: "method_not_allowed" });
-    return;
-  }
-  if (!isAuthorized(req, options.secret)) {
-    options.log("reply.unauthorized", { remote: req.socket.remoteAddress });
-    sendJson(res, 401, { ok: false, error: "unauthorized" });
-    return;
-  }
+
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "reply")) return;
 
   let parsed: ReplyRequest;
   try {
@@ -135,16 +162,8 @@ async function handleNotify(
   res: ServerResponse,
   options: ReplyServerOptions,
 ): Promise<void> {
-  if (req.method !== "POST") {
-    res.setHeader("allow", "POST");
-    sendJson(res, 405, { ok: false, error: "method_not_allowed" });
-    return;
-  }
-  if (!isAuthorized(req, options.secret)) {
-    options.log("notify.unauthorized", { remote: req.socket.remoteAddress });
-    sendJson(res, 401, { ok: false, error: "unauthorized" });
-    return;
-  }
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "notify")) return;
 
   let parsed: NotifyRequest;
   try {
@@ -163,6 +182,127 @@ async function handleNotify(
     options.log("notify.failed", { chatId: parsed.chat_id, error: errorMessage(error) });
     sendJson(res, 502, { ok: false, error: errorMessage(error) });
   }
+}
+
+/** POST /card/create: card entity + "正在回复…" reply in the thread. */
+async function handleCardCreate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ReplyServerOptions,
+): Promise<void> {
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "card.create")) return;
+  if (!options.cards) {
+    sendJson(res, 501, { ok: false, error: "cards are not configured on this bridge" });
+    return;
+  }
+
+  let parsed: CardCreateRequest;
+  try {
+    const body = JSON.parse(await readBody(req));
+    parsed = validateCardCreate(body);
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
+    return;
+  }
+
+  try {
+    const created = await options.cards.create({
+      chatId: parsed.chat_id,
+      replyToMessageId: parsed.reply_to_message_id,
+    });
+    sendJson(res, 200, { ok: true, card_id: created.cardId, message_id: created.messageId ?? null });
+  } catch (error) {
+    options.log("card.create_failed", { replyTo: parsed.reply_to_message_id, error: errorMessage(error) });
+    sendJson(res, 502, { ok: false, error: errorMessage(error) });
+  }
+}
+
+/** POST /card/update: stream the full text so far into the card. */
+async function handleCardUpdate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ReplyServerOptions,
+): Promise<void> {
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "card.update")) return;
+  if (!options.cards) {
+    sendJson(res, 501, { ok: false, error: "cards are not configured on this bridge" });
+    return;
+  }
+
+  let parsed: CardUpdateRequest;
+  try {
+    const body = JSON.parse(await readBody(req));
+    parsed = validateCardUpdate(body);
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
+    return;
+  }
+
+  try {
+    const updated = await options.cards.update(parsed.card_id, parsed.text);
+    sendJson(res, 200, { ok: true, card_id: parsed.card_id, chars: updated.chars, pushed: updated.pushed });
+  } catch (error) {
+    await sendCardError(res, error, options, "card.update_failed", parsed.card_id);
+  }
+}
+
+/** POST /card/final: close streaming, repaint the header, done|failed|stopped. */
+async function handleCardFinal(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ReplyServerOptions,
+): Promise<void> {
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "card.final")) return;
+  if (!options.cards) {
+    sendJson(res, 501, { ok: false, error: "cards are not configured on this bridge" });
+    return;
+  }
+
+  let parsed: CardFinalRequest;
+  try {
+    const body = JSON.parse(await readBody(req));
+    parsed = validateCardFinal(body);
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
+    return;
+  }
+
+  try {
+    const finalized = await options.cards.final(parsed.card_id, parsed.text, parsed.status);
+    sendJson(res, 200, { ok: true, card_id: parsed.card_id, status: finalized.status });
+  } catch (error) {
+    await sendCardError(res, error, options, "card.final_failed", parsed.card_id);
+  }
+}
+
+async function sendCardError(
+  res: ServerResponse,
+  error: unknown,
+  options: ReplyServerOptions,
+  event: string,
+  cardId: string,
+): Promise<void> {
+  const message = errorMessage(error);
+  options.log(event, { cardId, error: message });
+  // An unknown/expired card is the caller's mistake (or a bridge restart), not a Feishu outage.
+  sendJson(res, error instanceof CardNotFoundError ? 404 : 502, { ok: false, error: message });
+}
+
+function requirePost(req: IncomingMessage, res: ServerResponse): boolean {
+  if (req.method === "POST") return true;
+  res.setHeader("allow", "POST");
+  sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+  return false;
+}
+
+function requireAuth(req: IncomingMessage, res: ServerResponse, options: ReplyServerOptions, event: string): boolean {
+  if (isAuthorized(req, options.secret)) return true;
+  options.log(`${event}.unauthorized`, { remote: req.socket.remoteAddress });
+  sendJson(res, 401, { ok: false, error: "unauthorized" });
+  return false;
 }
 
 function validateReply(body: unknown): ReplyRequest {
@@ -195,6 +335,45 @@ function validateNotify(body: unknown, defaultChatId: string | undefined): Notif
     throw new Error("chat_id is required: no chat_id in the body and FEISHU_NOTIFY_CHAT_ID is not set");
   }
   return { chat_id: chatId, text };
+}
+
+function validateCardCreate(body: unknown): CardCreateRequest {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("body must be a JSON object");
+  }
+  const { chat_id, reply_to_message_id } = body as Record<string, unknown>;
+  if (typeof chat_id !== "string" || !chat_id.trim()) throw new Error("chat_id is required");
+  if (typeof reply_to_message_id !== "string" || !reply_to_message_id.trim()) {
+    throw new Error("reply_to_message_id is required");
+  }
+  return { chat_id: chat_id.trim(), reply_to_message_id: reply_to_message_id.trim() };
+}
+
+function validateCardUpdate(body: unknown): CardUpdateRequest {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("body must be a JSON object");
+  }
+  const { card_id, text } = body as Record<string, unknown>;
+  if (typeof card_id !== "string" || !card_id.trim()) throw new Error("card_id is required");
+  if (typeof text !== "string") throw new Error("text is required");
+  return { card_id: card_id.trim(), text };
+}
+
+function validateCardFinal(body: unknown): CardFinalRequest {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("body must be a JSON object");
+  }
+  const { card_id, text, status } = body as Record<string, unknown>;
+  if (typeof card_id !== "string" || !card_id.trim()) throw new Error("card_id is required");
+  if (text !== undefined && text !== null && typeof text !== "string") throw new Error("text must be a string");
+  if (typeof status !== "string" || !FINAL_STATUSES.includes(status)) {
+    throw new Error(`status must be one of ${FINAL_STATUSES.join(", ")}`);
+  }
+  return {
+    card_id: card_id.trim(),
+    ...(typeof text === "string" ? { text } : {}),
+    status: status as CardFinalStatus,
+  };
 }
 
 function isAuthorized(req: IncomingMessage, secret: string): boolean {

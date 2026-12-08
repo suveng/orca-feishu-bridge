@@ -1,0 +1,34 @@
+/**
+ * The webhook body the Orca automation receives. Keys match the README prompt
+ * template and the automation's `pick=body.…` list.
+ */
+
+/** One downloaded attachment; `path` is absolute so the run can read it directly. */
+export type BridgeAttachment = {
+  /** `zip` stays zipped on purpose: the agent unpacks what it needs. */
+  kind: "image" | "file" | "zip";
+  path: string;
+  /** Original file name (images get `image-<n>.<ext>`, Feishu image_key has none). */
+  name: string;
+  /** Size on disk, for the agent's own budgeting. */
+  bytes: number;
+};
+
+export type MentionPayload = {
+  chat_id: string;
+  /** The message that @mentioned the bot: replies go back to this id. */
+  message_id: string;
+  /** Thread key: root_id, else parent_id, else the message id; used for folding. */
+  root_id: string;
+  sender_name: string;
+  sender_open_id: string;
+  chat_type: "group" | "p2p";
+  text: string;
+  /**
+   * Plain text of the message this one quotes (replies/threads), capped like the
+   * pi version. Absent when the message quotes nothing.
+   */
+  quote?: string;
+  /** Downloaded attachments, current message first, then the quoted message's. */
+  attachments?: BridgeAttachment[];
+};

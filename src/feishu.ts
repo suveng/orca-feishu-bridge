@@ -1,21 +1,25 @@
 /**
- * Feishu side: one WebSocket long connection, subscribe im.message.receive_v1,
- * turn an @mention into a flat payload, reply through the im.message.reply API.
+ * Feishu side: one WebSocket long connection, subscribe im.message.receive_v1
+ * (and card.action.trigger for the stop button), turn an @mention into a flat
+ * payload, reply through the im.message.reply API.
  */
 import * as lark from "@larksuiteoapi/node-sdk";
+import { createSdkCardKitApi, type CardKitApi } from "./card-kit.ts";
 import type { FeishuDomain } from "./config.ts";
+import { buildMarkdownCardParts, buildPostMessages, chooseMessageMode } from "./markdown.ts";
+import { collectContext, errorMessage, type QuotedContext } from "./message-context.ts";
+import type { MentionPayload } from "./payload.ts";
+import { extractTextFromMsgType } from "./quoted.ts";
+
+export type { BridgeAttachment, MentionPayload } from "./payload.ts";
 
 /** What the Orca automation receives; keys match the README prompt template. */
-export type MentionPayload = {
-  chat_id: string;
-  /** The message that @mentioned the bot: replies go back to this id. */
-  message_id: string;
-  /** Thread key: root_id, else parent_id, else the message id; used for folding. */
-  root_id: string;
-  sender_name: string;
-  sender_open_id: string;
-  chat_type: "group" | "p2p";
-  text: string;
+export type CardActionEvent = {
+  messageId: string;
+  chatId?: string;
+  operatorOpenId?: string;
+  value: unknown;
+  token?: string;
 };
 
 type FeishuBridgeOptions = {
@@ -23,6 +27,15 @@ type FeishuBridgeOptions = {
   appSecret: string;
   domain: FeishuDomain;
   onMention: (payload: MentionPayload, meta: { messageId: string }) => Promise<void>;
+  /**
+   * Card callback (stop button). Returns the card to render back to the client,
+   * which is how the button disappears after it was pressed.
+   */
+  onCardAction?: (event: CardActionEvent) => Promise<object | undefined>;
+  /** Where attachments land: `<dir>/<message_id>/<name>`. */
+  inboxDir: string;
+  /** Cap for `quote`, same default as the pi bridge. */
+  quoteMaxChars?: number;
   log: (event: string, data?: Record<string, unknown>) => void;
 };
 
@@ -32,6 +45,7 @@ const EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000;
 const NAME_TTL_MS = 6 * 60 * 60 * 1000;
 const NAME_MISS_TTL_MS = 10 * 60 * 1000;
 const NAME_LOOKUP_TIMEOUT_MS = 2000;
+const QUOTE_MAX_CHARS = 8000;
 
 export class FeishuBridge {
   private readonly options: FeishuBridgeOptions;
@@ -69,6 +83,11 @@ export class FeishuBridge {
     const dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }).register({
       "im.message.receive_v1": async (data: unknown) => this.handleEvent(data),
     });
+    // Card callbacks always arrive on the long connection when the app is in
+    // WS mode; without a handler the platform gets an invalid response (200672).
+    dispatcher.register({
+      "card.action.trigger": async (data: unknown) => this.handleCardAction(data),
+    });
 
     this.wsClient.start({ eventDispatcher: dispatcher });
     this.running = true;
@@ -86,7 +105,7 @@ export class FeishuBridge {
     }
   }
 
-  /** Reply in the same thread as the message that woke the run. */
+  /** Reply in the same thread as the message that woke the run, as plain text. */
   async replyText(replyToMessageId: string, text: string): Promise<string | undefined> {
     const chunks = splitText(text, REPLY_CHUNK_CHARS);
     let lastId: string | undefined;
@@ -96,7 +115,38 @@ export class FeishuBridge {
         data: { msg_type: "text", content: JSON.stringify({ text: chunk }) },
       });
       lastId = res?.data?.message_id ?? lastId;
-      this.options.log("feishu.replied", { replyToMessageId, messageId: lastId, chars: chunk.length });
+      this.options.log("feishu.replied", { replyToMessageId, messageId: lastId, chars: chunk.length, mode: "text" });
+    }
+    return lastId;
+  }
+
+  /**
+   * Reply with markdown rendered properly: a short answer stays text, a
+   * markdown-ish one goes out as `post` (rich text), a long/table/code answer
+   * becomes one or more JSON 2.0 markdown cards. Same choice the pi bridge makes.
+   */
+  async replyMarkdown(replyToMessageId: string, text: string): Promise<string | undefined> {
+    const mode = chooseMessageMode(text);
+    if (mode === "text") return this.replyText(replyToMessageId, text);
+
+    let lastId: string | undefined;
+    const messages =
+      mode === "post"
+        ? buildPostMessages(text).map((post) => ({ msg_type: "post", content: JSON.stringify(post) }))
+        : buildMarkdownCardParts(text).map((part) => ({ msg_type: "interactive", content: JSON.stringify(part.card) }));
+
+    for (const message of messages) {
+      const res = await this.client.im.message.reply({
+        path: { message_id: replyToMessageId },
+        data: message,
+      });
+      lastId = res?.data?.message_id ?? lastId;
+      this.options.log("feishu.replied", {
+        replyToMessageId,
+        messageId: lastId,
+        chars: message.content.length,
+        mode,
+      });
     }
     return lastId;
   }
@@ -131,6 +181,40 @@ export class FeishuBridge {
     };
   }
 
+  /** CardKit calls on top of this bridge's SDK client (same token, same domain). */
+  cardKitApi(): CardKitApi {
+    return createSdkCardKitApi(this.client);
+  }
+
+  /**
+   * The message this one quotes, as plain text plus attachment references.
+   *
+   * `card_msg_content_type=user_card_content` is what makes a quoted CardKit
+   * 2.0 card come back as the card the user saw instead of an id (the same
+   * fix pi-feishu-bridge shipped in #6).
+   */
+  async getQuotedContext(ids: { parentId?: string; rootId?: string }): Promise<QuotedContext | null> {
+    const targetId = ids.parentId || ids.rootId;
+    if (!targetId) return null;
+    const parent = await this.getMessage(targetId);
+    if (!parent) return null;
+    const extracted = extractTextFromMsgType(parent.msgType, parent.content, this.botOpenId);
+    const maxChars = this.options.quoteMaxChars ?? QUOTE_MAX_CHARS;
+    let text = extracted.text.trim();
+    if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n…(truncated)`;
+    // A quoted image/file has no text: say so, or the whole quote looks empty.
+    if (!text && extracted.attachments.length > 0) {
+      text = `（引用了一条 ${parent.msgType} 消息，内容已按附件下载，见下方附件段落）`;
+    }
+    this.options.log("feishu.quote_resolved", {
+      messageId: targetId,
+      msgType: parent.msgType,
+      chars: text.length,
+      attachments: extracted.attachments.length,
+    });
+    return { msgType: parent.msgType, text, attachments: extracted.attachments, messageId: targetId };
+  }
+
   private async probeBotOpenId(): Promise<string> {
     const res = (await this.client.request({
       method: "GET",
@@ -141,6 +225,72 @@ export class FeishuBridge {
       throw new Error(`bot/v3/info returned no open_id: ${JSON.stringify(res).slice(0, 200)}`);
     }
     return openId;
+  }
+
+  /** One message by id: needed to expand a quote (and its CardKit content). */
+  private async getMessage(
+    messageId: string,
+  ): Promise<{ msgType: string; content: string; chatId?: string } | undefined> {
+    try {
+      const res = await this.client.im.message.get({
+        path: { message_id: messageId },
+        params: { card_msg_content_type: "user_card_content" },
+      });
+      const item = res?.data?.items?.[0];
+      if (!item) return undefined;
+      return {
+        msgType: item.msg_type ?? "unknown",
+        content: typeof item.body?.content === "string" ? item.body.content : "{}",
+        chatId: item.chat_id,
+      };
+    } catch (error) {
+      this.options.log("feishu.get_message_failed", { messageId, error: errorMessage(error) });
+      return undefined;
+    }
+  }
+
+  /** im v1 messageResource.get: the bytes of an image/file attachment. */
+  private async downloadResource(
+    messageId: string,
+    fileKey: string,
+    type: "image" | "file",
+  ): Promise<{ bytes: Buffer; mimeType?: string }> {
+    const result = await this.client.im.messageResource.get({
+      params: { type },
+      path: { message_id: messageId, file_key: fileKey },
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of result.getReadableStream()) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+    }
+    const raw = result.headers?.["content-type"] ?? result.headers?.["Content-Type"];
+    const mimeType = typeof raw === "string" ? raw.split(";")[0]?.trim() : undefined;
+    return { bytes: Buffer.concat(chunks), mimeType: mimeType || undefined };
+  }
+
+  private async handleCardAction(raw: unknown): Promise<object | undefined> {
+    const data = raw as any;
+    // After the dispatcher parses the event the fields are top level.
+    const messageId = data?.context?.open_message_id || data?.open_message_id || "";
+    const chatId = data?.context?.open_chat_id || data?.open_chat_id;
+    const operatorOpenId = data?.operator?.open_id;
+    this.options.log("feishu.card_action", {
+      messageId,
+      chatId,
+      operator: operatorOpenId,
+      value: data?.action?.value,
+    });
+    if (!this.options.onCardAction) return undefined;
+    const card = await this.options.onCardAction({
+      messageId,
+      chatId,
+      operatorOpenId,
+      value: data?.action?.value,
+      token: typeof data?.token === "string" ? data.token : undefined,
+    });
+    // The WS client returns this to Feishu as the card callback response; the
+    // wrapped shape is mandatory (`{card: {type: "raw", data}}`).
+    return card ? { card: { type: "raw", data: card } } : undefined;
   }
 
   private async handleEvent(raw: unknown): Promise<void> {
@@ -183,18 +333,8 @@ export class FeishuBridge {
     }
 
     const text = extractText(message, this.botOpenId);
-    if (!text) {
-      this.options.log("feishu.ignored", {
-        reason: "empty_text",
-        messageId: message.message_id,
-        chatId: message.chat_id,
-        msgType: message.message_type,
-      });
-      return;
-    }
-
     const senderOpenId = sender?.sender_id?.open_id ?? "unknown";
-    const payload: MentionPayload = {
+    const base = {
       chat_id: message.chat_id,
       message_id: message.message_id,
       // Fold same-thread messages into one Orca run; a top-level message is its own thread.
@@ -203,20 +343,52 @@ export class FeishuBridge {
       sender_open_id: senderOpenId,
       chat_type: chatType,
       text,
-    };
+    } as const;
 
-    this.options.log("feishu.mention", {
-      messageId: payload.message_id,
-      chatId: payload.chat_id,
-      rootId: payload.root_id,
-      sender: payload.sender_name,
-    });
+    // The event is acked now; quotes and downloads can take seconds and must not
+    // hold the WS response (Feishu redelivers a slow event and the dedupe unit
+    // is per message, so the redelivery would be dropped anyway).
+    void (async () => {
+      const context = await collectContext(
+        { message, botOpenId: this.botOpenId, quoteMaxChars: this.options.quoteMaxChars },
+        {
+          getQuotedContext: (ids) => this.getQuotedContext(ids),
+          download: (messageId, fileKey, type) => this.downloadResource(messageId, fileKey, type),
+          inboxDir: this.options.inboxDir,
+          log: this.options.log,
+        },
+      );
+      // An image-only or file-only message has no text but is still a request.
+      if (!text && context.attachments.length === 0 && !context.quote) {
+        this.options.log("feishu.ignored", {
+          reason: "empty_text",
+          messageId: message.message_id,
+          chatId: message.chat_id,
+          msgType: message.message_type,
+        });
+        return;
+      }
 
-    // Ack the event immediately: Feishu retries when the WS response is slow,
-    // and a long Orca forward must not hold the ack.
-    void this.options.onMention(payload, { messageId: payload.message_id }).catch((error) => {
-      this.options.log("feishu.forward_failed", {
+      const payload: MentionPayload = {
+        ...base,
+        ...(context.quote ? { quote: context.quote } : {}),
+        ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}),
+      };
+
+      this.options.log("feishu.mention", {
         messageId: payload.message_id,
+        chatId: payload.chat_id,
+        rootId: payload.root_id,
+        sender: payload.sender_name,
+        quoteChars: payload.quote?.length ?? 0,
+        attachments: payload.attachments?.length ?? 0,
+        attachmentErrors: context.errors.length,
+      });
+
+      await this.options.onMention(payload, { messageId: payload.message_id });
+    })().catch((error) => {
+      this.options.log("feishu.forward_failed", {
+        messageId: message.message_id,
         error: errorMessage(error),
       });
     });
@@ -361,6 +533,4 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+export { errorMessage };

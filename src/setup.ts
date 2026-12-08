@@ -450,7 +450,7 @@ async function main(): Promise<void> {
     console.log("so the secret is never printed or pasted):");
     console.log("  set -a; . ./.env; set +a");
     console.log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
-    console.log('    --on "webhook.call where=\\"headers.x-bridge-secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text" \\');
+    console.log('    --on "webhook.call where=\\"headers.x-bridge-secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \\');
     console.log("    --prompt '<paste the prompt from README §4>'");
     console.log("Then click Copy URL on the new automation card and paste it here.");
   };
@@ -484,14 +484,15 @@ async function main(): Promise<void> {
       `Generated BRIDGE_SECRET (${maskSecret(secret)}) — the Orca automation has to match it; the command below reads it from .env, so it never has to be pasted or echoed.`,
     );
   }
-  console.log(`Local endpoint: http://127.0.0.1:${result.port} (/reply, /notify, /health)`);
+  console.log(`Local endpoint: http://127.0.0.1:${result.port} (/reply, /notify, /card/*, /health)`);
 
   console.log("");
   console.log("Next steps");
   console.log("1. Developer console → your app → 版本管理与发布: create a version and publish it,");
   console.log("   then have an admin approve it. The bot receives nothing before that.");
   console.log("2. Events & Callbacks → Event Configuration: keep the long-connection mode and add");
-  console.log("   the event im.message.receive_v1. Features → Bot: enable the bot capability.");
+  console.log("   the event im.message.receive_v1 and (for the card stop button) card.action.trigger.");
+  console.log("   Features → Bot: enable the bot capability.");
   if (result.webhookMissing) {
     console.log(`3. The automation URL is still missing: click Copy URL on the automation card and`);
     console.log(`   run: npm run setup -- --orca-webhook '<url>'`);

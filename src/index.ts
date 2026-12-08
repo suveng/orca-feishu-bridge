@@ -3,10 +3,14 @@
  * orca-feishu-bridge: Feishu @mention -> Orca webhook -> reply back in Feishu.
  *
  *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
+ *   Orca run  --(POST /card/create)-->  this process  --> "正在回复…" CardKit card
+ *   Orca run  --(POST /card/update)-->  this process  --> streams the answer into it
+ *   Orca run  --(POST /card/final)-->  this process  --> done / failed / stopped
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
  *   Orca wake  --(POST /notify)-->  this process  --(im.message.create)-->  Feishu chat
  */
 import { resolve } from "node:path";
+import { CardService } from "./card-kit.ts";
 import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
 import { forwardMention } from "./forwarder.ts";
@@ -27,6 +31,9 @@ function envFilePath(): string {
   return process.env.BRIDGE_ENV_FILE?.trim() || resolve(process.cwd(), ".env");
 }
 
+/** How many forwarded mentions keep their thread root for card stop logging. */
+const MENTION_MEMORY = 500;
+
 async function main(): Promise<void> {
   const config = loadConfig();
 
@@ -40,12 +47,30 @@ async function main(): Promise<void> {
     captureNotifyChatId({ envPath: envFilePath(), chatId, chatType, log });
   };
 
+  // The automation only knows chat_id/reply_to_message_id when it calls /card/*,
+  // so remember which thread each forwarded message belongs to. That is what
+  // lets a stop press log `root_id` instead of just a message id.
+  const mentions = new Map<string, { rootId: string; chatId: string }>();
+  const rememberMention = (messageId: string, rootId: string, chatId: string): void => {
+    mentions.set(messageId, { rootId, chatId });
+    while (mentions.size > MENTION_MEMORY) {
+      const oldest = mentions.keys().next();
+      if (oldest.done) break;
+      mentions.delete(oldest.value);
+    }
+  };
+
+  // Declared before the bridge so the card callback can reach it; assigned below.
+  let cards: CardService | undefined;
+
   const feishu = new FeishuBridge({
     appId: config.feishuAppId,
     appSecret: config.feishuAppSecret,
     domain: config.domain,
+    inboxDir: config.inboxDir,
     log,
     onMention: async (payload) => {
+      rememberMention(payload.message_id, payload.root_id, payload.chat_id);
       captureNotifyChat(payload.chat_id, payload.chat_type);
       await forwardMention({
         webhookUrl: config.orcaWebhookUrl,
@@ -54,21 +79,49 @@ async function main(): Promise<void> {
         log,
       });
     },
+    // Stop button: repaint the card, log the thread. Stopping the Orca run
+    // itself needs a run id the bridge never receives (see README).
+    onCardAction: async (event) => {
+      const stopped = await cards?.handleStop(event.value, event.operatorOpenId);
+      return stopped?.card;
+    },
   });
+
+  cards = new CardService({
+    api: feishu.cardKitApi(),
+    log,
+    rootIdFor: (replyToMessageId) => mentions.get(replyToMessageId)?.rootId,
+  });
+  const cardService = cards;
 
   const server = await startReplyServer({
     port: config.port,
     secret: config.bridgeSecret,
     notifyChatId: () => notifyChatId,
     log,
+    // /reply renders markdown (text / post / card) instead of shipping raw `**`.
     reply: async (chatId, replyToMessageId, text) => {
       log("reply.received", { chatId, replyToMessageId, chars: text.length });
-      return feishu.replyText(replyToMessageId, text);
+      return feishu.replyMarkdown(replyToMessageId, text);
     },
     // Background wakes: no thread to reply into, no @mention to wait for.
     notify: async (chatId, text) => {
       log("notify.received", { chatId, chars: text.length });
       return feishu.sendText(chatId, text);
+    },
+    cards: {
+      create: async ({ chatId, replyToMessageId }) => {
+        const state = await cardService.create({ chatId, replyToMessageId });
+        return { cardId: state.cardId, messageId: state.messageId };
+      },
+      update: async (cardId, text) => {
+        const updated = await cardService.update(cardId, text);
+        return { chars: updated.card.fullText.length, pushed: updated.pushed };
+      },
+      final: async (cardId, text, status) => {
+        const state = await cardService.final(cardId, text, status);
+        return { status: state.status };
+      },
     },
     health: () => {
       const connection = feishu.connectionHealth();
@@ -86,6 +139,7 @@ async function main(): Promise<void> {
     webhookHost: new URL(config.orcaWebhookUrl).host,
     notifyChatConfigured: Boolean(config.notifyChatId),
     notifyChatPending: !config.notifyChatId,
+    inboxDir: config.inboxDir,
   });
 
   try {
