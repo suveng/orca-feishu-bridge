@@ -31,7 +31,8 @@
     "dev": "node --env-file-if-exists=.env --watch src/index.ts",
     "check": "tsc --noEmit",
     "setup": "node src/setup.ts",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "service": "node src/index.ts service"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.74.0",

@@ -9,8 +9,10 @@ message), and `/help` + `/status` are registered in the Feishu slash panel (§3.
 Scheduled tasks are **Orca automations**: `/sched` lists the ones named
 `Feishu sched:` and pauses / deletes / retargets them through the `orca` CLI
 (§3.3), and `/model` switches the @mention automation's model or reasoning
-effort (§3.4). Both are owner-gated; every gap against pi-feishu-bridge is
-listed by name in §3.5.
+effort (§3.4). Both are owner-gated. One app id may hold only one long
+connection per machine, enforced by a connection lock (§6.1), and a macOS
+LaunchAgent can start the bridge at login (§6.2). Every gap against
+pi-feishu-bridge is listed by name in §3.5 and §6.3.
 
 ```
 Feishu group/DM ──WS long conn──► this bridge ──POST webhook──► Orca automation run
@@ -150,7 +152,13 @@ Reference only — setup maintains this file:
 | `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits. Without it `/model` is read-only. See §3.4 |
 | `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
 | `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
-| `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory |
+| `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory. The directory of this file is the instance dir for the connection lock and the LaunchAgent (§6) |
+| `BRIDGE_LOCKS_FILE` | **Optional.** Connection-lock file; default `~/.orca-feishu-bridge/locks.json`. Machine-global on purpose (§6.1) |
+| `BRIDGE_LOG_MAX_BYTES` | **Optional.** Rotate `<instance>/logs/bridge.log` on start once it passes this size (default 5 MiB, one generation kept as `bridge.log.1`) |
+| `BRIDGE_NODE_BIN` | **Optional.** Node binary the LaunchAgent runs (default: the node that ran `service install`; pin it when using fnm/volta) |
+| `BRIDGE_ENTRY` | **Optional.** Entry file the LaunchAgent runs (default: this repo's `src/index.ts`) |
+| `BRIDGE_SERVICE_PATH` | **Optional.** `PATH` the LaunchAgent gets (default `~/.pi/agent/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so `orca`/`ORCA_CLI` resolves) |
+| `BRIDGE_LAUNCH_AGENTS_DIR` | **Optional, tests only.** Where plists are written (default `~/Library/LaunchAgents`) |
 
 A `.env` that does not exist yet is seeded from `.env.example` and created with
 mode `0600`. Placeholder values (`cli_xxx…`, `change-me…`, `<…>`) are treated as
@@ -549,15 +557,134 @@ Keep the answer in the language the person used.
 npm start               # node --env-file-if-exists=.env src/index.ts
 npm run dev             # same, with --watch
 npm run setup -- --help # setup flags
-npm run check           # tsc --noEmit
-npm test                # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel, sched/model cards — no Feishu app and no real automation needed
+npm run check            # tsc --noEmit
+npm test                 # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel, sched/model cards, connection lock, LaunchAgent — no Feishu app, no real automation, no launchd
+npm run service -- status # macOS autostart state of this checkout (§6)
 ```
 
 `npm test` mocks the `orca` CLI (a stub runner plus one real spawn of a stub
-script), so running it never creates, edits or removes an automation.
+script), so running it never creates, edits or removes an automation. It also
+stubs `/bin/launchctl` (the plist is validated with the real, read-only
+`plutil -lint`), so it never loads or unloads a LaunchAgent either.
 
 The bridge listens on `127.0.0.1:$PORT` and holds one Feishu long connection.
-Logs are JSON lines on stdout.
+Logs are JSON lines on stdout (and in `<checkout>/logs/bridge.log` under
+autostart, §6).
+
+## 6. Several bridges on one machine — and macOS autostart
+
+### 6.1 One app id per instance: the connection lock
+
+The Feishu long connection is **cluster mode**: several clients may connect with
+the same app id, and the platform then hands each event to *one* of them. It does
+not broadcast. So a second process running with the same `FEISHU_APP_ID` does not
+get a copy of the events — the two clients **split** them, each silently missing
+the other half, and a DM is answered by whichever connection the platform picked.
+That is why §1 says to create a new app for this bridge, and why the bridge
+refuses to start instead of quietly degrading.
+
+At start the bridge takes a **machine-global lock**, keyed by `FEISHU_APP_ID`:
+
+| | |
+| --- | --- |
+| file | `~/.orca-feishu-bridge/locks.json` (override `BRIDGE_LOCKS_FILE`) |
+| entry | `{ "<appId>": { appId, pid, instanceDir, startedAt } }` — no secrets |
+| instance | the directory the `.env` lives in, compared after `realpath` |
+
+| Situation at start | What happens |
+| --- | --- |
+| app id free | acquire, log `bridge.lock_acquired` |
+| lock owned by a **dead** pid | reclaim it (that crash does not need a manual `rm`), log `bridge.lock_reclaimed` with the stale pid |
+| lock owned by **this same pid** | reuse it, log `bridge.lock_reused` — two copies of the module in one process are still one bridge |
+| lock owned by a live pid **in this checkout** | log `bridge.lock_busy` and **exit 2**: stop that process first |
+| lock owned by a live pid **in another checkout** | log `bridge.instance_foreign` and **exit 2** — 裸开保护: that `.env` belongs to the other checkout, start that one instead |
+
+The refusal is one JSON line with the owner's pid and directory, plus a plain
+sentence saying what to do — it never opens a second long connection. If
+`BRIDGE_ENV_FILE` points at another checkout's `.env`, this instance *is* that
+`.env`'s directory, so starting here is refused for the same reason (that is the
+裸开保护 case: two checkouts, one config file).
+
+Both errors are also what you see when a LaunchAgent (§6.2) is still running and
+you start a second copy by hand — `service status` tells you which one holds it.
+
+The lock is released on every exit path (SIGINT / SIGTERM / uncaught throw).
+Paths are compared after `realpath`, so a checkout reached through a symlink is
+the same instance (pi-feishu-bridge shipped this comparison as a string compare
+and fixed it in its PR #2).
+
+To run **two** bridges on one machine today: two checkouts, two `.env` files, two
+Feishu apps (`FEISHU_APP_ID`), two `PORT`s, two automations. Each checkout keys
+its own lock entry, so neither can start with the other's app id.
+
+### 6.2 macOS autostart: one LaunchAgent per checkout
+
+`npm start` needs a terminal, so a reboot silently ends the bridge. A LaunchAgent
+starts the same entry at login and restarts it after a crash:
+
+```sh
+npm run service -- status      # installed? loaded by launchd? where is the log?
+npm run service -- install     # write the plist, bootstrap it, start it now
+npm run service -- uninstall   # unload and delete ONLY this checkout's plist
+```
+
+`node src/index.ts service status` and `npx orca-feishu-bridge service status` are
+the same command; `--json` is available on all three.
+
+| | |
+| --- | --- |
+| label | `com.suveng.orca-feishu-bridge.<8 hex of sha256(realpath(checkout))>` |
+| plist | `~/Library/LaunchAgents/<label>.plist` |
+| runs | `<node> --env-file-if-exists=<checkout>/.env <checkout>/src/index.ts` — the command `npm start` runs, with `WorkingDirectory` = the checkout |
+| lifecycle | `RunAtLoad` (start at login) + `KeepAlive` (restart on exit, throttled to one spawn per 10 s) |
+| logs | `<checkout>/logs/bridge.log` (stdout **and** stderr) |
+| log rotation | on start, past 5 MB (`BRIDGE_LOG_MAX_BYTES`), copy-truncate to `bridge.log.1` — one generation |
+
+- **install is idempotent**: reloading a running agent just refreshes the plist
+  and `kickstart -k`s it; the plist is validated before it is written, so a
+  broken spec never lands in `~/Library/LaunchAgents`.
+- **uninstall is scoped**: it derives the same label from the checkout path, so
+  it removes only this instance's plist even when several are installed.
+- The log is rotated by **copy + truncate**, not rename: launchd opens
+  `StandardOutPath` before node runs, so a rename would send the new run's logs
+  into `bridge.log.1`.
+- `BRIDGE_NODE_BIN` pins the node binary (the default is whatever `process.execPath`
+  resolved to, which for fnm is a versioned path — rerun `install` after a node
+  upgrade, or pin a stable path).
+
+**This is an owner action.** Nothing in `npm test` (or in the CLI you run while
+developing) loads or unloads launchd: install/uninstall go through an injectable
+`launchctl` runner, tests stub it, and the plist is checked with `plutil -lint`
+only. Enabling it on your machine is the single command above, once per checkout
+and after `.env` is complete (§1). To stop it for a while:
+`launchctl bootout gui/$UID/<label>`; bring it back with `npm run service -- install`.
+
+### 6.3 Gaps against pi-feishu-bridge (named)
+
+1. **No shared supervisor / registry.** pi registers workspaces in one JSON file
+   behind a single supervisor label; here every checkout is an independent
+   LaunchAgent. Adding a checkout = one more plist + one more `bootstrap`, and
+   there is no single switch that turns autostart on for all instances at once.
+2. **No TUI switch.** pi toggles autostart from its TUI (`/feishu autostart
+   on|off`); here it is the `service` CLI, because the bridge has no TUI.
+3. **Ownership is remembered only while the other bridge runs.** pi writes
+   `owner-workspace.json` into the instance dir, so an *idle* foreign `.env` is
+   still refused; here the check reads the connection lock, so a foreign `.env`
+   with nobody running is accepted (and that instance then owns the lock).
+4. **No override flag.** pi has `FEISHU_ALLOW_FOREIGN_WORKSPACE=1`; here the only
+   way past the refusal is to stop the other instance or use a different app id.
+5. **No heartbeat.** Liveness is `kill(pid, 0)` only (EPERM counts as alive), so
+   a *recycled* pid could keep a dead owner's entry alive; pi additionally
+   requires a heartbeat younger than 30 s. Recovery: delete that app id's entry
+   from `~/.orca-feishu-bridge/locks.json`.
+6. **Not verified on a real login session.** install/uninstall are generated and
+   validated, and launchctl is mocked in tests — no LaunchAgent was bootstrapped
+   on this machine by the test suite.
+7. **Rotation is size-only, one generation.** No date-based naming, no
+   compression, no retention policy.
+8. **Registration is per checkout, not per workspace.** pi keys its registry by
+   workspace root; here the key is the checkout path, which is the same thing for
+   this bridge (the checkout *is* the instance).
 
 ## HTTP endpoints
 
@@ -790,6 +917,10 @@ Notes for the automation prompt:
 | `改通知到这里` says the prompt has no `FEISHU_NOTIFY_CHAT=` line | the automation was not created from the §3.3 template; add that one line and click again |
 | `/model` shows `没配 ORCA_MENTION_AUTOMATION_ID` | pass the automation's full UUID: `npm run setup -- --mention-automation-id <uuid>` |
 | `bridge.sched_failed … invalid_argument` | Orca refused the flag (e.g. an effort level the agent does not support); the CLI's own sentence is what the card shows |
+| `bridge.lock_busy` then exit 2 | another bridge started from **this checkout** holds the app id: stop it (Ctrl-C, or `npm run service -- uninstall`) or give this one a different `FEISHU_APP_ID` (§6.1) |
+| `bridge.instance_foreign` then exit 2 | that `FEISHU_APP_ID` is already connected by **another checkout** (`ownerInstanceDir` in the log line): start the bridge there instead, or create a second Feishu app (§6.1) |
+| `service install failed: Bootstrap failed …` | launchd refused the agent; the plist is written, so check `launchctl print gui/$UID/<label>` and the plist path `service status` prints |
+| Autostart log `logs/bridge.log` stays empty | launchd has not run the agent (`npm run service -- status` → `loaded: no`), or the bridge is failing before it logs (see `bridge.failed`) |
 | Payload has `text:""` | the message was an attachment with no words; use `attachments` |
 | `bridge.attachment_failed` | the download expired or the scope is missing; the message is still forwarded, the attachment is not |
 

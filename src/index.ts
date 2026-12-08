@@ -9,16 +9,25 @@
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
  *   Orca wake  --(POST /notify)-->  this process  --(im.message.create)-->  Feishu chat
  */
-import { resolve, dirname } from "node:path";
+import { dirname } from "node:path";
 import { CardService } from "./card-kit.ts";
 import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
 import { forwardMention } from "./forwarder.ts";
 import { createBridgeHandlers } from "./handlers.ts";
+import { envFilePath, instanceDir } from "./instance.ts";
+import {
+  acquireConnectionLock,
+  describeConnectionLockBusy,
+  releaseConnectionLock,
+  type ConnectionLockAcquired,
+} from "./locks.ts";
 import { captureNotifyChatId } from "./notify-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
 import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
+import { logMaxBytes, rotateLogIfNeeded, servicePaths } from "./service.ts";
+import { runServiceCommand } from "./service-cli.ts";
 import { startReplyServer, type BridgeHealth } from "./server.ts";
 import { createSlashHandler } from "./slash-panel.ts";
 
@@ -27,20 +36,49 @@ function log(event: string, data: Record<string, unknown> = {}): void {
   process.stdout.write(`${JSON.stringify(line)}\n`);
 }
 
-/**
- * Where the bridge may persist the chat id it captured. `npm start` loads `.env`
- * from the working directory, so that is the file to update; BRIDGE_ENV_FILE
- * overrides it for other layouts.
- */
-function envFilePath(): string {
-  return process.env.BRIDGE_ENV_FILE?.trim() || resolve(process.cwd(), ".env");
-}
+/* envFilePath()/instanceDir() live in instance.ts: the service CLI has to
+ * resolve the same paths, and the lock compares them by realpath. */
 
 /** How many forwarded mentions keep their thread root for card stop logging. */
 const MENTION_MEMORY = 500;
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  const instance = instanceDir();
+
+  // The autostart agent writes stdout/stderr into <instance>/logs/bridge.log.
+  // Rotate it before anything is logged: copy-truncate keeps launchd's already
+  // open file descriptor valid (a rename would send this run's logs into the
+  // rotated file).
+  const { logPath } = servicePaths({ instanceDir: instance });
+  const rotation = rotateLogIfNeeded({ logPath, maxBytes: logMaxBytes() });
+  if (rotation.rotated) {
+    log("bridge.log_rotated", { logPath, bytes: rotation.size, rotatedTo: rotation.rotatedTo });
+  }
+
+  // One Feishu app id may hold only one long connection per machine: the
+  // platform is in cluster mode and splits events between clients, so a second
+  // bridge would silently steal half the messages. Same pid = reuse (a second
+  // copy of this module in one process is not a second bridge); a dead pid is
+  // reclaimed; a live foreign pid, or one from this checkout, is fatal.
+  const lock = acquireConnectionLock({ appId: config.feishuAppId, instanceDir: instance });
+  if (lock.status === "busy") {
+    log(lock.reason === "foreign-instance" ? "bridge.instance_foreign" : "bridge.lock_busy", {
+      appId: lock.owner.appId,
+      ownerPid: lock.owner.pid,
+      ownerInstanceDir: lock.owner.instanceDir,
+      instanceDir: instance,
+      locksFile: lock.locksFile,
+      message: describeConnectionLockBusy(lock),
+    });
+    process.exit(2);
+  }
+  logConnectionLock(lock, instance);
+
+  // Release on every exit path, including an uncaught throw: a lock left behind
+  // by a crash would still be reclaimed (dead pid), but not leaving it is free.
+  const releaseLock = () => releaseConnectionLock({ appId: config.feishuAppId });
+  process.on("exit", releaseLock);
 
   // Captured at runtime when FEISHU_NOTIFY_CHAT_ID is unset: the owner should not
   // have to hunt for a chat id, so the first DM/@mention becomes the notify target.
@@ -224,10 +262,28 @@ async function main(): Promise<void> {
     await server.close();
     await feishu.stop();
     sentMessages.dispose();
+    releaseLock();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+/** One line saying which app id we hold and whether it was reclaimed/reused. */
+function logConnectionLock(lock: ConnectionLockAcquired, instance: string): void {
+  const rejected = lock.reclaimed;
+  log(rejected ? "bridge.lock_reclaimed" : lock.reused ? "bridge.lock_reused" : "bridge.lock_acquired", {
+    appId: lock.owner.appId,
+    pid: lock.owner.pid,
+    instanceDir: instance,
+    locksFile: lock.locksFile,
+    ...(rejected ? { stalePid: rejected.pid, staleInstanceDir: rejected.instanceDir } : {}),
+  });
+}
+
+/** `node src/index.ts service install|uninstall|status` — macOS autostart (§6). */
+if (process.argv[2] === "service") {
+  process.exit(runServiceCommand(process.argv.slice(3)));
 }
 
 main().catch((error) => {

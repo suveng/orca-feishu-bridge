@@ -8,6 +8,9 @@ node_modules/
 .bridge-state.json
 .bridge-state.json.tmp
 
+# LaunchAgent stdout/stderr (autostart, `npm run service -- install`).
+logs/
+
 # Downloads of Feishu attachments (images, files, zips), one directory per
 # message id. Local data only: never commit what a user sent.
 inbox/
