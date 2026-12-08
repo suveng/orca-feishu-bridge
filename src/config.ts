@@ -3,6 +3,8 @@
  * Nothing is read from disk and no credential has a default.
  */
 import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
+import { parseModelPresets, type ModelPreset } from "./sched-card.ts";
+import { isValidAutomationId, isValidOpenId } from "./sched-prompt.ts";
 
 export type FeishuDomain = "feishu" | "lark";
 
@@ -42,6 +44,20 @@ export type BridgeConfig = {
    * after a restart). Defaults to `.bridge-state.json` next to `.env`.
    */
   stateFile: string;
+  /**
+   * OWNER_OPEN_ID: the only Feishu user allowed to mutate automations from a
+   * card. Unset means nobody can (reads stay open to the whole chat).
+   */
+  ownerOpenId?: string;
+  /**
+   * ORCA_MENTION_AUTOMATION_ID: the `Feishu: answer @mention` automation whose
+   * model/effort the `/model` card edits.
+   */
+  mentionAutomationId?: string;
+  /** `orca` binary (ORCA_CLI) — the PATH of a GUI-launched bridge is short. */
+  orcaCli: string;
+  /** MODEL_PRESETS: the small fixed list `/model` offers. */
+  modelPresets: ModelPreset[];
 };
 
 import { defaultInboxDir } from "./inbox.ts";
@@ -88,6 +104,19 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const domain: FeishuDomain = env.FEISHU_DOMAIN?.trim().toLowerCase() === "lark" ? "lark" : "feishu";
 
+  // Owner gate: a malformed open id would silently lock every card action (or,
+  // worse, look configured while matching nobody), so it is a config error.
+  const ownerOpenId = env.OWNER_OPEN_ID?.trim() || undefined;
+  if (ownerOpenId !== undefined && !isValidOpenId(ownerOpenId)) {
+    throw new Error(`OWNER_OPEN_ID must look like a Feishu open id (ou_…), got "${ownerOpenId}"`);
+  }
+  const mentionAutomationId = env.ORCA_MENTION_AUTOMATION_ID?.trim() || undefined;
+  if (mentionAutomationId !== undefined && !isValidAutomationId(mentionAutomationId)) {
+    throw new Error(
+      `ORCA_MENTION_AUTOMATION_ID must be the full automation UUID (orca automations list --json), got "${mentionAutomationId}"`,
+    );
+  }
+
   // Group trigger policy: an unknown value is a config error, not a silent
   // fallback — silently answering every group message is a security problem.
   const rawPolicy = env.GROUP_POLICY?.trim().toLowerCase() || undefined;
@@ -109,5 +138,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     groupKeywords: parseGroupKeywords(env.GROUP_KEYWORDS),
     replyTrigger: parseEnvFlag(env.REPLY_TRIGGER, "REPLY_TRIGGER"),
     stateFile: defaultStateFilePath(env as NodeJS.ProcessEnv),
+    ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
+    ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
+    orcaCli: env.ORCA_CLI?.trim() || "orca",
+    modelPresets: parseModelPresets(env.MODEL_PRESETS),
   };
 }

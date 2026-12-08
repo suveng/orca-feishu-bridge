@@ -6,6 +6,11 @@ The same process can also push an Orca background wake (PR watch, reminder,
 worker report) into Feishu without waiting for anybody to @mention the bot.
 Group triggering is configurable (§3.1: @bot / keywords / reply-to-bot / every
 message), and `/help` + `/status` are registered in the Feishu slash panel (§3.2).
+Scheduled tasks are **Orca automations**: `/sched` lists the ones named
+`Feishu sched:` and pauses / deletes / retargets them through the `orca` CLI
+(§3.3), and `/model` switches the @mention automation's model or reasoning
+effort (§3.4). Both are owner-gated; every gap against pi-feishu-bridge is
+listed by name in §3.5.
 
 ```
 Feishu group/DM ──WS long conn──► this bridge ──POST webhook──► Orca automation run
@@ -78,6 +83,8 @@ fills what is missing. Flags for the non-interactive cases:
 | `--group-policy <mention\|open>` | who may trigger in a group: `mention` (default) only @bot, `open` every group/thread message |
 | `--group-keywords <a,b>` | comma-separated words that trigger without @ (`""` clears them) |
 | `--reply-trigger <on\|off>` | replying to a bot message continues without @ |
+| `--owner-open-id <ou_…>` | the only user allowed to use the mutating `/sched` and `/model` buttons (§3.3); `""` clears it |
+| `--mention-automation-id <uuid>` | the `Feishu: answer @mention` automation the `/model` card edits (§3.4) |
 | `--rescan` | create another app even though `.env` already has credentials |
 | `-h`, `--help` | usage |
 
@@ -97,7 +104,8 @@ list, and the QR flow cannot finish them):
 2. **Events & Callbacks → Event Configuration**: keep **long connection** (not
    the webhook URL mode) and add the event `im.message.receive_v1`.
    Add `card.action.trigger` as well if you want the stop button on the reply
-   card to work (without it the button renders but pressing it fails).
+   card to work, and every button on the `/sched` and `/model` cards
+   (without it the buttons render but pressing them fails).
 3. **Add features → Bot**: enable the bot capability (the QR template usually
    does this; check it).
 4. Add the bot to a group (group settings → Bots → Add bot) or open a DM with
@@ -138,6 +146,10 @@ Reference only — setup maintains this file:
 | `REPLY_TRIGGER` | `on`/`off` (default `off`): replying to a bot message continues without @ |
 | `BRIDGE_STATE_FILE` | **Optional.** Where the outbound message ids are remembered for `REPLY_TRIGGER`; defaults to `.bridge-state.json` next to `.env` |
 | `BRIDGE_INBOX_DIR` | **Optional.** Where attachments are downloaded: `<dir>/<message_id>/<name>`. Defaults to `<repo>/inbox` (gitignored) |
+| `OWNER_OPEN_ID` | **Optional but needed for writes.** The only Feishu user (`ou_…`) allowed to press the mutating `/sched` and `/model` buttons. Unset = nobody can mutate; listing stays open. See §3.3 |
+| `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits. Without it `/model` is read-only. See §3.4 |
+| `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
+| `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
 | `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory |
 
 A `.env` that does not exist yet is seeded from `.env.example` and created with
@@ -263,9 +275,9 @@ the run already working on that thread.
 All three are fixed at start: change `.env` (or re-run setup with the flags) and
 restart the bridge. `npm run setup -- --group-policy open --group-keywords "报警,告警" --reply-trigger on`.
 
-### 3.2 Slash-command panel: `/help` and `/status`
+### 3.2 Slash-command panel: `/help`, `/status`, `/sched`, `/model`
 
-After the first start the bridge registers two commands in the `/` dropdown
+After the first start the bridge registers four commands in the `/` dropdown
 (API `application/v7/app_slash_commands`, scope
 `application:app_slash_command:write` — the QR flow already requests it):
 
@@ -273,9 +285,12 @@ After the first start the bridge registers two commands in the `/` dropdown
 | --- | --- |
 | `/help` | a card describing what the bot can do: how to talk to it, the commands, attachments, how answers render |
 | `/status` | bridge health: Feishu long-connection state + reconnect count, notify chat configured (and which), inbox path, group policy / keywords / reply-trigger |
+| `/sched` | 定时任务 card: the automations named `Feishu sched:`, with pause/resume, delete and 改通知到这里 (§3.3) |
+| `/model` | 回答模型 / 思考强度 card: a fixed preset list that rewrites the @mention automation (§3.4) |
 
-`/status` reads the same snapshot `GET /health` serves, so the two cannot
-disagree. Both are answered by the bridge and **never reach Orca**.
+`/sched` and `/model` shell out to the `orca` CLI; `/help` and `/status` are
+answered entirely inside the bridge and never reach Orca. `/status` reads the
+same snapshot `GET /health` serves, so the two cannot disagree.
 
 - The panel is discovery only: Feishu inserts the command text into the input
   box, the user sends it, and the bridge handles the resulting **text message**
@@ -286,13 +301,142 @@ disagree. Both are answered by the bridge and **never reach Orca**.
   the background, so a reconnect does not hammer the API.
 - **Before the app is published** (or without the scope) the platform rejects the
   call; the bridge logs `feishu.slash_register_failed` with that hint and keeps
-  running — typing `/help` or `/status` still works as a plain message. Publish a
+  running — typing `/help`, `/status`, `/sched` or `/model` still works as a
+  plain message (only their card art needs the panel entry). Publish a
   version in the console, then restart the bridge to register the panel.
 - Group policy still applies first: under `mention` a group `/help` needs the @
   (or `open`, or a keyword). An **unknown** `/command` is forwarded to Orca as
   ordinary text instead of being swallowed.
 - Feishu has no ephemeral bot message API: the `/help` card is a normal reply in
   the thread (it only describes the bot and starts nothing), safe to delete.
+
+### 3.3 定时任务：`/sched`（任务就是 Orca 自动化）
+
+**Orca 是任务的主人。** 桥接不存任务、不存 cron：`/sched` 卡片读的是
+`orca automations list --json`，按钮改的是 `orca automations edit` / `remove`，
+所以 Orca 界面里的任务和这张卡片不会各说一套。桥接只认名字前缀：
+
+```
+Feishu sched:每日巡检
+```
+
+`/sched` 卡片列出这些自动化（名称、计划、启停、下次运行），每个任务三个按钮：
+
+| 按钮 | 桥接实际执行 |
+| --- | --- |
+| 暂停 / 恢复 | `orca automations edit <id> --disabled` / `--enabled`（先 `show` 读当前状态） |
+| 删除 | 先出「⚠️ 确认删除」，再点一下才 `orca automations remove <id>`（连运行历史一起删） |
+| 改通知到这里 | `orca automations edit <id> --prompt <改写后>`：只换 `FEISHU_NOTIFY_CHAT=` 那一行 |
+
+**新建任务没有表单**：在聊天里直接说要它什么时候做什么（「每天早上 9 点巡检
+生产库，有异常发这里」），Orca 里的 agent 按下面的模板建一个
+`Feishu sched:<名称>` 自动化。卡片上也写着这句话，所以不知道该点哪儿的人
+不会去找按钮。
+
+#### 任务 prompt 模板（飞书建的任务都用这一份）
+
+```text
+你是飞书机器人建的 Orca 定时任务「Feishu sched:每日巡检」。
+每次运行做这件事：巡检生产库，有异常就报
+
+结束后必须把结果发回飞书，步骤固定，只发一次：
+1. 读 ~/github/orca-feishu-bridge/.env 里的 BRIDGE_SECRET 和 PORT（不要打印、也不要写进回答）。
+2. 用 python3 或 jq 生成请求体临时文件（不要用 heredoc）：{"chat_id":"<最后一行 FEISHU_NOTIFY_CHAT= 的值>","text":"<结果 markdown>"}
+3. curl -sS -X POST "http://127.0.0.1:$PORT/notify" -H "Authorization: Bearer $BRIDGE_SECRET" -H "Content-Type: application/json" --data-binary @<临时文件>（本地端口默认 19800）
+4. curl 失败就把返回内容写进你的最终回答，不要静默丢弃；答案用对方使用的语言。
+
+FEISHU_NOTIFY_CHAT=oc_xxx
+```
+
+要点：
+
+- 模板**最后一行**是 `FEISHU_NOTIFY_CHAT=<会话 id>`，而且**整个 prompt 里会话 id
+  只出现这一次**；`/notify` 那一步读的就是这一行。这样「改通知到这里」只需要
+  按行替换，改完 prompt 的其余字节（任务内容、curl 步骤、你自己的补充）一个字
+  都不动，重复点也不会越改越乱。
+- 会话 id 是**创建任务的那个会话**：群里 @ 机器人建任务就发回群里，私聊就发
+  回私聊；建完想知道/想改，点卡片上的「改通知到这里」即可。
+- `BRIDGE_SECRET` 和 `PORT` 从 `.env` 读，模板里不落明文；`.env` 不在
+  `~/github/orca-feishu-bridge` 时把第 1 步的路径换成实际路径（`src/sched-prompt.ts`
+  的 `buildSchedPrompt` 生成的就是把路径填进去的同一份文本）。
+- 建任务的命令形状（`--provider` 与 @mention 自动化用同一个 agent；也可以
+  `--bot <名字>` 跑成某个 bot）：
+
+```sh
+set -a; . ./.env; set +a   # 只在需要 secret 时；定时任务本身不读它
+orca automations create \
+  --name "Feishu sched:每日巡检" \
+  --trigger "0 9 * * *" \
+  --provider pi \
+  --prompt '<上面的模板>'
+```
+
+#### 谁能点按钮
+
+- **读是开放的**：同会话里任何人 `/sched` 都能看列表（和 `/status` 一样，
+  它只读本机 Orca 已有的自动化）。
+- **写只有 owner**：`OWNER_OPEN_ID` 之外的人（以及没配置时所有人）点暂停、删除、
+  改通知，桥接**不执行**，在会话里回 `只有 suveng 能操作`，并记一条
+  `bridge.sched_denied`（含 `operator`、`action`、`ownerConfigured`，方便追责）。
+- owner 的 open id 从日志里抄：任一人 @ 机器人的 `feishu.mention` 行有
+  `senderOpenId`（`ou_…`，应用内 id，不是机密），然后
+  `npm run setup -- --owner-open-id ou_xxx`。
+
+#### 最近的运行结果
+
+`orca automations list --json` 只给 `nextRunAt`，没有上次运行的成败/错误文本
+（那要 `orca automations runs --id <id>`，每个任务一次调用）。所以卡片只显示
+「下次」，不编造「上次 ✅/❌」；要查历史用 `orca automations runs`。
+
+### 3.4 模型 / 思考强度：`/model`
+
+`/model` 改的是**回答 @mention 的那一个自动化**（不是某个会话）：按钮走
+`orca automations edit <id> --model <id> --effort <level>`，改完从下一次 @ 起生效。
+
+- 作用对象是 `ORCA_MENTION_AUTOMATION_ID`（`orca automations list --json` 里的
+  `Feishu: answer @mention` 的完整 UUID）：`npm run setup -- --mention-automation-id <uuid>`。
+  没配就只能看，卡片会说明原因。
+- 选项是**固定的一小串**，来自 `MODEL_PRESETS`（默认 low/medium/high）：
+
+```
+MODEL_PRESETS="低思考|effort=low,高思考|effort=high,Opus|model=claude-opus-4-6+effort=high"
+```
+
+  条目 `标签|flag=value+flag=value`，逗号或分号分隔，只认 `model` 和 `effort`
+  （就是这张卡片能改的两个 flag）。默认不写任何 model id：模型 id 是
+  provider 相关的，猜一个只会换来一条 CLI 报错。写错的 `MODEL_PRESETS` 是启动
+  失败，不会悄悄退回默认值。
+- 卡片显示的「当前」读自 `orca automations show <id> --json`（`bot.model` /
+  `bot.effort`，没有就写「未设置，用 agent 自己的默认」）。
+- `--model` / `--effort` 是 **bot 自动化** 的 flag（Orca 的 `automations edit
+  --help` 写明：`--model`/`--effort` 只改 bot 自动化自己的 agent；project
+  自动化用 `--provider`）。@mention 自动化本来就是 bot 自动化，所以可用；换到
+  project 自动化上会被 CLI 拒绝，卡片把 CLI 的原话显示出来，不吞。
+
+### 3.5 和 pi-feishu-bridge 的差距（都点名）
+
+pi 版的 `/sched`、`/model` 有自己的任务库和会话级模型；这里受
+「Orca 是任务主人」的约束，差距是下面这些，**没有一项被当作已完成**：
+
+1. **没有本地任务库**：pi 的 `schedule-store.json`、`once`/`every`/`cron` 解析
+   在这里都没有。计划就是 Orca 的 preset/cron/RRULE；桥接只显示 Orca 存的东西
+   （`list --json` 的 `rrule` 字段实际装着 cron 表达式，卡片按内容判断 cron 还是
+   RRULE）。
+2. **没有新建表单/`/sched add`**：新建是聊天请求（§3.3），不是卡片表单。
+3. **没有「立即执行」按钮**：pi 有；`orca automations run <id>` 能做，P3 没接。
+4. **没有上次运行成败**：见 §3.3 末尾，只有 `nextRunAt`，没有 ✅/❌ 和错误文本。
+5. **`/model` 是全局的，不是按会话**：pi 改的是当前飞书会话的模型；这里改的
+   是所有 @mention 共用的那一个自动化。
+6. **选项是固定配置，不是运行时探测**：pi 的 `/thinking` 问运行时拿到模型真实
+   的 thinking levels；这里用 `MODEL_PRESETS`，CLI 不认就报错。
+7. **无法把 `--effort` 清回 agent 默认**：CLI 文档没有「清空」写法（`--model`
+   也一样），所以没有「默认」按钮；想要回默认就在 Orca 里改。
+8. **卡片是 card 1.0，原地重绘走的是 raw card 回调**：和 pi 的定时任务卡同形状，
+   结构由测试固定，但没有在真实租户上验收过（停止按钮的 2.0 卡是验过的）。
+9. **CLI 不可用时没有离线视图**：`/sched` 变成一句纯文本报错（含 CLI 原话），
+   不会拿过期数据糊弄。
+10. **写操作比 pi 严**：pi 的卡片按钮对会话里所有人开放；这里写了 owner gate
+    （pi 没有这个限制，不是缺陷，是更严）。
 
 ## 4. Create the Orca automation
 
@@ -334,6 +478,9 @@ Notes:
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
   for webhook runs; the Feishu reply is the answer surface.
+- Note the automation's id (`orca automations list --json`) and give it to the
+  `/model` card: `npm run setup -- --mention-automation-id <uuid>`. That is the
+  one automation `/model` edits; without it `/model` only reports.
 
 ### Prompt template for the automation
 
@@ -403,8 +550,11 @@ npm start               # node --env-file-if-exists=.env src/index.ts
 npm run dev             # same, with --watch
 npm run setup -- --help # setup flags
 npm run check           # tsc --noEmit
-npm test                # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel — no Feishu app needed
+npm test                # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel, sched/model cards — no Feishu app and no real automation needed
 ```
+
+`npm test` mocks the `orca` CLI (a stub runner plus one real spawn of a stub
+script), so running it never creates, edits or removes an automation.
 
 The bridge listens on `127.0.0.1:$PORT` and holds one Feishu long connection.
 Logs are JSON lines on stdout.
@@ -635,6 +785,11 @@ Notes for the automation prompt:
 | `502` on `/card/*` | Feishu refused the CardKit call: card JSON broke a limit (logged as `card.*_failed`), or the app lacks the card capability |
 | 停止 does nothing | `card.action.trigger` was never added in Event Configuration, or the app version with it was not published |
 | `bridge.stop_requested` logs but the run goes on | expected: the bridge has no Orca run id (see the stop-button section) |
+| `/sched` or `/model` answers with `读不到 Orca…` | the `orca` CLI is not on the bridge's `PATH` (a GUI launch gets a short one): set `ORCA_CLI` to the app bundle binary |
+| A `/sched` button says `只有 suveng 能操作` | `OWNER_OPEN_ID` is unset or does not match the presser; copy `senderOpenId` from a `feishu.mention` line and `npm run setup -- --owner-open-id ou_…` |
+| `改通知到这里` says the prompt has no `FEISHU_NOTIFY_CHAT=` line | the automation was not created from the §3.3 template; add that one line and click again |
+| `/model` shows `没配 ORCA_MENTION_AUTOMATION_ID` | pass the automation's full UUID: `npm run setup -- --mention-automation-id <uuid>` |
+| `bridge.sched_failed … invalid_argument` | Orca refused the flag (e.g. an effort level the agent does not support); the CLI's own sentence is what the card shows |
 | Payload has `text:""` | the message was an attachment with no words; use `attachments` |
 | `bridge.attachment_failed` | the download expired or the scope is missing; the message is still forwarded, the attachment is not |
 

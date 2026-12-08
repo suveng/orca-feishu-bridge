@@ -1,0 +1,74 @@
+/**
+ * The one place where the bridge's message/card handlers are composed.
+ *
+ * Two dispatch chains, both ordered by specificity, and both worth testing on
+ * their own because getting the order wrong is silent:
+ *
+ *   text   `/sched`, `/model` (Orca automations) → `/help`, `/status` (bridge)
+ *          → anything else continues to Orca as ordinary text
+ *   card   `/sched` + `/model` buttons (repaint, plus a text refusal for a
+ *          non-owner) → the reply card's stop button → ignored
+ *
+ * `index.ts` keeps the wiring (config, clients, log) and this file keeps the
+ * order, so a test can drive it with fakes instead of a Feishu app.
+ */
+import type { SchedOutcome } from "./sched-panel.ts";
+import type { SlashEvent } from "./slash-commands.ts";
+
+/** The parts of `SlashActions` the chain passes through untouched. */
+export type HandlerActions = {
+  replyText: (messageId: string, text: string) => Promise<string | undefined>;
+  replyCard: (messageId: string, card: object) => Promise<string | undefined>;
+};
+
+export type CardActionInput = {
+  messageId: string;
+  chatId?: string;
+  operatorOpenId?: string;
+  value: unknown;
+};
+
+export type BridgeHandlerDeps = {
+  /** `/sched` + `/model` (shells out to the orca CLI). */
+  sched: {
+    handleCommand: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
+    handleCardAction: (event: CardActionInput) => Promise<SchedOutcome | undefined>;
+  };
+  /** `/help` + `/status` (bridge-internal only). */
+  slash: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
+  /** Runs before either slash handler, e.g. DM → notify-chat capture. */
+  beforeSlash?: (event: SlashEvent) => void;
+  /** The reply card's stop button. */
+  stop: (value: unknown, operatorOpenId?: string) => Promise<{ card?: object } | undefined>;
+  /** Used for the owner-gate refusal (Feishu has no ephemeral bot message). */
+  replyText: (messageId: string, text: string) => Promise<unknown>;
+  log: (event: string, data?: Record<string, unknown>) => void;
+};
+
+export function createBridgeHandlers(deps: BridgeHandlerDeps) {
+  return {
+    /** Returns true when the bridge answered; false lets Orca see the text. */
+    async onSlashCommand(event: SlashEvent, actions: HandlerActions): Promise<boolean> {
+      deps.beforeSlash?.(event);
+      if (await deps.sched.handleCommand(event, actions)) return true;
+      return deps.slash(event, actions);
+    },
+
+    /** Returns the card to repaint in place, or undefined to leave it alone. */
+    async onCardAction(event: CardActionInput): Promise<object | undefined> {
+      const outcome = await deps.sched.handleCardAction(event);
+      if (!outcome) return await deps.stop(event.value, event.operatorOpenId).then((result) => result?.card);
+
+      if (outcome.text && event.messageId) {
+        // A card update alone is easy to miss, and the refusal is the answer.
+        await deps.replyText(event.messageId, outcome.text).catch((error: unknown) => {
+          deps.log("feishu.card_reply_failed", {
+            messageId: event.messageId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+      return outcome.card;
+    },
+  };
+}

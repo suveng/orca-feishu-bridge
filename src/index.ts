@@ -9,12 +9,15 @@
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
  *   Orca wake  --(POST /notify)-->  this process  --(im.message.create)-->  Feishu chat
  */
-import { resolve } from "node:path";
+import { resolve, dirname } from "node:path";
 import { CardService } from "./card-kit.ts";
 import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
 import { forwardMention } from "./forwarder.ts";
+import { createBridgeHandlers } from "./handlers.ts";
 import { captureNotifyChatId } from "./notify-chat.ts";
+import { createSpawnRunner } from "./orca-cli.ts";
+import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
 import { startReplyServer, type BridgeHealth } from "./server.ts";
 import { createSlashHandler } from "./slash-panel.ts";
@@ -95,13 +98,36 @@ async function main(): Promise<void> {
     group,
     log,
   });
-  const onSlashCommand = async (
-    event: Parameters<typeof handleSlashCommand>[0],
-    actions: Parameters<typeof handleSlashCommand>[1],
-  ): Promise<boolean> => {
-    // A DM is how the owner claims the notify chat; `/help` counts as a message.
-    if (event.chatType === "p2p") captureNotifyChat(event.chatId, "p2p");
-    return handleSlashCommand(event, actions);
+
+  // `/sched` and `/model`: the only commands that shell out to the orca CLI.
+  // Orca owns those automations; this process only reads and asks for edits.
+  const schedPanel = createSchedPanel({
+    run: createSpawnRunner(config.orcaCli),
+    ...(config.ownerOpenId ? { ownerOpenId: config.ownerOpenId } : {}),
+    ...(config.mentionAutomationId ? { mentionAutomationId: config.mentionAutomationId } : {}),
+    presets: config.modelPresets,
+    bridgeDir: dirname(envFilePath()),
+    port: config.port,
+    log,
+  });
+
+  // The dispatch order lives in handlers.ts: `/sched` + `/model` before
+  // `/help` + `/status` for text, sched/model buttons before the stop button for
+  // cards. It is created lazily so it can reach the Feishu client below.
+  let handlers: ReturnType<typeof createBridgeHandlers> | undefined;
+  const bridgeHandlers = (): ReturnType<typeof createBridgeHandlers> => {
+    handlers ??= createBridgeHandlers({
+      sched: schedPanel,
+      slash: handleSlashCommand,
+      // A DM is how the owner claims the notify chat; `/help` counts as a message.
+      beforeSlash: (event) => {
+        if (event.chatType === "p2p") captureNotifyChat(event.chatId, "p2p");
+      },
+      stop: async (value, operatorOpenId) => cards?.handleStop(value, operatorOpenId) ?? undefined,
+      replyText: (messageId, text) => feishu.replyText(messageId, text),
+      log,
+    });
+    return handlers;
   };
 
   const feishu = new FeishuBridge({
@@ -111,7 +137,7 @@ async function main(): Promise<void> {
     inboxDir: config.inboxDir,
     group,
     sentMessages,
-    onSlashCommand,
+    onSlashCommand: (event, actions) => bridgeHandlers().onSlashCommand(event, actions),
     log,
     onMention: async (payload) => {
       rememberMention(payload.message_id, payload.root_id, payload.chat_id);
@@ -123,12 +149,7 @@ async function main(): Promise<void> {
         log,
       });
     },
-    // Stop button: repaint the card, log the thread. Stopping the Orca run
-    // itself needs a run id the bridge never receives (see README).
-    onCardAction: async (event) => {
-      const stopped = await cards?.handleStop(event.value, event.operatorOpenId);
-      return stopped?.card;
-    },
+    onCardAction: (event) => bridgeHandlers().onCardAction(event),
   });
 
   cards = new CardService({
@@ -182,7 +203,10 @@ async function main(): Promise<void> {
     groupPolicy: group.policy,
     groupKeywords: group.keywords,
     replyTrigger: group.replyTrigger,
-    stateFile: config.stateFile,
+    stateFile: config.stateFile,    ownerConfigured: Boolean(config.ownerOpenId),
+    mentionAutomationId: config.mentionAutomationId ?? null,
+    orcaCli: config.orcaCli,
+    modelPresets: config.modelPresets.map((preset) => preset.id),
   });
 
   try {

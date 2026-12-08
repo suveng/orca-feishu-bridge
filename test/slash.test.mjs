@@ -277,15 +277,16 @@ function fakeApi(initial = []) {
   };
 }
 
-test("the panel registers /help and /status, then skips them on a second run", async () => {
+test("the panel registers every advertised command, then skips them on a second run", async () => {
+  const names = SLASH_COMMANDS.map((spec) => spec.command);
   const api = fakeApi();
   const first = await syncSlashCommands(api);
   assert.equal(first.ok, true);
-  assert.deepEqual(first.created, ["help", "status"]);
+  assert.deepEqual(first.created, names);
   assert.deepEqual(first.updated, []);
   const posts = api.calls.filter((call) => call.method === "POST");
-  assert.equal(posts.length, 2);
-  assert.deepEqual(posts.map((call) => call.data.command), ["help", "status"]);
+  assert.equal(posts.length, names.length);
+  assert.deepEqual(posts.map((call) => call.data.command), names);
   // Description carries both locales; the panel is what the user reads.
   assert.ok(posts[0].data.description.i18n.zh_cn);
   assert.ok(posts[0].data.description.i18n.en_us);
@@ -294,7 +295,7 @@ test("the panel registers /help and /status, then skips them on a second run", a
   const second = await syncSlashCommands(api);
   assert.equal(second.ok, true);
   assert.deepEqual(second.created, []);
-  assert.deepEqual(second.skipped, ["help", "status"]);
+  assert.deepEqual(second.skipped, names);
   assert.equal(api.calls.filter((call) => call.method !== "GET").length, 0, "nothing to rewrite");
 });
 
@@ -304,7 +305,7 @@ test("a changed description is PATCHed in place", async () => {
   ]);
   const result = await syncSlashCommands(api);
   assert.deepEqual(result.updated, ["help"]);
-  assert.deepEqual(result.created, ["status"]);
+  assert.deepEqual(result.created, SLASH_COMMANDS.map((spec) => spec.command).filter((name) => name !== "help"));
   const patch = api.calls.find((call) => call.method === "PATCH");
   assert.equal(patch.url, `${API_PATH}/cmd_help`);
   assert.ok(patch.data.description.default_value);
@@ -358,7 +359,9 @@ test("the panel syncs once per process, so a reconnect does not hammer the API",
 });
 
 test("the registered command names match the specs the handler answers", () => {
-  assert.deepEqual(SLASH_COMMANDS.map((spec) => spec.command).sort(), ["help", "status"]);
+  // /sched and /model are answered by sched-panel.ts, the other two here; the
+  // panel advertises exactly the set the bridge recognises.
+  assert.deepEqual(SLASH_COMMANDS.map((spec) => spec.command).sort(), ["help", "model", "sched", "status"]);
   for (const spec of SLASH_COMMANDS) {
     assert.match(spec.command, /^[a-z][a-z0-9_-]{0,31}$/);
     assert.ok(spec.zh && spec.en);

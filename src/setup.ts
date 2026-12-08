@@ -24,8 +24,12 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
+import { isValidAutomationId, isValidChatId, isValidOpenId } from "./sched-prompt.ts";
 import { parseEnvFlag } from "./config.ts";
 import { readEnvValue, upsertEnv } from "./env-file.ts";
+
+// Kept exported from here because setup is where people look for it.
+export { isValidChatId };
 
 /**
  * Extra scopes requested on top of the platform's default app template; the
@@ -155,13 +159,6 @@ export function isValidPort(value: string | undefined): boolean {
   return Number.isInteger(port) && port > 0 && port <= 65535 && String(port) === value.trim();
 }
 
-export function isValidChatId(value: string | undefined): boolean {
-  const chatId = value?.trim();
-  if (!chatId) return false;
-  // Feishu chat ids are `oc_…`; keep the check loose but catch pasted names/URLs.
-  return /^oc_[A-Za-z0-9_-]+$/.test(chatId);
-}
-
 /** `--group-policy` values; an unknown one is rejected instead of defaulted. */
 export function isValidGroupPolicy(value: string | undefined): boolean {
   return isGroupPolicy(value?.trim().toLowerCase());
@@ -181,6 +178,10 @@ export type SetupArgs = {
   groupKeywords?: string;
   /** REPLY_TRIGGER: on | off. */
   replyTrigger?: string;
+  /** OWNER_OPEN_ID: who may use the mutating /sched and /model buttons. */
+  ownerOpenId?: string;
+  /** ORCA_MENTION_AUTOMATION_ID: the automation /model edits. */
+  mentionAutomationId?: string;
   /** Create a new app even when .env already has usable credentials. */
   rescan: boolean;
   help: boolean;
@@ -215,6 +216,12 @@ export function parseArgs(argv: string[]): SetupArgs {
       case "--reply-trigger":
         args.replyTrigger = value();
         break;
+      case "--owner-open-id":
+        args.ownerOpenId = value();
+        break;
+      case "--mention-automation-id":
+        args.mentionAutomationId = value();
+        break;
       case "--rescan":
         args.rescan = true;
         break;
@@ -243,6 +250,12 @@ export const USAGE = `Usage: npm run setup -- [options]
   --group-keywords <s>  comma-separated words that trigger without @ in a
                         group; pass "" to clear
   --reply-trigger <s>   on/off: replying to a bot message continues without @
+  --owner-open-id <id>  the Feishu user (ou_…) allowed to use the mutating
+                        /sched and /model buttons; unset = nobody can (reads
+                        stay open). Read it from a feishu.mention log line
+  --mention-automation-id <uuid>
+                        the "Feishu: answer @mention" automation the /model
+                        card edits (a full id from orca automations list --json)
   --rescan              create another app even if .env already has credentials
   -h, --help            this text`;
 
@@ -282,6 +295,10 @@ export type SetupResult = {
   groupPolicy: GroupPolicy;
   groupKeywords: string[];
   replyTrigger: boolean;
+  /** OWNER_OPEN_ID as it stands after this run (undefined = nobody may mutate). */
+  ownerOpenId?: string;
+  /** ORCA_MENTION_AUTOMATION_ID as it stands after this run. */
+  mentionAutomationId?: string;
   updatedKeys: string[];
 };
 
@@ -400,6 +417,48 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     set("REPLY_TRIGGER", replyTrigger ? "on" : "off");
   }
 
+  // 4c. Owner gate + /model target. Both are only written when given: an empty
+  //     OWNER_OPEN_ID means "nobody may mutate", which is the safe default and
+  //     must not be turned into a placeholder that looks configured.
+  const existingOwner = read("OWNER_OPEN_ID");
+  let ownerOpenId: string | undefined = isValidOpenId(existingOwner) ? existingOwner!.trim() : undefined;
+  if (args.ownerOpenId !== undefined) {
+    const trimmed = args.ownerOpenId.trim();
+    // Empty clears it again (e.g. handing the bot to somebody else).
+    if (trimmed === "") {
+      ownerOpenId = undefined;
+      set("OWNER_OPEN_ID", "");
+    } else {
+      if (!isValidOpenId(trimmed)) {
+        throw new Error(`--owner-open-id must look like a Feishu open id (ou_…), got "${args.ownerOpenId}"`);
+      }
+      ownerOpenId = trimmed;
+      set("OWNER_OPEN_ID", trimmed);
+    }
+  } else if (existingOwner?.trim() && !isValidOpenId(existingOwner)) {
+    notify(`OWNER_OPEN_ID in .env is not an ou_… open id; treating it as unset (pass --owner-open-id to fix it).`);
+  }
+
+  const existingMentionAutomation = read("ORCA_MENTION_AUTOMATION_ID");
+  let mentionAutomationId: string | undefined = isValidAutomationId(existingMentionAutomation)
+    ? existingMentionAutomation!.trim()
+    : undefined;
+  if (args.mentionAutomationId !== undefined) {
+    const trimmed = args.mentionAutomationId.trim();
+    if (trimmed === "") {
+      mentionAutomationId = undefined;
+      set("ORCA_MENTION_AUTOMATION_ID", "");
+    } else {
+      if (!isValidAutomationId(trimmed)) {
+        throw new Error(
+          `--mention-automation-id must be the full automation UUID (orca automations list --json), got "${args.mentionAutomationId}"`,
+        );
+      }
+      mentionAutomationId = trimmed;
+      set("ORCA_MENTION_AUTOMATION_ID", trimmed);
+    }
+  }
+
   if (!existed && !seededFromExample && updatedKeys.length === 0) {
     throw new Error("nothing to write: no app credentials and no values given");
   }
@@ -476,6 +535,8 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     groupPolicy,
     groupKeywords,
     replyTrigger,
+    ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
+    ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
     updatedKeys,
   };
 }
@@ -565,6 +626,18 @@ async function main(): Promise<void> {
   if (result.groupPolicy === "open") {
     console.log("  `open` needs the sensitive im:message.group_msg scope; without it Feishu only sends @mentions.");
   }
+  if (result.ownerOpenId) {
+    console.log(`Owner gate: ${result.ownerOpenId} may use the /sched and /model buttons.`);
+  } else {
+    console.log("Owner gate: not configured — nobody can use the /sched and /model buttons yet.");
+    console.log("  Read the owner's open id from a `feishu.mention` log line (senderOpenId, ou_…), then:");
+    console.log("  npm run setup -- --owner-open-id ou_xxx");
+  }
+  if (result.mentionAutomationId) {
+    console.log(`/model edits automation ${result.mentionAutomationId}.`);
+  } else {
+    console.log("  /model needs ORCA_MENTION_AUTOMATION_ID: npm run setup -- --mention-automation-id <uuid>");
+  }
 
   console.log("");
   console.log("Next steps");
@@ -573,7 +646,7 @@ async function main(): Promise<void> {
   console.log("2. Events & Callbacks → Event Configuration: keep the long-connection mode and add");
   console.log("   the event im.message.receive_v1 and (for the card stop button) card.action.trigger.");
   console.log("   Features → Bot: enable the bot capability. After the first publish the bridge also");
-  console.log("   registers /help and /status in the `/` dropdown (logged as feishu.slash_registered).");
+  console.log("   registers /help, /status, /sched and /model in the `/` dropdown (logged as feishu.slash_registered).");
   if (result.webhookMissing) {
     console.log(`3. The automation URL is still missing: click Copy URL on the automation card and`);
     console.log(`   run: npm run setup -- --orca-webhook '<url>'`);

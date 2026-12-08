@@ -480,6 +480,9 @@ export class FeishuBridge {
         chatId: payload.chat_id,
         rootId: payload.root_id,
         sender: payload.sender_name,
+        // The open id is here so the owner can copy it into OWNER_OPEN_ID
+        // (README §3.3); it is not a secret, it is the person's app-scoped id.
+        senderOpenId: payload.sender_open_id,
         quoteChars: payload.quote?.length ?? 0,
         attachments: payload.attachments?.length ?? 0,
         attachmentErrors: context.errors.length,

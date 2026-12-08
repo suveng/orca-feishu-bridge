@@ -50,6 +50,16 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     zh: "查看桥接状态：飞书连接、通知会话、收件箱",
     en: "Bridge status: Feishu connection, notify chat, inbox",
   },
+  {
+    command: "sched",
+    zh: "飞书建的定时任务：列表、暂停/恢复、删除、改通知会话",
+    en: "Feishu-created scheduled tasks: list, pause/resume, delete, retarget the notify chat",
+  },
+  {
+    command: "model",
+    zh: "切换回答用的模型 / 思考强度（改 Orca 里的 @mention 自动化）",
+    en: "Switch the answering model / reasoning effort on the Orca @mention automation",
+  },
 ];
 
 const API_PATH = "/open-apis/application/v7/app_slash_commands";
