@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { CardNotFoundError, CardService } from "../src/card-kit.ts";
+import { CardNotFoundError, CardService, SHUTDOWN_INTERRUPT_ANSWER } from "../src/card-kit.ts";
 import { STOP_ACTION } from "../src/card.ts";
 import { startReplyServer } from "../src/server.ts";
 
@@ -279,6 +279,180 @@ test("stop on an unknown message logs bridge.stop_unknown_card", async () => {
   const unknown = logs.find((entry) => entry.event === "bridge.stop_unknown_card");
   assert.equal(unknown.replyToMessageId, "om_gone");
   assert.equal(unknown.rootId, "om_root");
+});
+
+// ------------------------------------------------- shutdown card finalization
+
+/** Like service(), but createCard hands out the given ids in order. */
+function multiService(ids) {
+  const { calls, api } = fakeApi();
+  let n = 0;
+  api.createCard = async (card) => {
+    calls.push({ op: "createCard", card });
+    return { card_id: ids[n++] ?? `card-${n}`, code: 0 };
+  };
+  const logs = [];
+  const cards = new CardService({ api, log: (event, data) => logs.push({ event, ...data }) });
+  return { cards, calls, logs, api };
+}
+
+test("shutdown registry tracks live ownership and clears on release/finish", async () => {
+  const { cards, calls, logs } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  assert.equal(cards.captureShutdownCards(), 0, "a card nobody streams into is not captured");
+
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({ answer: "x" }));
+  assert.equal(cards.captureShutdownCards(), 1, "a live turn card is captured");
+
+  cards.releaseMirror("card-1");
+  assert.equal(cards.captureShutdownCards(), 0, "a released card is not captured");
+  await cards.finalizeShutdownCards();
+  assert.ok(!calls.some((call) => call.op === "putCard"), "nothing repainted");
+  assert.ok(!logs.some((entry) => entry.event.startsWith("bridge.shutdown_card")));
+
+  // A normal finish also clears it: finish first, then shut down.
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({ answer: "x" }));
+  await cards.finalStructured("card-1", { status: "done", answer: "real answer" });
+  assert.equal(cards.captureShutdownCards(), 0, "a finished card is not captured");
+});
+
+test("a card finished between capture and finalize is not repainted", async () => {
+  const { cards, calls, logs } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({ answer: "x" }));
+  assert.equal(cards.captureShutdownCards(), 1);
+  // The normal turn end wins the race before the finalizer runs.
+  await cards.finalStructured("card-1", { status: "done", answer: "real answer" });
+  const repaints = calls.filter((call) => call.op === "putCard").length;
+  await cards.finalizeShutdownCards();
+  assert.equal(calls.filter((call) => call.op === "putCard").length, repaints, "no extra repaint");
+  assert.ok(!logs.some((entry) => entry.event.startsWith("bridge.shutdown_card")));
+});
+
+test("shutdown repaints one active turn card as stopped with the interruption text", async () => {
+  const { cards, calls, logs } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.update("card-1", "🔧 bash: ls\n\n---\n\npartial", "mirror");
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({
+    botName: "gh",
+    elapsedMs: 5_000,
+    steps: [{ name: "bash", hint: "ls" }],
+    maxSteps: 12,
+    answer: "partial",
+    sessionTitle: "Home",
+  }));
+  assert.equal(cards.captureShutdownCards(), 1);
+  // RunMirror.stop()/releaseMirror runs before the finalizer: the captured
+  // provider must still render the turn's real steps.
+  cards.releaseMirror("card-1");
+  await cards.finalizeShutdownCards();
+
+  assert.equal(cards.get("card-1").status, "stopped");
+  const settings = calls.filter((call) => call.op === "putSettings").at(-1);
+  assert.equal(settings.settings.config.streaming_mode, false, "streaming closed");
+  const full = calls.filter((call) => call.op === "putCard").at(-1).card;
+  assert.equal(full.header.template, "grey");
+  assert.equal(full.header.title.content, "gh · 已停止");
+  const panel = full.body.elements.find((e) => e.tag === "collapsible_panel");
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.elements[0].content, "🔧 bash: ls", "the turn's real steps survive");
+  const answer = full.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
+  assert.equal(answer.content, SHUTDOWN_INTERRUPT_ANSWER);
+  assert.match(full.body.elements.at(-1).content, /用时 5\.0s · 会话 Home/);
+  assert.ok(!JSON.stringify(full).includes(STOP_ACTION));
+  const finalized = logs.filter((entry) => entry.event === "bridge.shutdown_card_finalized");
+  assert.deepEqual(finalized.map((entry) => entry.cardId), ["card-1"]);
+});
+
+test("shutdown repaints two active cards, including one with bare mirror ownership", async () => {
+  const { cards, calls, logs } = multiService(["card-1", "card-2"]);
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in2" });
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({ botName: "gh", steps: [{ name: "bash", hint: "ls" }], answer: "partial" }));
+  cards.claimMirror("card-2"); // mirror ownership without a registered context
+  assert.equal(cards.captureShutdownCards(), 2);
+  await cards.finalizeShutdownCards();
+
+  const repaints = calls.filter((call) => call.op === "putCard");
+  assert.deepEqual(repaints.map((call) => call.cardId).sort(), ["card-1", "card-2"]);
+  for (const call of repaints) {
+    assert.equal(call.card.header.template, "grey");
+    const answer = call.card.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
+    assert.equal(answer.content, SHUTDOWN_INTERRUPT_ANSWER);
+  }
+  assert.equal(cards.get("card-1").status, "stopped");
+  assert.equal(cards.get("card-2").status, "stopped");
+  assert.deepEqual(
+    logs.filter((entry) => entry.event === "bridge.shutdown_card_finalized").map((entry) => entry.cardId).sort(),
+    ["card-1", "card-2"],
+  );
+});
+
+test("a shutdown repaint that throws is logged and never blocks the other cards", async () => {
+  const { cards, calls, logs, api } = multiService(["card-1", "card-2"]);
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in2" });
+  cards.claimMirror("card-1");
+  cards.claimMirror("card-2");
+  const putCard = api.putCard;
+  api.putCard = async (cardId, card, sequence, uuid) => {
+    if (cardId === "card-1") throw new Error("cardkit exploded");
+    return putCard(cardId, card, sequence, uuid);
+  };
+  cards.captureShutdownCards();
+  await cards.finalizeShutdownCards(); // must resolve, not reject
+
+  const failed = logs.find((entry) => entry.event === "bridge.shutdown_card_failed");
+  assert.equal(failed.cardId, "card-1");
+  assert.match(failed.error, /cardkit exploded/);
+  const finalized = logs.filter((entry) => entry.event === "bridge.shutdown_card_finalized");
+  assert.deepEqual(finalized.map((entry) => entry.cardId), ["card-2"], "the healthy card still finalized");
+  assert.equal(cards.get("card-2").status, "stopped");
+  assert.ok(calls.some((call) => call.op === "putCard" && call.cardId === "card-2"));
+});
+
+test("a hung shutdown repaint hits the per-card timeout and exit stays bounded", async () => {
+  const { cards, logs, api } = multiService(["card-1", "card-2"]);
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in2" });
+  cards.claimMirror("card-1");
+  cards.claimMirror("card-2");
+  const putCard = api.putCard;
+  api.putCard = (cardId, card, sequence, uuid) =>
+    cardId === "card-1" ? new Promise(() => {}) : putCard(cardId, card, sequence, uuid);
+  cards.captureShutdownCards();
+  const startedAt = Date.now();
+  await cards.finalizeShutdownCards({ perCardTimeoutMs: 50, totalBudgetMs: 500 });
+  assert.ok(Date.now() - startedAt < 1_000, "the hung card cannot hold shutdown open");
+
+  const failed = logs.find((entry) => entry.event === "bridge.shutdown_card_failed");
+  assert.equal(failed.cardId, "card-1");
+  assert.match(failed.error, /timed out/);
+  assert.deepEqual(
+    logs.filter((entry) => entry.event === "bridge.shutdown_card_finalized").map((entry) => entry.cardId),
+    ["card-2"],
+  );
+});
+
+test("shutdown with no active card does nothing new", async () => {
+  const { cards, calls, logs } = service();
+  // The common case: a card the run drives itself (no mirror/session owner).
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  assert.equal(cards.captureShutdownCards(), 0);
+  await cards.finalizeShutdownCards();
+  assert.deepEqual(calls.map((call) => call.op), ["createCard", "replyCard"], "no extra API calls");
+  assert.ok(!logs.some((entry) => entry.event.startsWith("bridge.shutdown_card")));
+
+  // And a process that never created a card at all.
+  const empty = service();
+  assert.equal(empty.cards.captureShutdownCards(), 0);
+  await empty.cards.finalizeShutdownCards();
+  assert.equal(empty.calls.length, 0);
 });
 
 // ---------------------------------------------------------------- endpoints
