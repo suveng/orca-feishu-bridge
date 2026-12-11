@@ -10,6 +10,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { CARD_MAX_BYTES, cardByteSize } from "../src/card.ts";
 import { CardService } from "../src/card-kit.ts";
 import { loadConfig } from "../src/config.ts";
 import { SentMessageStore } from "../src/sent-messages.ts";
@@ -241,6 +242,96 @@ test("a bound turn sends into the session, streams only NEW entries, finalizes d
   assert.deepEqual(settled, [{ messageId: "om_in", outcome: "done" }]);
   assert.deepEqual(acked, ["om_in"]);
   assert.equal(bindings.get(KEY).sessionId, SID, "the binding is untouched by the turn");
+});
+
+// ---------------------------------------------------------------------------
+// The FINAL body keeps the step list (regression: it used to be dropped)
+// ---------------------------------------------------------------------------
+
+const TURN_ECHO = msg("user", "[飞书群聊] Tester（ou_owner）:\nhello");
+
+test("the final card keeps the step list above the answer", async () => {
+  const { router, events } = setup({
+    reads: TURN_READS, waits: DONE_WAITS,
+    bindings: { [KEY]: { sessionId: SID, title: "T", boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+  assert.equal(finals[0].text, "🔧 bash\n\n---\n\nnew answer");
+});
+
+test("a no-step turn finalizes with the answer alone, no stray divider", async () => {
+  const { router, events } = setup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, TURN_ECHO, msg("assistant", "plain answer")], state: "done" },
+    ],
+    waits: DONE_WAITS,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].text, "plain answer");
+  assert.ok(!finals[0].text.includes("---"), "no divider without steps");
+});
+
+test("a step-only turn still shows its steps in the final card", async () => {
+  const { router, events } = setup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, TURN_ECHO, tool("bash", "running")], state: "working" },
+      { entries: [...HISTORY, TURN_ECHO, tool("bash")], state: "done" },
+    ],
+    waits: DONE_WAITS,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+  assert.equal(finals[0].text, "🔧 bash");
+});
+
+test("a failed turn keeps the reason prefix AND the step list", async () => {
+  const { router, events } = setup({
+    reads: TURN_READS,
+    waits: [{ status: "timed_out", stage: "running" }, { status: "done", outcome: "failed" }],
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "red");
+  assert.match(finals[0].text, /\*\*会话回合失败\*\*/);
+  assert.match(finals[0].text, /new answer/);
+  assert.match(finals[0].text, /🔧 bash/);
+  assert.ok(finals[0].text.indexOf("🔧") < finals[0].text.indexOf("**会话回合失败**"), "steps stay above the reason");
+});
+
+test("many long steps + a long answer stay under the card byte limit", async () => {
+  // The answer fits alone but NOT with the full step section: the budget must
+  // drop the oldest steps, never cut the answer.
+  const overhead = cardByteSize("");
+  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
+  const tools = Array.from({ length: 30 }, (_, i) => tool(`tool_${i}_${"x".repeat(80)}`));
+  const { router, events } = setup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, TURN_ECHO, ...tools, msg("assistant", answer)], state: "done" },
+    ],
+    waits: DONE_WAITS,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+  assert.ok(cardByteSize(finals[0].text) <= CARD_MAX_BYTES, `final card ${cardByteSize(finals[0].text)}B > ${CARD_MAX_BYTES}B`);
+  assert.ok(finals[0].text.endsWith(answer), "the answer is never cut to make room for steps");
+  assert.match(finals[0].text, /earlier steps omitted/);
 });
 
 test("a failed send (agent_unknown) finalizes the card failed with the rebind hint", async () => {

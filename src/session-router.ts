@@ -40,7 +40,7 @@ import {
 } from "./orca-session.ts";
 import { OrcaCliError, type OrcaRunner } from "./orca-cli.ts";
 import type { MentionPayload } from "./payload.ts";
-import { renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
+import { renderFinalMirrorBody, renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
 import { bindingKeyFor, type SessionBindingStore } from "./session-bindings.ts";
 
 /** Default poll interval: one read + render pass every 1.5s (same as mirror). */
@@ -611,13 +611,17 @@ export class SessionTurnStream {
 
   private async finish(status: CardFinalStatus, reason?: string): Promise<void> {
     if (!this.cardRunning()) return;
-    const { texts } = this.renderParts();
+    const { steps, texts } = this.renderParts();
     const answer = texts.join("\n\n");
     let text: string;
     if (status === "failed") {
-      text = `**会话回合失败**：${reason ?? "unknown error"}${answer ? `\n\n---\n\n${answer}` : ""}`;
+      const failure = `**会话回合失败**：${reason ?? "unknown error"}${answer ? `\n\n---\n\n${answer}` : ""}`;
+      text = renderFinalMirrorBody({ steps, text: failure, maxSteps: this.options.maxSteps });
     } else {
-      text = answer || "（会话已结束，没有文本回答）";
+      // Keep the step list the streaming frames showed: the final body is
+      // progress + divider + answer, never the answer alone. No steps renders
+      // exactly as before; a step-only turn still shows its steps.
+      text = renderFinalMirrorBody({ steps, text: answer, maxSteps: this.options.maxSteps }) || "（会话已结束，没有文本回答）";
     }
     try {
       await this.options.cards.final(this.options.cardId, text, status);

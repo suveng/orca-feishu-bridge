@@ -29,7 +29,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CARD_MAX_BYTES } from "../src/card.ts";
+import { CARD_MAX_BYTES, cardByteSize } from "../src/card.ts";
 import { CardService } from "../src/card-kit.ts";
 import { loadConfig } from "../src/config.ts";
 import { forwardMentionWithCard } from "../src/forwarder.ts";
@@ -38,6 +38,7 @@ import {
   createOrcaAutomationChatLookup,
   createOrcaChatTitleLookup,
   DEFAULT_MIRROR_STALE_MS,
+  renderFinalMirrorBody,
   renderMirrorBody,
   resolveMirrorTarget,
   RunMirror,
@@ -1121,7 +1122,7 @@ test("an external /card/final (or stop) wins: the mirror stands down without ove
 // Ending the card
 // ---------------------------------------------------------------------------
 
-test("run completed: the card ends done with the LAST assistant text, reaction settles", async () => {
+test("run completed: the card ends done with the step list + LAST assistant text, reaction settles", async () => {
   const files = new Map([
     [
       "target.jsonl",
@@ -1142,7 +1143,7 @@ test("run completed: the card ends done with the LAST assistant text, reaction s
   const finalCard = r.finalCards().at(-1);
   assert.equal(finalCard.header.title.content, "回复");
   assert.equal(finalCard.header.template, "green");
-  assert.equal(finalCard.body.elements[0].content, "LAST ANSWER");
+  assert.equal(finalCard.body.elements[0].content, "🔧 bash: ls\n\n---\n\nLAST ANSWER");
   assert.deepEqual(r.finals, ["done"]);
   assert.equal(r.cards.isMirrorOwned(r.cardId), false);
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_final" && l.status === "done"));
@@ -1337,6 +1338,101 @@ test("mirrored final: a run with no transcript content at all ends on a neutral 
   const body = r.finalCards().at(-1).body.elements[0].content;
   assert.ok(body.trim().length > 0);
   assert.match(body, /without text/);
+});
+
+test("mirrored final keeps the step list above the answer (regression: steps were dropped)", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content:
+          sessionHead(RUN.title) +
+          assistant([toolCall("bash", { command: "ls" }), toolCall("read", { path: "/a.ts" })], T0 + 3000) +
+          assistant([textBlock("FINAL ANSWER")], T0 + 6000),
+        mtimeMs: T0 + 7000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.equal(body, "🔧 bash: ls\n🔧 read: /a.ts\n\n---\n\nFINAL ANSWER");
+});
+
+test("mirrored final: a no-step turn renders the answer alone, no stray divider", async () => {
+  const files = new Map([
+    ["target.jsonl", { content: sessionHead(RUN.title) + assistant([textBlock("PLAIN ANSWER")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.equal(body, "PLAIN ANSWER");
+  assert.ok(!body.includes("---"), "no divider without steps");
+});
+
+test("mirrored final: a step-only turn shows its steps, never an empty card", async () => {
+  const files = new Map([
+    ["target.jsonl", { content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" })], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed", output: undefined };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /🔧 bash: ls/);
+  assert.match(body, /without text/, "the neutral line still names the missing answer");
+});
+
+test("mirrored final: a failed run keeps the reason prefix AND the step list", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" }), textBlock("partial work")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "failed", error: "model refused" };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /\*\*Run failed\*\*: model refused/);
+  assert.match(body, /partial work/);
+  assert.match(body, /🔧 bash: ls/);
+  assert.ok(body.indexOf("🔧") < body.indexOf("**Run failed**"), "steps stay above the reason");
+});
+
+test("mirrored final: many long steps + a long answer stay under the card byte limit", async () => {
+  // Size the answer so it fits alone but NOT together with the full step
+  // section: the budget must drop the oldest steps, never cut the answer.
+  const overhead = cardByteSize("");
+  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
+  const tools = Array.from({ length: 30 }, (_, i) => toolCall("bash", { command: `step-${i}-${"x".repeat(150)}` }));
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant(tools, T0 + 3000) + assistant([textBlock(answer)], T0 + 6000),
+        mtimeMs: T0 + 7000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES, `final card ${cardByteSize(body)}B > ${CARD_MAX_BYTES}B`);
+  assert.ok(body.endsWith(answer), "the answer is never cut to make room for steps");
+  assert.match(body, /step-29-/, "the newest step survives");
+  assert.doesNotMatch(body, /step-18-/, "the oldest shown step was dropped for budget");
+  assert.match(body, /earlier steps omitted/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1691,4 +1787,38 @@ test("renderMirrorBody: progress only, text only, and the step cap marker", () =
   assert.match(capped, /🔧 read: \/a\.ts/);
   assert.doesNotMatch(capped, /bash: ls/);
   assert.match(capped, /---\n\nanswer/);
+});
+
+test("renderFinalMirrorBody: steps above the answer; no steps unchanged; step-only progress", () => {
+  const steps = [{ name: "bash", hint: "ls" }, { name: "read", hint: "/a.ts" }];
+  assert.equal(
+    renderFinalMirrorBody({ steps, text: "answer", maxSteps: 12 }),
+    "🔧 bash: ls\n🔧 read: /a.ts\n\n---\n\nanswer",
+  );
+  assert.equal(renderFinalMirrorBody({ steps: [], text: "answer", maxSteps: 12 }), "answer");
+  assert.equal(renderFinalMirrorBody({ steps, text: "", maxSteps: 12 }), "🔧 bash: ls\n🔧 read: /a.ts");
+  const capped = renderFinalMirrorBody({ steps, text: "answer", maxSteps: 1 });
+  assert.match(capped, /1 earlier steps omitted/);
+  assert.match(capped, /🔧 read: \/a\.ts/);
+});
+
+test("renderFinalMirrorBody: over budget drops the OLDEST steps, never cuts the answer", () => {
+  const overhead = cardByteSize("");
+  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
+  const steps = Array.from({ length: 30 }, (_, i) => ({ name: "bash", hint: `step-${i}-${"x".repeat(120)}` }));
+  const body = renderFinalMirrorBody({ steps, text: answer, maxSteps: 12 });
+  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES);
+  assert.ok(body.endsWith(answer), "the answer survives intact");
+  assert.match(body, /step-29-/, "the newest step survives");
+  assert.doesNotMatch(body, /step-18-/, "the oldest shown step was dropped for budget");
+  assert.match(body, /earlier steps omitted/);
+});
+
+test("renderFinalMirrorBody: an answer that alone exceeds the budget is fitted, steps yield first", () => {
+  const huge = "B".repeat(CARD_MAX_BYTES + 5000);
+  const steps = [{ name: "bash", hint: "ls" }];
+  const body = renderFinalMirrorBody({ steps, text: huge, maxSteps: 12 });
+  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES);
+  assert.ok(!body.includes("🔧"), "every step yielded before the answer was fitted");
+  assert.ok(body.startsWith("B"), "the answer head is kept, with the truncation marker");
 });

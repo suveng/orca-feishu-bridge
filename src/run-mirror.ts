@@ -98,7 +98,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { CARD_MAX_BYTES, fitCardBody, type CardFinalStatus } from "./card.ts";
+import { CARD_MAX_BYTES, cardByteSize, fitCardBody, type CardFinalStatus } from "./card.ts";
 import type { CardService } from "./card-kit.ts";
 import { callOrca, type OrcaRunner } from "./orca-cli.ts";
 
@@ -330,18 +330,42 @@ export function compactToolHint(args: unknown): string {
  * the whole card stays under the CardKit limit even for a very long run.
  */
 export function renderMirrorBody(input: { steps: MirrorStep[]; texts: string[]; maxSteps: number }): string {
-  const shown = input.steps.slice(-input.maxSteps);
-  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
-  if (input.steps.length > shown.length) {
-    lines.unshift(`…(${input.steps.length - shown.length} earlier steps omitted)`);
-  }
-  const progress = lines.join("\n");
+  const progress = progressSection(input.steps, input.maxSteps);
   const text = input.texts.join("\n\n");
   if (!progress) return text;
   if (!text) return progress;
   // fitCardBody measures the full running-card JSON (~700B overhead); keep a margin.
   const budget = Math.max(CARD_MAX_BYTES - Buffer.byteLength(progress, "utf8") - 1024, 1024);
   return `${progress}\n\n---\n\n${fitCardBody(text, budget).text}`;
+}
+
+/** Step lines (newest last, capped) with the omission marker; "" when no steps. */
+function progressSection(steps: MirrorStep[], maxSteps: number): string {
+  const shown = steps.slice(-maxSteps);
+  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
+  if (steps.length > shown.length) {
+    lines.unshift(`…(${steps.length - shown.length} earlier steps omitted)`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * The FINAL body: the progress section ABOVE the answer, like a streaming
+ * frame, so the finished card still shows what the run did. Unlike the
+ * streaming render the answer is never cut to make room for steps: when the
+ * pair exceeds the card budget the OLDEST steps are dropped first (the
+ * omission marker counts them); only an answer that alone exceeds the budget
+ * is fitted. No steps: the text alone, exactly as before (no stray divider).
+ */
+export function renderFinalMirrorBody(input: { steps: MirrorStep[]; text: string; maxSteps: number }): string {
+  if (input.steps.length === 0) return input.text;
+  const answer = fitCardBody(input.text).text;
+  if (!answer) return progressSection(input.steps, input.maxSteps);
+  for (let cap = Math.min(input.maxSteps, input.steps.length); cap > 0; cap -= 1) {
+    const body = `${progressSection(input.steps, cap)}\n\n---\n\n${answer}`;
+    if (cardByteSize(body) <= CARD_MAX_BYTES) return body;
+  }
+  return answer;
 }
 
 /** session_info.name from the head of a session file (it sits in the first lines). */
@@ -891,17 +915,15 @@ export class RunMirror {
       text = `**Run failed**: ${nonBlank(reason) ?? "unknown error"}${nonBlank(lastText) ? `\n\n---\n\n${lastText}` : ""}`;
     } else {
       // Never an empty body: a tool-only run has no assistant text, and the
-      // output snapshot can be blank too — fall back to the progress render,
-      // then to a neutral line naming the outcome.
-      text = firstNonBlank(
-        lastText,
-        this.run?.output,
-        renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps }),
-        noTextLine(status),
-      );
+      // output snapshot can be blank too — fall back to a neutral line naming
+      // the outcome (the step list is kept separately, above the text).
+      text = firstNonBlank(lastText, this.run?.output, noTextLine(status));
     }
+    // The final frame keeps the progress section the streaming frames showed;
+    // dropping it here made the finished card look like it never had steps.
+    const body = renderFinalMirrorBody({ steps: this.steps, text, maxSteps: this.maxSteps });
     try {
-      await this.options.cards.final(this.options.cardId, text, status);
+      await this.options.cards.final(this.options.cardId, body, status);
     } catch (error) {
       // Leave the phase as is: the next tick retries, the card must end final.
       this.log("bridge.mirror_final_failed", { status, error: errorMessage(error) });
@@ -910,7 +932,7 @@ export class RunMirror {
     this.log("bridge.mirror_final", {
       status,
       steps: this.steps.length,
-      textChars: text.length,
+      textChars: body.length,
       skippedLines: this.skippedLines,
       ...(reason ? { reason } : {}),
     });
