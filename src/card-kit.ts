@@ -17,12 +17,14 @@
  */
 import {
   buildCard,
+  buildFinalCard,
   parseStopActionValue,
   sanitizeCardMarkdown,
   CARD_CONTENT_ELEMENT_ID,
   CARD_MAX_BYTES,
   type CardFinalStatus,
   type CardStatus,
+  type FinalCardInput,
 } from "./card.ts";
 
 /** The subset of the CardKit API this bridge uses; injectable for tests. */
@@ -173,6 +175,12 @@ export class CardService {
   private readonly cards = new Map<string, CardState>();
   /** Cards whose content a RunMirror owns; API updates on them are ignored. */
   private readonly mirrorOwned = new Set<string>();
+  /**
+   * Live turn context per card, registered by the mirror / session stream that
+   * owns it. The stop button reads it so its repaint is the same style-A final
+   * card (real steps/elapsed/answer), not a bare text repaint.
+   */
+  private readonly turnContexts = new Map<string, () => Omit<FinalCardInput, "status">>();
 
   constructor(options: CardServiceOptions) {
     this.api = options.api;
@@ -266,35 +274,13 @@ export class CardService {
   /**
    * POST /card/final: stop streaming, then repaint the whole card with the
    * final status (a card whose streaming mode stays on keeps saying 回复中).
+   * TEXT-ONLY path, kept for the HTTP API (the automation run drives its own
+   * card) — the bridge's two reply paths use finalStructured below.
    */
   async final(cardId: string, text: string | undefined, status: CardFinalStatus): Promise<CardState> {
     const state = this.get(cardId);
     if (text !== undefined) state.fullText = text;
-
-    if (state.status === "running") {
-      const normalized = sanitizeCardMarkdown(state.fullText).trim();
-      // Must land before streaming_mode is turned off; afterwards this endpoint rejects.
-      if (normalized && normalized !== state.lastSent && Buffer.byteLength(normalized, "utf8") <= CARD_MAX_BYTES) {
-        try {
-          const sequence = state.sequence++;
-          await this.api.putContent(state.cardId, CARD_CONTENT_ELEMENT_ID, normalized, sequence, this.uuid(state, sequence));
-          state.lastSent = normalized;
-        } catch (error) {
-          this.log("card.final_content_failed", { cardId, error: errorMessage(error) });
-        }
-      }
-      const sequence = state.sequence++;
-      const settings = {
-        config: { streaming_mode: false, summary: { content: (normalized.slice(0, 50) || "Orca").replace(/\s+/g, " ") } },
-      };
-      try {
-        await this.api.putSettings(state.cardId, settings, sequence, this.uuid(state, sequence));
-      } catch (error) {
-        // A stuck streaming card is cosmetic; the header repaint below still matters.
-        this.log("card.settings_failed", { cardId, error: errorMessage(error) });
-      }
-    }
-
+    await this.closeStreaming(state);
     const card = buildCard({
       status,
       body: state.fullText,
@@ -303,14 +289,57 @@ export class CardService {
       rootId: state.rootId,
       chatId: state.chatId,
     });
+    return this.repaintFinal(state, card, status);
+  }
+
+  /**
+   * The structured FINAL repaint (style A): thin status header, collapsed
+   * steps panel, one answer markdown element, grey notation footer. Both
+   * bridge reply paths (session-router, run-mirror) finalize through here.
+   */
+  async finalStructured(cardId: string, input: FinalCardInput): Promise<CardState> {
+    const state = this.get(cardId);
+    if (input.answer !== undefined) state.fullText = input.answer;
+    await this.closeStreaming(state);
+    return this.repaintFinal(state, buildFinalCard(input), input.status);
+  }
+
+  /** Push the last text into the streaming element, then turn streaming off. */
+  private async closeStreaming(state: CardState): Promise<void> {
+    if (state.status !== "running") return;
+    const normalized = sanitizeCardMarkdown(state.fullText).trim();
+    // Must land before streaming_mode is turned off; afterwards this endpoint rejects.
+    if (normalized && normalized !== state.lastSent && Buffer.byteLength(normalized, "utf8") <= CARD_MAX_BYTES) {
+      try {
+        const sequence = state.sequence++;
+        await this.api.putContent(state.cardId, CARD_CONTENT_ELEMENT_ID, normalized, sequence, this.uuid(state, sequence));
+        state.lastSent = normalized;
+      } catch (error) {
+        this.log("card.final_content_failed", { cardId: state.cardId, error: errorMessage(error) });
+      }
+    }
+    const sequence = state.sequence++;
+    const settings = {
+      config: { streaming_mode: false, summary: { content: (normalized.slice(0, 50) || "Orca").replace(/\s+/g, " ") } },
+    };
+    try {
+      await this.api.putSettings(state.cardId, settings, sequence, this.uuid(state, sequence));
+    } catch (error) {
+      // A stuck streaming card is cosmetic; the header repaint below still matters.
+      this.log("card.settings_failed", { cardId: state.cardId, error: errorMessage(error) });
+    }
+  }
+
+  /** The full-card repaint both final paths share. */
+  private async repaintFinal(state: CardState, card: object, status: CardFinalStatus): Promise<CardState> {
     const sequence = state.sequence++;
     const result = await this.api.putCard(state.cardId, card, sequence, this.uuid(state, sequence));
     if (result.code !== undefined && result.code !== 0) {
-      this.log("card.final_failed", { cardId, status, code: result.code, msg: result.msg });
+      this.log("card.final_failed", { cardId: state.cardId, status, code: result.code, msg: result.msg });
       throw new Error(`cardkit full update failed: ${result.msg ?? result.code}`);
     }
     state.status = status;
-    this.log("card.final", { cardId, status, chars: state.fullText.length, messageId: state.messageId });
+    this.log("card.final", { cardId: state.cardId, status, chars: state.fullText.length, messageId: state.messageId });
     return state;
   }
 
@@ -352,6 +381,14 @@ export class CardService {
     });
 
     if (!alreadyStopped) {
+      // A live mirror/session turn registered its context: the stop repaint is
+      // the same style-A final card, with the turn's real steps and answer.
+      const provider = this.turnContexts.get(state.cardId);
+      if (provider) {
+        const input: FinalCardInput = { ...provider(), status: "stopped" };
+        await this.finalStructured(state.cardId, input);
+        return { state, card: buildFinalCard(input) };
+      }
       await this.final(state.cardId, undefined, "stopped");
     }
     return {
@@ -374,6 +411,16 @@ export class CardService {
 
   releaseMirror(cardId: string): void {
     this.mirrorOwned.delete(cardId);
+    this.turnContexts.delete(cardId);
+  }
+
+  /**
+   * The owning mirror/session stream registers a live view of its turn so the
+   * stop button can repaint style A with real steps/elapsed/answer. Cleared
+   * when ownership is released (the turn ended or stood down).
+   */
+  setTurnContext(cardId: string, provider: () => Omit<FinalCardInput, "status">): void {
+    this.turnContexts.set(cardId, provider);
   }
 
   isMirrorOwned(cardId: string): boolean {
@@ -402,6 +449,7 @@ export class CardService {
       if (oldest.done) break;
       this.cards.delete(oldest.value);
       this.mirrorOwned.delete(oldest.value);
+      this.turnContexts.delete(oldest.value);
     }
   }
 
