@@ -883,3 +883,209 @@ test("R9: echo compacted and the window EQUALS a baseline suffix — honest fail
   assert.ok(elapsed < 5_000, `failed final took ${elapsed}ms — it must not wait for the 60s deadline`);
   assert.ok(waitCalls() < 100, `waiter spun ${waitCalls()} chunks after unalignable`);
 });
+
+// ---------------------------------------------------------------------------
+// Review v4: the history boundary needs POSITIVE continuation proof, and
+// "turn started" is sticky. The v3 fix only passed because the colliding pair
+// sat at the baseline HEAD; moving it to the baseline SUFFIX (A1/A1b/A3/A9b),
+// dropping the echo from prevWindow (A4/A5/A6b), or never seeing it (A4) brought
+// the same false-fail / silent-truncation back. Adapted from the reviewer's
+// /tmp/pr2-attacks-v4.mjs (each fails on 480f78e, passes after). Governing rule:
+// rendering too much is acceptable; losing turn content / falsely failing is not.
+// ---------------------------------------------------------------------------
+
+const suffixBaseline = () => [...Array.from({ length: 98 }, (_, i) => msg("assistant", `history ${i}`)), tool("bash"), tool("read")];
+const prefixBaseline = () => [tool("bash"), tool("read"), ...Array.from({ length: 98 }, (_, i) => msg("assistant", `history ${i}`))];
+
+test("A1: R7c mirror — colliding pair is the baseline SUFFIX; a >100 burst keeps ALL turn text", async () => {
+  const turnWin = [...Array.from({ length: 97 }, (_, i) => msg("assistant", `turn text ${i}`)), tool("bash"), tool("read"), msg("assistant", "final answer")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst", "no continuation proof → the colliding suffix pair is not a history boundary");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turn text 0/, "the 97 unique turn messages are not truncated");
+  assert.match(finals[0].text, /turn text 96/);
+  assert.match(finals[0].text, /early turn/);
+  assert.match(finals[0].text, /final answer/);
+  assert.ok(!finals[0].text.includes("history"), "no baseline replay");
+});
+
+test("A1b: R7 mirror — colliding baseline-SUFFIX pair at the window END is not a false failure", async () => {
+  const turnWin = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turn text ${i}`)), tool("bash"), tool("read")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "wait said done/success; the turn is healthy");
+  assert.match(finals[0].text, /turn text 0/);
+  assert.match(finals[0].text, /early turn/);
+});
+
+test("A3: NEW turn messages before a colliding baseline-suffix pair are not a 'summary prefix'", async () => {
+  const turnWin = [msg("assistant", "NEW TEXT A"), msg("assistant", "NEW TEXT B"), tool("bash"), tool("read"), ...Array.from({ length: 96 }, (_, i) => msg("assistant", `turn text ${i}`))];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /NEW TEXT A/, "provably-new turn text is not sliced off as a summary");
+  assert.match(finals[0].text, /NEW TEXT B/);
+  assert.match(finals[0].text, /turn text 0/);
+});
+
+test("A4: first-poll burst (echo never seen) — a colliding pair at the window end is not front history", async () => {
+  const turnWin = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turn text ${i}`)), tool("bash"), tool("read")];
+  const { router, events, logs } = streamSetup({
+    reads: [{ entries: prefixBaseline(), state: "done" }, { entries: turnWin, state: "done" }],
+    readsDone: 2,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst", "pre-turn history is front-anchored only, not longest-anywhere");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.ok(!/重写/.test(finals[0].text), "no false rewrite failure");
+  assert.match(finals[0].text, /turn text 0/);
+});
+
+test("A4c: first-poll burst, R7c shape — no truncation when the echo was never seen", async () => {
+  const turnWin = [...Array.from({ length: 97 }, (_, i) => msg("assistant", `turn text ${i}`)), tool("bash"), tool("read"), msg("assistant", "final answer")];
+  const { router, events, logs } = streamSetup({
+    reads: [{ entries: prefixBaseline(), state: "done" }, { entries: turnWin, state: "done" }],
+    readsDone: 2,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turn text 0/);
+  assert.match(finals[0].text, /final answer/);
+});
+
+test("A5: consecutive >100 bursts — turn-started is sticky, the echo-less prevWindow does not re-enter pre-turn", async () => {
+  const burstA = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnA ${i}`)), tool("bash"), tool("read")];
+  const burstB = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnB ${i}`)), tool("bash"), tool("read")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: prefixBaseline(), state: "done" },
+      { entries: [...prefixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: burstA, state: "working" },
+      { entries: burstB, state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realigns = logs.filter((e) => e.event === "bridge.session_realigned");
+  assert.deepEqual(realigns.map((r) => r.anchor), ["burst", "burst"], "both bursts accept-all; no pre-turn history guess");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turnA 0/);
+  assert.match(finals[0].text, /turnB 0/);
+  assert.match(finals[0].text, /early turn/);
+});
+
+test("A5c: consecutive bursts, second ends pair+answer — no truncation one poll later", async () => {
+  const burstA = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnA ${i}`)), tool("bash"), tool("read")];
+  const burstB = [...Array.from({ length: 97 }, (_, i) => msg("assistant", `turnB ${i}`)), tool("bash"), tool("read"), msg("assistant", "final answer")];
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: prefixBaseline(), state: "done" },
+      { entries: [...prefixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: burstA, state: "working" },
+      { entries: burstB, state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turnA 0/, "earlier burst text survives");
+  assert.match(finals[0].text, /early turn/);
+  assert.match(finals[0].text, /turnB 0/);
+  assert.match(finals[0].text, /final answer/);
+});
+
+test("A6: compaction after a burst — already-rendered turn text is not replaced away (over-render is OK)", async () => {
+  const burstA = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnA ${i}`)), tool("bash"), tool("read")];
+  const compacted = [msg("assistant", "[compacted summary]"), msg("assistant", "history 96"), msg("assistant", "history 97"), tool("bash"), tool("read"), msg("assistant", "turnB 0"), tool("bash"), tool("read"), msg("assistant", "fresh answer")];
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: burstA, state: "working" },
+      { entries: compacted, state: "working" },
+      { entries: [...compacted, msg("assistant", "final answer")], state: "done" },
+    ],
+    readsDone: 5,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "no false failure");
+  assert.match(finals[0].text, /early turn/, "rendered turn text is not truncated");
+  assert.match(finals[0].text, /turnA 0/);
+  assert.match(finals[0].text, /turnB 0/);
+  assert.match(finals[0].text, /fresh answer/);
+  assert.match(finals[0].text, /final answer/);
+  // No continuation proof → burst keeps everything; the re-appearing history /
+  // summary may over-render (acceptable, R8-class) but turn content is never lost.
+});
+
+test("A6b: compaction after a CLEAN burst — sticky turn-started prevents the pre-turn replace", async () => {
+  const burstA = [...Array.from({ length: 99 }, (_, i) => msg("assistant", `turnA ${i}`)), msg("assistant", "turnA end")];
+  const compacted = [msg("assistant", "[compacted summary]"), msg("assistant", "history 96"), msg("assistant", "history 97"), tool("bash"), tool("read"), msg("assistant", "turnB 0"), tool("bash"), tool("read"), msg("assistant", "fresh answer")];
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: burstA, state: "working" },
+      { entries: compacted, state: "working" },
+      { entries: [...compacted, msg("assistant", "final answer")], state: "done" },
+    ],
+    readsDone: 5,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /early turn/, "the pre-turn longest-run replace must not fire once the turn started");
+  assert.match(finals[0].text, /turnA 0/);
+  assert.match(finals[0].text, /turnB 0/);
+  assert.match(finals[0].text, /fresh answer/);
+});
