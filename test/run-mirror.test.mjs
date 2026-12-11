@@ -319,6 +319,142 @@ test("only unrelated files with different titles: no attach even with fresh mtim
 });
 
 // ---------------------------------------------------------------------------
+// Expected target: the resolver's file is attached directly, no re-discovery
+// ---------------------------------------------------------------------------
+
+test("expected target: attaches immediately with source=resolver, discovery never runs", async () => {
+  // The file's session name matches NO run title and there is no run at all:
+  // the title-matching discovery could never attach here — the expected
+  // target must bypass it entirely (the live 09:58 gap).
+  const files = new Map([
+    [
+      "pinned.jsonl",
+      {
+        content: sessionHead("Feishu: 新会话 X", T0 - 3600_000) + assistant([textBlock("ANSWER-EXPECTED")], T0 + 3000),
+        mtimeMs: T0 - 3600_000,
+      },
+    ],
+  ]);
+  let listed = 0;
+  const fs = {
+    ...fakeFs(files),
+    list: async () => {
+      listed++;
+      throw new Error("ENOENT: sessions dir");
+    },
+  };
+  const r = await rig({
+    files,
+    runs: [],
+    mirrorOptions: { fs, expected: { filePath: "/sessions/pinned.jsonl", sessionName: "Feishu: 新会话 X" } },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "attached on the first tick");
+  assert.equal(attached.source, "resolver");
+  assert.equal(attached.file, "pinned.jsonl");
+  assert.equal(attached.sessionName, "Feishu: 新会话 X");
+  assert.equal(listed, 0, "the discovering phase never listed the directory");
+  assert.match(r.lastContent(), /ANSWER-EXPECTED/);
+  assert.equal(r.mirror.active, true);
+  assert.equal(r.cards.isMirrorOwned(r.cardId), true);
+  // Past the discovery window: still mirroring, never unavailable.
+  r.advance(20_000);
+  await r.mirror.tick();
+  assert.equal(r.mirror.active, true);
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_unavailable"), false);
+});
+
+test("expected target with no run: keeps streaming and ends idle, never mirror_unavailable", async () => {
+  const files = new Map([
+    ["pinned.jsonl", { content: sessionHead("X") + assistant([textBlock("STREAMED")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({
+    files,
+    runs: [], // the run never shows up in automations runs
+    mirrorOptions: { idleEndMs: 5000, expected: { filePath: "/sessions/pinned.jsonl" } },
+  });
+  await r.mirror.tick();
+  assert.match(r.lastContent(), /STREAMED/);
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_run_unknown"), "the missing run is logged");
+  // The file keeps growing past the discovery window: the mirror stays attached.
+  r.advance(11_000);
+  files.get("pinned.jsonl").content += assistant([textBlock("LATE TURN")], T0 + 12_000);
+  files.get("pinned.jsonl").mtimeMs = T0 + 12_000;
+  await r.mirror.tick();
+  assert.match(r.lastContent(), /LATE TURN/);
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_unavailable"), false);
+  assert.equal(r.cards.isMirrorOwned(r.cardId), true, "ownership never released");
+  // The file goes idle: the card ends from the mirrored text, not the run.
+  r.advance(6000);
+  await r.mirror.tick();
+  assert.equal(r.mirror.active, false);
+  const finalCard = r.finalCards().at(-1);
+  assert.equal(finalCard.header.title.content, "回复");
+  assert.equal(finalCard.body.elements[0].content, "LATE TURN");
+  assert.deepEqual(r.finals, ["done"]);
+});
+
+test("expected target still resolves the run: a completed run ends done with the last text", async () => {
+  const files = new Map([
+    ["pinned.jsonl", { content: sessionHead("X") + assistant([textBlock("MIRRORED ANSWER")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({
+    files,
+    runs: [],
+    mirrorOptions: { expected: { filePath: "/sessions/pinned.jsonl", sessionName: "X" } },
+  });
+  await r.mirror.tick();
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_attached" && l.source === "resolver"));
+  // The run appears in the lookup after the attach: its status still ends the card.
+  r.runList.push({ ...RUN, status: "completed" });
+  await r.mirror.tick();
+  assert.equal(r.mirror.active, false);
+  const finalCard = r.finalCards().at(-1);
+  assert.equal(finalCard.header.title.content, "回复");
+  assert.equal(finalCard.body.elements[0].content, "MIRRORED ANSWER");
+  assert.deepEqual(r.finals, ["done"]);
+});
+
+test("mirror_unavailable carries discovery diagnostics: titles, jsonl count, newest 3 names (never bodies)", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + assistant([textBlock("BODY-SECRET")], T0 + 1000), mtimeMs: T0 + 1000 }],
+    ["b.jsonl", { content: sessionHead("Feishu: 新会话 OTHER"), mtimeMs: T0 + 4000 }],
+    ["c.jsonl", { content: line({ type: "session" }), mtimeMs: T0 + 3000 }],
+    ["d.jsonl", { content: sessionHead("Newest Chat"), mtimeMs: T0 + 5000 }],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick(); // discovery: run found, no title matches
+  r.advance(10_001);
+  await r.mirror.tick();
+  const unavailable = r.logs.find((l) => l.event === "bridge.mirror_unavailable");
+  assert.ok(unavailable);
+  assert.equal(unavailable.runFound, true);
+  assert.ok(unavailable.titles.includes(RUN.title), "the titles it matched against");
+  assert.equal(unavailable.jsonlFiles, 4);
+  assert.deepEqual(unavailable.newest, [
+    { file: "d.jsonl", sessionName: "Newest Chat" },
+    { file: "b.jsonl", sessionName: "Feishu: 新会话 OTHER" },
+    { file: "c.jsonl", sessionName: null },
+  ]);
+  assert.doesNotMatch(JSON.stringify(unavailable), /BODY-SECRET/, "names only, never file bodies");
+});
+
+test("mirror_unavailable diagnostics tolerate a missing sessions directory", async () => {
+  const r = await rig({
+    files: new Map(),
+    mirrorOptions: { fs: { list: async () => { throw new Error("ENOENT"); }, read: async () => Buffer.alloc(0) } },
+  });
+  r.advance(10_001);
+  await r.mirror.tick();
+  const unavailable = r.logs.find((l) => l.event === "bridge.mirror_unavailable");
+  assert.ok(unavailable);
+  assert.equal(unavailable.jsonlFiles, 0);
+  assert.deepEqual(unavailable.newest, []);
+  assert.match(unavailable.listError, /ENOENT/);
+});
+
+// ---------------------------------------------------------------------------
 // Pre-forward resolution: mirrored:true is only promised when a file exists
 // ---------------------------------------------------------------------------
 

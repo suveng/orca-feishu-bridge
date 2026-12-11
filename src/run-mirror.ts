@@ -43,6 +43,18 @@
  * a resolved file the webhook carries no mirrored flag and the run drives the
  * card itself, exactly as before the mirror existed.
  *
+ * When the resolver found a file, the mirror takes it as `expected` and
+ * SKIPS discovery entirely (source=resolver): a second, independent
+ * title-matching discovery could fail on timing/ordering where the resolver
+ * already succeeded (live bug, 2026-12-11 09:58: mirror_expected logged the
+ * right file, yet discovery timed out with runFound=true). The run is still
+ * looked up for its status/last text, but a run that never shows up must not
+ * drop the mirror: the file keeps streaming and its idle backstop ends the
+ * card (bridge.mirror_run_unknown). The title-matching discovery below is
+ * only the fallback for a mirror started WITHOUT an expected target; its
+ * mirror_unavailable log carries diagnostics (matched titles, jsonl file
+ * count, newest 3 file names + parsed session names — never file bodies).
+ *
  * Hard backstop (StaleCardBackstop): ANY pre-created card still running
  * MIRROR_STALE_MS (default 10 min) after its forward is finalized done with a
  * short note — a card can never sit at 正在回复… forever, whatever failed.
@@ -64,7 +76,7 @@
  */
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { CARD_MAX_BYTES, fitCardBody, type CardFinalStatus } from "./card.ts";
 import type { CardService } from "./card-kit.ts";
 import { callOrca, type OrcaRunner } from "./orca-cli.ts";
@@ -339,6 +351,15 @@ export type RunMirrorOptions = {
   sessionsDir: string;
   cards: CardService;
   runs: RunsLookup;
+  /**
+   * The file resolveMirrorTarget already resolved BEFORE the forward. When
+   * present the mirror attaches to it immediately (source=resolver) and never
+   * runs the title-matching discovery — a second independent discovery could
+   * fail on timing where the resolver succeeded. The run is still looked up
+   * for status/last text; if it never appears the file's idle backstop ends
+   * the card (bridge.mirror_run_unknown, the mirror stays attached).
+   */
+  expected?: { filePath: string; sessionName?: string };
   /** The run chat's title; accepted as a session name too (/new rotation). */
   chatTitleFor?: ChatTitleLookup;
   log: (event: string, data?: Record<string, unknown>) => void;
@@ -386,6 +407,7 @@ export class RunMirror {
   private readonly texts: string[] = [];
   private lastTurnTexts: string[] = [];
   private skippedLines = 0;
+  private runUnknownLogged = false;
 
   constructor(options: RunMirrorOptions) {
     this.options = options;
@@ -401,6 +423,19 @@ export class RunMirror {
     // From now on the mirror owns the card content; API updates are ignored
     // until the mirror ends (released on every terminal path below).
     options.cards.claimMirror(options.cardId);
+    if (options.expected) {
+      // The resolver already found the file before the forward: attach to it
+      // directly, no second discovery (which could fail on timing/ordering).
+      this.filePath = options.expected.filePath;
+      this.phase = "mirroring";
+      this.lastGrowthMs = this.now();
+      this.log("bridge.mirror_attached", {
+        file: basename(options.expected.filePath),
+        filePath: options.expected.filePath,
+        ...(options.expected.sessionName ? { sessionName: options.expected.sessionName } : {}),
+        source: "resolver",
+      });
+    }
   }
 
   /** Poll until the run ends. Never throws: every failure is logged. */
@@ -444,6 +479,7 @@ export class RunMirror {
           waitedMs: now - this.options.forwardTimeMs,
           runFound: Boolean(this.run),
           note: "no session file matched; the agent may drive the card again, the run outcome is still watched",
+          ...(await this.discoveryDiagnostics()),
         });
         this.options.cards.releaseMirror(this.options.cardId);
         this.phase = "fallback";
@@ -501,10 +537,37 @@ export class RunMirror {
         this.filePath = path;
         this.phase = "mirroring";
         this.lastGrowthMs = this.now();
-        this.log("bridge.mirror_attached", { file: file.name, runTitle: this.run.title, sessionName: name });
+        this.log("bridge.mirror_attached", { file: file.name, runTitle: this.run.title, sessionName: name, source: "discovery" });
         return;
       }
     }
+  }
+
+  /**
+   * Explain a discovery timeout: the titles it matched against, how many
+   * jsonl files were there, and the newest 3 names with the session_info name
+   * each parsed to. Never file bodies — names only.
+   */
+  private async discoveryDiagnostics(): Promise<Record<string, unknown>> {
+    const titles = [...this.titles];
+    let files: MirrorFileStat[];
+    try {
+      files = (await this.fs.list(this.options.sessionsDir)).filter((file) => file.name.endsWith(".jsonl"));
+    } catch (error) {
+      return { titles, jsonlFiles: 0, newest: [], listError: errorMessage(error) };
+    }
+    const newest: { file: string; sessionName: string | null }[] = [];
+    for (const file of files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 3)) {
+      let sessionName: string | null = null;
+      try {
+        const head = await this.fs.read(join(this.options.sessionsDir, file.name), 0, 16_384);
+        sessionName = sessionInfoName(head) ?? null;
+      } catch {
+        // unreadable head: the name stays unknown
+      }
+      newest.push({ file: file.name, sessionName });
+    }
+    return { titles, jsonlFiles: files.length, newest };
   }
 
   /** Match the forwarded message to its run; collect every title sharing its chat. */
@@ -627,7 +690,16 @@ export class RunMirror {
   // -- ending ----------------------------------------------------------------
 
   private async checkRunEnd(now: number): Promise<void> {
-    if (this.ticks % this.statusEveryTicks === 0) await this.refreshRun();
+    // With an expected target the run may not exist yet (or ever): keep trying
+    // every tick until it is found, then refresh on the usual cadence.
+    if (!this.run || this.ticks % this.statusEveryTicks === 0) await this.refreshRun();
+    if (!this.run && !this.runUnknownLogged) {
+      this.runUnknownLogged = true;
+      this.log("bridge.mirror_run_unknown", {
+        file: this.filePath,
+        note: "run not found; staying attached to the resolved file, its idle backstop ends the card",
+      });
+    }
     const status = this.run?.status;
     if (status === "completed") {
       await this.finish("done");
