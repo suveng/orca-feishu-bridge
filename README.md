@@ -23,7 +23,7 @@ Feishu thread ◄──im.message.reply── this bridge ◄──POST /reply�
 Feishu thread ◄──cardkit update──── this bridge ◄──POST /card/*───────┘
                   ("正在回复…" card, streamed, with a 停止 button)
 Feishu thread ◄──cardkit update──── this bridge ◄──tails the run's pi session JSONL
-                  (live run mirror: tool steps + intermediate text, §3)
+                  (live run mirror: tool steps while running, §3)
 
 Feishu chat   ◄──im.v1.message.create── this bridge ◄──POST /notify─── Orca background wake
 ```
@@ -159,7 +159,7 @@ Reference only — setup maintains this file:
 | `ORCA_BOT_NAME` | **Optional.** The Orca bot the bridge runs as (default `gh`); `/new`'s rotate text names it and the automation run creates the fresh conversation with `orchestration send --to bot:<name> --chat new` (the bridge never runs that itself). `npm run setup -- --bot-name <name>` |
 | `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
 | `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
-| `MIRROR_RUN` | **Optional.** `on` (default) / `off`: mirror the run's progress + intermediate text into the pre-created card (§3, “Live run mirror”) |
+| `MIRROR_RUN` | **Optional.** `on` (default) / `off`: mirror the run's tool steps into the pre-created card while it runs (§3, “Live run mirror”) |
 | `MIRROR_POLL_MS` | **Optional.** Mirror poll interval, default `1500` (250–60000) |
 | `MIRROR_MAX_STEPS` | **Optional.** Newest tool steps rendered on the card, default `12` (1–100) |
 | `MIRROR_INCLUDE_THINKING` | **Optional.** `on`/`off` (default `off`): also render the model's thinking blocks as progress lines |
@@ -262,12 +262,16 @@ turn + first tool call) — measured ~25s from the webhook to the run's first
    and the mention is forwarded without `card_id` — the run falls back to
    `/card/create` exactly as before. The mention is never blocked or dropped.
 
-### Live run mirror: progress + intermediate text in the card
+### Live run mirror: tool steps in the running card
 
-With `MIRROR_RUN=on` (the default) the card shows the run **while it works**,
-not only the final answer: a progress section with one short line per tool
-call (`🔧 bash: rg -n reaction src`), then the assistant's intermediate text
-blocks as body markdown, newest last. Thinking blocks are skipped unless
+With `MIRROR_RUN=on` (the default) the card shows the run **while it works**:
+a progress section with one short line per tool call
+(`🔧 bash: rg -n reaction src`), newest last. While the turn has steps the
+running card shows **only the steps** — the assistant's answer is not streamed
+piece by piece; it appears once, in the final style-A card (collapsed steps
+panel + answer). A pure-text run (no steps at all) is the deliberate fallback:
+its growing text keeps streaming, because otherwise the card would sit at
+「正在回复…」 with nothing to show. Thinking blocks are skipped unless
 `MIRROR_INCLUDE_THINKING=on`; system and user messages are **never** rendered
 (they contain MEMORY and the webhook payload).
 
@@ -362,8 +366,8 @@ How it works (`src/run-mirror.ts`):
   finalized earlier ends the watch without a repaint.
 - **Limits**: at most `MIRROR_MAX_STEPS` (default 12) newest steps are shown
   (older ones collapse into `…(N earlier steps omitted)`), each argument hint
-  is capped at 100 chars, and the text is fitted into the bytes the progress
-  section leaves of the 30KB CardKit limit. Unparseable lines are skipped;
+  is capped at 100 chars, and a pure-text fallback frame is fitted into the
+  30KB CardKit limit. Unparseable lines are skipped;
   a partial last line mid-write is buffered until the next poll.
 
 Log lines: `bridge.mirror_attached`, `bridge.mirror_final`,
@@ -712,7 +716,9 @@ run mirror 在两种模式下都照常工作（`/new` 和「新建一条」的�
 --json --limit 100`。`agent read` **没有游标**、条目也没有 id，桥自己做增量
 去重：把上一次轮询的尾部和新列表按内容键对齐（最长重叠优先；流式文本增长
 算原地更新，不算新条目；工具状态变化不产生新条目，每轮从最新窗口刷新），
-只渲染本回合的新条目，不重刷历史；窗口不再对齐时按「发送回显锚点」重对齐
+只渲染本回合的新条目，不重刷历史；运行中的卡片在有工具步骤时**只显示步骤**
+（回答不逐段流式，收尾卡一次性给出；纯文本回答没有步骤，则照旧流式增长，
+否则卡片会一直停在「正在回复…」）；窗口不再对齐时按「发送回显锚点」重对齐
 （见下面的边界段落）。
 回合结束以 `orca agent wait <request-id>` 为准（send 返回的 receipt），然后
 卡片收尾 done/failed、表情 settle——和 run mirror 的收尾一致。停止按钮依旧

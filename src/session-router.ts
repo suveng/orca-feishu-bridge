@@ -604,7 +604,16 @@ export class SessionTurnStream {
   private async pushRender(): Promise<void> {
     const { steps, texts } = this.renderParts();
     if (steps.length === 0 && texts.length === 0) return;
-    const body = renderMirrorBody({ steps, texts, maxSteps: this.options.maxSteps });
+    // RUNNING frames show ONLY the tool steps once the turn has any: the
+    // answer appears once, in the final style-A card (steps panel + answer).
+    // Deliberate fallback: a pure-text turn (no steps at all) keeps streaming
+    // the growing text — otherwise the card would sit at 「正在回复…」 with
+    // nothing to show until the turn ends.
+    const body = renderMirrorBody({
+      steps,
+      texts: steps.length > 0 ? [] : texts,
+      maxSteps: this.options.maxSteps,
+    });
     try {
       await this.options.cards.update(this.options.cardId, body, "mirror");
     } catch (error) {

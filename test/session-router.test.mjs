@@ -229,11 +229,16 @@ test("a bound turn sends into the session, streams only NEW entries, finalizes d
     assert.deepEqual(args.slice(2, 5), [ADDR, "--limit", "100"]);
   }
 
-  // Streaming: the card saw the tool step and the new answer, NEVER old history.
+  // Streaming: RUNNING frames are steps-only — the answer appears once, in
+  // the final card. The LAST content push is closeStreaming's final flush
+  // (the answer body sent just before the card freezes). Old history never
+  // renders, and neither does the user echo.
   const contents = events.filter((e) => e.type === "content").map((e) => e.content);
-  assert.ok(contents.length >= 1, "at least one streaming push");
-  assert.ok(contents.some((c) => c.includes("bash")), "tool steps are rendered");
-  assert.ok(contents.some((c) => c.includes("new answer")), "the assistant text is rendered");
+  assert.ok(contents.length >= 2, "at least one streaming push plus the final flush");
+  const runningFrames = contents.slice(0, -1);
+  assert.ok(runningFrames.every((c) => c.includes("🔧 bash")), "tool steps are rendered");
+  assert.ok(runningFrames.every((c) => !c.includes("new answer")), "no assistant text while running");
+  assert.equal(contents.at(-1), "new answer", "the final flush carries the answer");
   for (const content of contents) {
     assert.ok(!content.includes("old answer"), "pre-bind history is never re-rendered");
     assert.ok(!content.includes("[飞书群聊]"), "the user echo is not rendered");
@@ -282,6 +287,102 @@ test("identical mid-turn polls push once: an unchanged render never re-sends (no
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "green");
+});
+
+// ---------------------------------------------------------------------------
+// RUNNING frames: steps only; the answer appears once, in the final card
+// ---------------------------------------------------------------------------
+
+test("steps + growing text: every running frame is steps-only; the final card keeps steps + answer", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, ECHO, tool("bash", "running"), msg("assistant", "partial answer")], state: "working" },
+      { entries: [...HISTORY, ECHO, tool("bash"), msg("assistant", "partial answer"), msg("assistant", "more answer")], state: "working" },
+      { entries: [...HISTORY, ECHO, tool("bash"), tool("read"), msg("assistant", "partial answer"), msg("assistant", "more answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  // Three running frames (one per working/done poll) + the final flush.
+  assert.equal(contents.length, 4);
+  const runningFrames = contents.slice(0, -1);
+  assert.deepEqual(runningFrames, ["🔧 bash: 运行中", "🔧 bash", "🔧 bash\n🔧 read"]);
+  for (const frame of runningFrames) {
+    assert.doesNotMatch(frame, /partial answer|more answer/, "no assistant text while running");
+  }
+  assert.equal(contents.at(-1), "partial answer\n\nmore answer", "the final flush carries the answer");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+  assert.equal(panelOf(finals[0].card).elements[0].content, "🔧 bash\n🔧 read", "the steps panel survives");
+  assert.equal(finals[0].text, "partial answer\n\nmore answer", "the answer survives");
+});
+
+test("steps but no text: running frames show the steps (unchanged)", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, ECHO, tool("bash", "running")], state: "working" },
+      { entries: [...HISTORY, ECHO, tool("bash")], state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  assert.deepEqual(contents.slice(0, 2), ["🔧 bash: 运行中", "🔧 bash"]);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(panelOf(finals[0].card).elements[0].content, "🔧 bash");
+  assert.match(finals[0].text, /没有文本回答/, "never an empty card");
+});
+
+test("text and no steps: running frames keep streaming the growing text (deliberate fallback)", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, ECHO, msg("assistant", "first")], state: "working" },
+      { entries: [...HISTORY, ECHO, msg("assistant", "first"), msg("assistant", "second")], state: "working" },
+      { entries: [...HISTORY, ECHO, msg("assistant", "first"), msg("assistant", "second")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  // Without steps the card would sit at 「正在回复…」 with nothing to show,
+  // so the growing text keeps streaming — exactly today's behaviour. The
+  // final flush is deduped here (the last frame already IS the answer).
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  assert.deepEqual(contents, ["first", "first\n\nsecond"]);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].text, "first\n\nsecond");
+  assert.equal(panelOf(finals[0].card), undefined, "no panel at zero steps");
+});
+
+test("running frames keep the maxSteps cap and the omission marker (steps-only)", async () => {
+  const tools = Array.from({ length: 13 }, (_, i) => tool(`tool_${i}`));
+  const turn = [...HISTORY, ECHO, ...tools, msg("assistant", "answer")];
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: turn, state: "working" },
+      { entries: turn, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  const frame = contents[0];
+  assert.match(frame, /…\(1 earlier steps omitted\)/, "default cap 12 of 13 steps");
+  assert.match(frame, /🔧 tool_12/);
+  assert.doesNotMatch(frame, /tool_0\b/, "the oldest step is omitted");
+  assert.doesNotMatch(frame, /answer/, "still no assistant text while running");
+  const finals = events.filter((e) => e.type === "final");
+  assert.match(panelOf(finals[0].card).elements[0].content, /1 earlier steps omitted/);
+  assert.equal(finals[0].text, "answer");
 });
 
 // ---------------------------------------------------------------------------
@@ -477,11 +578,13 @@ test("the stop button mid-turn repaints style A with the turn's live steps and a
     replyCard: async () => "om_prompt",
     replyText: async () => "om_text",
     log: () => {},
-    // Press stop ONCE, after the turn's answer has streamed: the registered
-    // turn context gives the stop repaint the real steps/elapsed/answer.
+    // Press stop ONCE, after the turn's answer is in the turn entries: the
+    // running frame is steps-only now, so the COMPLETED bash line (no 运行中
+    // hint) proves the final read landed. The registered turn context gives
+    // the stop repaint the real steps/elapsed/answer.
     sleep: async () => {
       const state = cards.get(cardId);
-      if (!pressed && state.status === "running" && state.fullText.includes("new answer")) {
+      if (!pressed && state.status === "running" && state.fullText.includes("🔧 bash") && !state.fullText.includes("运行中")) {
         pressed = true;
         await cards.handleStop({ action: STOP_ACTION, reply_to_message_id: "om_in", card_id: cardId });
       }

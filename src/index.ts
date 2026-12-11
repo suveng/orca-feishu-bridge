@@ -5,7 +5,8 @@
  *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
  *   mention arrives  -->  emoji ack + "正在回复…" CardKit card, before the forward
  *   run mirror (MIRROR_RUN)  -->  tails the run's pi session JSONL, renders
- *                                 progress + intermediate text into that card
+ *                                 the run's tool steps into that card while
+ *                                 it runs (the answer lands in the final card)
  *   Orca run  --(POST /card/update)-->  this process  --> streams the answer into it
  *   Orca run  --(POST /card/final)-->  this process  --> done / failed / stopped
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
@@ -257,7 +258,8 @@ async function main(): Promise<void> {
   const cardService = cards;
 
   // Run mirror: after a forward, tail the run's pi session JSONL and render
-  // progress + intermediate text into the pre-created card (run-mirror.ts).
+  // the tool steps into the pre-created card while the run works; the answer
+  // appears once, in the final card (run-mirror.ts).
   const mirrorFs = createNodeMirrorFs();
   const mirrorRunner = createSpawnRunner(config.orcaCli);
   const runsLookup = createOrcaRunsLookup(mirrorRunner, config.mentionAutomationId);

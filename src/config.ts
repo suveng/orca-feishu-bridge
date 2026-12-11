@@ -81,7 +81,8 @@ export type BridgeConfig = {
   reactEmoji: string;
   /**
    * MIRROR_RUN (default on): after forwarding a mention, tail the run's pi
-   * session JSONL and render progress + intermediate text into the card.
+   * session JSONL and render its tool steps into the card while it runs
+   * (a pure-text run streams its growing text; the answer lands in the final).
    */
   mirrorEnabled: boolean;
   /** MIRROR_POLL_MS: tail/render interval (default 1500). */
