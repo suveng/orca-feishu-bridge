@@ -144,6 +144,96 @@ test("unknown card ids are rejected instead of silently ignored", async () => {
   const { cards } = service();
   await assert.rejects(() => cards.update("nope", "x"), CardNotFoundError);
   await assert.rejects(() => cards.final("nope", "x", "done"), CardNotFoundError);
+  await assert.rejects(() => cards.finalStructured("nope", { status: "done", answer: "x" }), CardNotFoundError);
+});
+
+// ---------------------------------------------------------------------------
+// finalStructured: the style-A final repaint both bridge reply paths use
+// ---------------------------------------------------------------------------
+
+test("finalStructured: closes streaming, repaints style A, keeps the answer as fullText", async () => {
+  const { cards, calls, logs } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.update("card-1", "🔧 bash: ls\n\n---\n\n一半", "mirror");
+  const state = await cards.finalStructured("card-1", {
+    status: "done",
+    botName: "gh",
+    elapsedMs: 12_400,
+    steps: [{ name: "bash", hint: "ls" }],
+    answer: "答案全文",
+    sessionTitle: "Home",
+  });
+
+  assert.equal(state.status, "done");
+  assert.equal(state.fullText, "答案全文");
+  const ops = calls.map((call) => call.op);
+  assert.deepEqual(ops.slice(-3), ["putContent", "putSettings", "putCard"]);
+  const settings = calls.find((call) => call.op === "putSettings");
+  assert.equal(settings.settings.config.streaming_mode, false);
+
+  const full = calls.find((call) => call.op === "putCard").card;
+  assert.equal(full.header.template, "green");
+  assert.equal(full.header.title.content, "gh · 完成 · 12.4s · 1 步");
+  const panel = full.body.elements.find((e) => e.tag === "collapsible_panel");
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.elements[0].content, "🔧 bash: ls");
+  const answer = full.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
+  assert.equal(answer.content, "答案全文");
+  assert.match(full.body.elements.at(-1).content, /用时 12\.4s · 会话 Home/);
+  assert.ok(!JSON.stringify(full).includes(STOP_ACTION), "final card keeps no callback");
+  assert.ok(logs.some((entry) => entry.event === "card.final" && entry.status === "done"));
+
+  await assert.rejects(() => cards.update("card-1", "late"), /is done/);
+});
+
+test("finalStructured(failed/stopped) carry their header colour and title", async () => {
+  const first = service();
+  await first.cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await first.cards.finalStructured("card-1", { status: "failed", botName: "gh", reason: "model refused", answer: "**Run failed**: model refused" });
+  const failedCard = first.calls.find((call) => call.op === "putCard").card;
+  assert.equal(failedCard.header.template, "red");
+  assert.equal(failedCard.header.title.content, "gh · 失败 · model refused");
+
+  const second = service();
+  await second.cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await second.cards.finalStructured("card-1", { status: "stopped", botName: "gh", answer: "partial" });
+  const stoppedCard = second.calls.find((call) => call.op === "putCard").card;
+  assert.equal(stoppedCard.header.template, "grey");
+  assert.equal(stoppedCard.header.title.content, "gh · 已停止");
+});
+
+test("stop button with a live turn context repaints style A with the real steps/answer", async () => {
+  const { cards } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  cards.setTurnContext("card-1", () => ({
+    botName: "gh",
+    elapsedMs: 5_000,
+    steps: [{ name: "bash", hint: "ls" }],
+    answer: "partial answer",
+    sessionTitle: "Home",
+  }));
+  const result = await cards.handleStop({ action: STOP_ACTION, reply_to_message_id: "om_in", card_id: "card-1" });
+  assert.ok(result);
+  assert.equal(result.state.status, "stopped");
+  assert.equal(result.card.header.template, "grey");
+  assert.equal(result.card.header.title.content, "gh · 已停止");
+  const panel = result.card.body.elements.find((e) => e.tag === "collapsible_panel");
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.elements[0].content, "🔧 bash: ls");
+  const answer = result.card.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
+  assert.equal(answer.content, "partial answer");
+});
+
+test("releaseMirror clears the turn context: a later stop falls back to the text-only repaint", async () => {
+  const { cards } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  cards.claimMirror("card-1");
+  cards.setTurnContext("card-1", () => ({ botName: "gh", steps: [{ name: "bash", hint: "ls" }], answer: "x" }));
+  cards.releaseMirror("card-1");
+  const result = await cards.handleStop({ action: STOP_ACTION, reply_to_message_id: "om_in", card_id: "card-1" });
+  assert.ok(result);
+  assert.equal(result.card.header.title.content, "已停止", "the old text-only header");
+  assert.equal(result.card.body.elements[0].tag, "markdown");
 });
 
 test("stop button: repaints as stopped, logs root_id, and says the run keeps going", async () => {

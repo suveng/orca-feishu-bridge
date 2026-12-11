@@ -345,6 +345,7 @@ async function main(): Promise<void> {
         sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
         cards: cardService,
         runs: runsLookup,
+        botName: config.botName,
         // The resolver already found this file before the forward: the
         // mirror attaches to it directly instead of re-deriving it (a second
         // discovery could fail on timing where the resolver succeeded).
@@ -375,6 +376,7 @@ async function main(): Promise<void> {
         cardId: mirroredCardId,
         forwardTimeMs,
         cards: cardService,
+        botName: config.botName,
         staleMs: config.mirrorStaleMs,
         log,
         stopMirror: () => mirror?.stop(),
@@ -402,6 +404,7 @@ async function main(): Promise<void> {
       ack: (messageId) => void reactions.ack(messageId),
       settle: (messageId, outcome) => void reactions.settle(messageId, outcome),
       log,
+      botName: config.botName,
       pollMs: config.sessionPollMs,
       turnTimeoutMs: config.sessionTurnTimeoutMs,
       maxSteps: config.mirrorMaxSteps,

@@ -98,7 +98,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { CARD_MAX_BYTES, cardByteSize, fitCardBody, type CardFinalStatus } from "./card.ts";
+import { CARD_MAX_BYTES, fitCardBody, renderStepLines, type CardFinalStatus, type CardStep } from "./card.ts";
 import type { CardService } from "./card-kit.ts";
 import { callOrca, type OrcaRunner } from "./orca-cli.ts";
 
@@ -292,7 +292,7 @@ export function createOrcaAutomationChatLookup(run: OrcaRunner, automationId: st
 // Rendering (pure)
 // ---------------------------------------------------------------------------
 
-export type MirrorStep = { name: string; hint: string };
+export type MirrorStep = CardStep;
 
 /** One compact argument hint: the most informative string arg, whitespace collapsed. */
 export function compactToolHint(args: unknown): string {
@@ -330,7 +330,7 @@ export function compactToolHint(args: unknown): string {
  * the whole card stays under the CardKit limit even for a very long run.
  */
 export function renderMirrorBody(input: { steps: MirrorStep[]; texts: string[]; maxSteps: number }): string {
-  const progress = progressSection(input.steps, input.maxSteps);
+  const progress = renderStepLines(input.steps, input.maxSteps);
   const text = input.texts.join("\n\n");
   if (!progress) return text;
   if (!text) return progress;
@@ -339,34 +339,12 @@ export function renderMirrorBody(input: { steps: MirrorStep[]; texts: string[]; 
   return `${progress}\n\n---\n\n${fitCardBody(text, budget).text}`;
 }
 
-/** Step lines (newest last, capped) with the omission marker; "" when no steps. */
-function progressSection(steps: MirrorStep[], maxSteps: number): string {
-  const shown = steps.slice(-maxSteps);
-  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
-  if (steps.length > shown.length) {
-    lines.unshift(`…(${steps.length - shown.length} earlier steps omitted)`);
-  }
-  return lines.join("\n");
-}
-
 /**
- * The FINAL body: the progress section ABOVE the answer, like a streaming
- * frame, so the finished card still shows what the run did. Unlike the
- * streaming render the answer is never cut to make room for steps: when the
- * pair exceeds the card budget the OLDEST steps are dropped first (the
- * omission marker counts them); only an answer that alone exceeds the budget
- * is fitted. No steps: the text alone, exactly as before (no stray divider).
+ * The FINAL card is structured (style A, buildFinalCard in card.ts): the steps
+ * live in a collapsed panel, the answer is one markdown element. The budget
+ * rule renderFinalMirrorBody used to enforce here now lives in buildFinalCard:
+ * drop the OLDEST steps first, never cut the answer to make room.
  */
-export function renderFinalMirrorBody(input: { steps: MirrorStep[]; text: string; maxSteps: number }): string {
-  if (input.steps.length === 0) return input.text;
-  const answer = fitCardBody(input.text).text;
-  if (!answer) return progressSection(input.steps, input.maxSteps);
-  for (let cap = Math.min(input.maxSteps, input.steps.length); cap > 0; cap -= 1) {
-    const body = `${progressSection(input.steps, cap)}\n\n---\n\n${answer}`;
-    if (cardByteSize(body) <= CARD_MAX_BYTES) return body;
-  }
-  return answer;
-}
 
 /** session_info.name from the head of a session file (it sits in the first lines). */
 export function sessionInfoName(head: Buffer): string | undefined {
@@ -396,6 +374,8 @@ export type RunMirrorOptions = {
   sessionsDir: string;
   cards: CardService;
   runs: RunsLookup;
+  /** The Orca bot name for the final card's header/footer (config.botName). */
+  botName?: string;
   /**
    * The file resolveMirrorTarget already resolved BEFORE the forward. When
    * present the mirror attaches to it immediately (source=resolver) and never
@@ -460,6 +440,10 @@ export class RunMirror {
   private automationChatTried = false;
   private pinnedRejectionLogged = false;
   private filePath?: string;
+  /** The attached session file's session_info.name (the chat title) — footer. */
+  private sessionName?: string;
+  /** The model id from the newest assistant message entry, when pi wrote one. */
+  private model?: string;
   private offset = 0;
   private pending: Buffer = Buffer.alloc(0);
   private lastGrowthMs: number;
@@ -483,10 +467,21 @@ export class RunMirror {
     // From now on the mirror owns the card content; API updates are ignored
     // until the mirror ends (released on every terminal path below).
     options.cards.claimMirror(options.cardId);
+    // The stop button repaints through this live view: same style-A card.
+    options.cards.setTurnContext(options.cardId, () => ({
+      elapsedMs: this.now() - options.forwardTimeMs,
+      steps: this.steps,
+      maxSteps: this.maxSteps,
+      answer: firstNonBlank(this.lastTurnTexts.join("\n\n"), this.texts.join("\n\n"), this.run?.output, noTextLine("stopped")),
+      ...(options.botName ? { botName: options.botName } : {}),
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.sessionName ? { sessionTitle: this.sessionName } : {}),
+    }));
     if (options.expected) {
       // The resolver already found the file before the forward: attach to it
       // directly, no second discovery (which could fail on timing/ordering).
       this.filePath = options.expected.filePath;
+      this.sessionName = options.expected.sessionName;
       this.phase = "mirroring";
       this.lastGrowthMs = this.now();
       this.log("bridge.mirror_attached", {
@@ -614,6 +609,7 @@ export class RunMirror {
       const name = sessionInfoName(head);
       if (name && this.titles.has(name)) {
         this.filePath = path;
+        this.sessionName = name;
         this.phase = "mirroring";
         this.lastGrowthMs = this.now();
         this.log("bridge.mirror_attached", { file: file.name, runTitle: this.run.title, sessionName: name, source: "discovery" });
@@ -819,6 +815,9 @@ export class RunMirror {
     // system (MEMORY) and user (webhook payload) messages are NEVER rendered;
     // toolResult output is not rendered either (the step line is enough).
     if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+    // pi writes the model id on assistant message entries — the footer uses it.
+    const model = (message as { model?: unknown }).model;
+    if (typeof model === "string" && model.trim()) this.model = model.trim();
 
     const turnTexts: string[] = [];
     for (const raw of message.content) {
@@ -910,20 +909,30 @@ export class RunMirror {
       return;
     }
     const lastText = this.lastTurnTexts.join("\n\n") || this.texts.join("\n\n");
-    let text: string;
+    let answer: string;
     if (status === "failed") {
-      text = `**Run failed**: ${nonBlank(reason) ?? "unknown error"}${nonBlank(lastText) ? `\n\n---\n\n${lastText}` : ""}`;
+      answer = `**Run failed**: ${nonBlank(reason) ?? "unknown error"}${nonBlank(lastText) ? `\n\n---\n\n${lastText}` : ""}`;
     } else {
-      // Never an empty body: a tool-only run has no assistant text, and the
+      // Never an empty answer: a tool-only run has no assistant text, and the
       // output snapshot can be blank too — fall back to a neutral line naming
-      // the outcome (the step list is kept separately, above the text).
-      text = firstNonBlank(lastText, this.run?.output, noTextLine(status));
+      // the outcome (the steps live in the collapsed panel, separately).
+      answer = firstNonBlank(lastText, this.run?.output, noTextLine(status));
     }
-    // The final frame keeps the progress section the streaming frames showed;
-    // dropping it here made the finished card look like it never had steps.
-    const body = renderFinalMirrorBody({ steps: this.steps, text, maxSteps: this.maxSteps });
+    // Style A: the steps move into the collapsed panel, the answer stays one
+    // markdown element; buildFinalCard enforces the byte budget (oldest steps
+    // yield first, the answer is never cut to make room).
     try {
-      await this.options.cards.final(this.options.cardId, body, status);
+      await this.options.cards.finalStructured(this.options.cardId, {
+        status,
+        elapsedMs: this.now() - this.options.forwardTimeMs,
+        steps: this.steps,
+        maxSteps: this.maxSteps,
+        answer,
+        ...(reason ? { reason } : {}),
+        ...(this.options.botName ? { botName: this.options.botName } : {}),
+        ...(this.model ? { model: this.model } : {}),
+        ...(this.sessionName ? { sessionTitle: this.sessionName } : {}),
+      });
     } catch (error) {
       // Leave the phase as is: the next tick retries, the card must end final.
       this.log("bridge.mirror_final_failed", { status, error: errorMessage(error) });
@@ -932,7 +941,7 @@ export class RunMirror {
     this.log("bridge.mirror_final", {
       status,
       steps: this.steps.length,
-      textChars: body.length,
+      textChars: answer.length,
       skippedLines: this.skippedLines,
       ...(reason ? { reason } : {}),
     });
@@ -968,12 +977,22 @@ export class RunMirror {
     // so an existing non-blank fullText wins over the output snapshot (which is
     // blank for a tool-only run, or whitespace).
     const streamed = nonBlank(this.options.cards.get(this.options.cardId).fullText);
-    const text =
+    const answer =
       finalStatus === "failed"
         ? `**Run failed**: ${nonBlank(this.run?.error) ?? "the Orca run failed"}${streamed ? `\n\n---\n\n${streamed}` : nonBlank(this.run?.output) ? `\n\n---\n\n${this.run!.output}` : ""}`
         : streamed ?? firstNonBlank(this.run?.output, noTextLine(finalStatus));
     try {
-      await this.options.cards.final(this.options.cardId, text, finalStatus);
+      // No session file was found: there are no structured steps to panel.
+      await this.options.cards.finalStructured(this.options.cardId, {
+        status: finalStatus,
+        elapsedMs: this.now() - this.options.forwardTimeMs,
+        steps: [],
+        answer,
+        ...(finalStatus === "failed" ? { reason: nonBlank(this.run?.error) ?? "the Orca run failed" } : {}),
+        ...(this.options.botName ? { botName: this.options.botName } : {}),
+        ...(this.model ? { model: this.model } : {}),
+        ...(this.sessionName ? { sessionTitle: this.sessionName } : {}),
+      });
     } catch (error) {
       this.log("bridge.mirror_final_failed", { status: finalStatus, error: errorMessage(error) });
       return;
@@ -1120,6 +1139,8 @@ export type StaleCardBackstopOptions = {
   cardId: string;
   forwardTimeMs: number;
   cards: CardService;
+  /** The Orca bot name for the final card's header (config.botName). */
+  botName?: string;
   /** Finalize the card when it is still running this long after the forward. */
   staleMs?: number;
   pollMs?: number;
@@ -1194,7 +1215,15 @@ export class StaleCardBackstop {
     this.options.stopMirror?.();
     const text = state.fullText.trim() ? `${state.fullText}\n\n---\n\n${STALE_CARD_NOTE}` : STALE_CARD_NOTE;
     try {
-      await this.options.cards.final(this.options.cardId, text, "done");
+      // The backstop has no structured steps (it never tailed the session):
+      // style A with whatever text was streamed, no panel.
+      await this.options.cards.finalStructured(this.options.cardId, {
+        status: "done",
+        elapsedMs: this.now() - this.options.forwardTimeMs,
+        steps: [],
+        answer: text,
+        ...(this.options.botName ? { botName: this.options.botName } : {}),
+      });
     } catch (error) {
       // Retry next tick: the card must end final.
       this.options.log("bridge.card_stale_final_failed", { cardId: this.options.cardId, error: errorMessage(error) });

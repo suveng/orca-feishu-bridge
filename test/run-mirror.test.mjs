@@ -29,7 +29,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CARD_MAX_BYTES, cardByteSize } from "../src/card.ts";
+import { buildFinalCard, CARD_MAX_BYTES, cardByteSize, STOP_ACTION } from "../src/card.ts";
 import { CardService } from "../src/card-kit.ts";
 import { loadConfig } from "../src/config.ts";
 import { forwardMentionWithCard } from "../src/forwarder.ts";
@@ -38,7 +38,6 @@ import {
   createOrcaAutomationChatLookup,
   createOrcaChatTitleLookup,
   DEFAULT_MIRROR_STALE_MS,
-  renderFinalMirrorBody,
   renderMirrorBody,
   resolveMirrorTarget,
   RunMirror,
@@ -71,6 +70,11 @@ function sessionHead(name, ts = T0 + 1500) {
 const assistant = (blocks, ts) => line({ type: "message", timestamp: iso(ts), message: { role: "assistant", content: blocks } });
 const toolCall = (name, args) => ({ type: "toolCall", id: `call_${name}_${JSON.stringify(args).length}`, name, arguments: args });
 const textBlock = (text) => ({ type: "text", text });
+
+/** Style A final card: the answer is the top-level markdown without the notation footer. */
+const answerOf = (card) => card.body.elements.find((e) => e.tag === "markdown" && !e.text_size)?.content;
+/** The collapsed steps panel, when the turn had steps. */
+const panelOf = (card) => card.body.elements.find((e) => e.tag === "collapsible_panel");
 
 function fakeApi() {
   const calls = [];
@@ -401,8 +405,8 @@ test("expected target with no run: keeps streaming and ends idle, never mirror_u
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
-  assert.equal(finalCard.body.elements[0].content, "LATE TURN");
+  assert.match(finalCard.header.title.content, /^完成/);
+  assert.equal(answerOf(finalCard), "LATE TURN");
   assert.deepEqual(r.finals, ["done"]);
 });
 
@@ -422,8 +426,8 @@ test("expected target still resolves the run: a completed run ends done with the
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
-  assert.equal(finalCard.body.elements[0].content, "MIRRORED ANSWER");
+  assert.match(finalCard.header.title.content, /^完成/);
+  assert.equal(answerOf(finalCard), "MIRRORED ANSWER");
   assert.deepEqual(r.finals, ["done"]);
 });
 
@@ -1141,9 +1145,14 @@ test("run completed: the card ends done with the step list + LAST assistant text
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
+  assert.match(finalCard.header.title.content, /^完成/);
   assert.equal(finalCard.header.template, "green");
-  assert.equal(finalCard.body.elements[0].content, "🔧 bash: ls\n\n---\n\nLAST ANSWER");
+  // Style A: the steps live in the collapsed panel, the answer is one element.
+  const panel = panelOf(finalCard);
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.header.title.content, "执行过程 · 1 步");
+  assert.equal(panel.elements[0].content, "🔧 bash: ls");
+  assert.equal(answerOf(finalCard), "LAST ANSWER");
   assert.deepEqual(r.finals, ["done"]);
   assert.equal(r.cards.isMirrorOwned(r.cardId), false);
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_final" && l.status === "done"));
@@ -1158,9 +1167,9 @@ test("run failed: the card ends failed with the reason", async () => {
   r.runList[0] = { ...RUN, status: "failed", error: "model refused" };
   await r.mirror.tick();
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "出错了");
-  assert.match(finalCard.body.elements[0].content, /model refused/);
-  assert.match(finalCard.body.elements[0].content, /partial work/);
+  assert.match(finalCard.header.title.content, /^失败/);
+  assert.match(answerOf(finalCard), /model refused/);
+  assert.match(answerOf(finalCard), /partial work/);
   assert.deepEqual(r.finals, ["failed"]);
 });
 
@@ -1174,8 +1183,8 @@ test("a session that stops growing ends the card (idle backstop)", async () => {
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
-  assert.equal(finalCard.body.elements[0].content, "the answer");
+  assert.match(finalCard.header.title.content, /^完成/);
+  assert.equal(answerOf(finalCard), "the answer");
 });
 
 test("idle with no answer text ends failed, never 正在回复…", async () => {
@@ -1185,8 +1194,8 @@ test("idle with no answer text ends failed, never 正在回复…", async () => 
   r.advance(6000);
   await r.mirror.tick();
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "出错了");
-  assert.match(finalCard.body.elements[0].content, /without an answer/);
+  assert.match(finalCard.header.title.content, /^失败/);
+  assert.match(answerOf(finalCard), /without an answer/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1211,8 +1220,8 @@ test("fallback still watches the run: a completed run finalizes the card from it
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
-  assert.equal(finalCard.body.elements[0].content, "final snapshot answer");
+  assert.match(finalCard.header.title.content, /^完成/);
+  assert.equal(answerOf(finalCard), "final snapshot answer");
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_fallback_final"));
   assert.deepEqual(r.finals, ["done"]);
 });
@@ -1246,7 +1255,7 @@ test("fallback: a completed run with no output snapshot still finalizes with a n
   r.runList[0] = { ...RUN, status: "completed", output: undefined };
   await r.mirror.tick();
   assert.equal(r.mirror.active, false);
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.ok(body.trim().length > 0, "the card body is not empty");
   assert.match(body, /without text/);
   assert.deepEqual(r.finals, ["done"]);
@@ -1258,7 +1267,7 @@ test("fallback: a whitespace-only output snapshot is treated as no text, not an 
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed", output: "  \n " };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.ok(body.trim().length > 0);
   assert.match(body, /without text/);
 });
@@ -1271,8 +1280,8 @@ test("fallback: a stopped run without output ends with a neutral stopped line", 
   await r.mirror.tick();
   const finalCard = r.finalCards().at(-1);
   assert.equal(finalCard.header.title.content, "已停止");
-  assert.ok(finalCard.body.elements[0].content.trim().length > 0);
-  assert.match(finalCard.body.elements[0].content, /stopped without text/);
+  assert.ok(answerOf(finalCard).trim().length > 0);
+  assert.match(answerOf(finalCard), /stopped without text/);
 });
 
 test("fallback: a whitespace-only error still names the failure", async () => {
@@ -1281,7 +1290,7 @@ test("fallback: a whitespace-only error still names the failure", async () => {
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "failed", error: "   ", output: undefined };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.match(body, /\*\*Run failed\*\*: the Orca run failed/);
 });
 
@@ -1293,7 +1302,7 @@ test("fallback preserves an agent-streamed body instead of overwriting it with t
   assert.equal(pushed.pushed, true);
   r.runList[0] = { ...RUN, status: "completed", output: undefined }; // tool-only run, no snapshot
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.match(body, /the agent's real streamed answer/);
   assert.doesNotMatch(body, /without text/);
 });
@@ -1305,7 +1314,7 @@ test("fallback failed run keeps the agent-streamed body under the reason", async
   await r.cards.update(r.cardId, "partial streamed work");
   r.runList[0] = { ...RUN, status: "failed", error: "model refused", output: undefined };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.match(body, /\*\*Run failed\*\*: model refused/);
   assert.match(body, /partial streamed work/);
 });
@@ -1324,9 +1333,9 @@ test("mirrored final: a tool-only run with no output snapshot ends on its progre
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed", output: undefined };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.ok(body.trim().length > 0);
-  assert.match(body, /🔧 bash: ls/);
+  const card = r.finalCards().at(-1);
+  assert.match(panelOf(card).elements[0].content, /🔧 bash: ls/);
+  assert.match(answerOf(card), /without text/, "the neutral line still names the missing answer");
 });
 
 test("mirrored final: a run with no transcript content at all ends on a neutral line", async () => {
@@ -1335,7 +1344,7 @@ test("mirrored final: a run with no transcript content at all ends on a neutral 
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed", output: undefined };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.ok(body.trim().length > 0);
   assert.match(body, /without text/);
 });
@@ -1357,8 +1366,13 @@ test("mirrored final keeps the step list above the answer (regression: steps wer
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed" };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.equal(body, "🔧 bash: ls\n🔧 read: /a.ts\n\n---\n\nFINAL ANSWER");
+  const card = r.finalCards().at(-1);
+  assert.equal(card.header.template, "green");
+  const panel = panelOf(card);
+  assert.equal(panel.expanded, false, "the steps panel is collapsed by default");
+  assert.equal(panel.elements[0].content, "🔧 bash: ls\n🔧 read: /a.ts");
+  assert.equal(answerOf(card), "FINAL ANSWER");
+  assert.ok(card.body.elements.indexOf(panel) < card.body.elements.findIndex((e) => e.tag === "markdown" && !e.text_size), "the panel sits above the answer");
 });
 
 test("mirrored final: a no-step turn renders the answer alone, no stray divider", async () => {
@@ -1369,9 +1383,10 @@ test("mirrored final: a no-step turn renders the answer alone, no stray divider"
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed" };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.equal(body, "PLAIN ANSWER");
-  assert.ok(!body.includes("---"), "no divider without steps");
+  const card = r.finalCards().at(-1);
+  assert.equal(answerOf(card), "PLAIN ANSWER");
+  assert.equal(panelOf(card), undefined, "no panel without steps");
+  assert.ok(!answerOf(card).includes("---"), "no divider without steps");
 });
 
 test("mirrored final: a step-only turn shows its steps, never an empty card", async () => {
@@ -1382,9 +1397,9 @@ test("mirrored final: a step-only turn shows its steps, never an empty card", as
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed", output: undefined };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.match(body, /🔧 bash: ls/);
-  assert.match(body, /without text/, "the neutral line still names the missing answer");
+  const card = r.finalCards().at(-1);
+  assert.match(panelOf(card).elements[0].content, /🔧 bash: ls/);
+  assert.match(answerOf(card), /without text/, "the neutral line still names the missing answer");
 });
 
 test("mirrored final: a failed run keeps the reason prefix AND the step list", async () => {
@@ -1401,18 +1416,20 @@ test("mirrored final: a failed run keeps the reason prefix AND the step list", a
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "failed", error: "model refused" };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.match(body, /\*\*Run failed\*\*: model refused/);
-  assert.match(body, /partial work/);
-  assert.match(body, /🔧 bash: ls/);
-  assert.ok(body.indexOf("🔧") < body.indexOf("**Run failed**"), "steps stay above the reason");
+  const card = r.finalCards().at(-1);
+  assert.equal(card.header.template, "red");
+  assert.match(answerOf(card), /\*\*Run failed\*\*: model refused/);
+  assert.match(answerOf(card), /partial work/);
+  assert.match(panelOf(card).elements[0].content, /🔧 bash: ls/);
 });
 
 test("mirrored final: many long steps + a long answer stay under the card byte limit", async () => {
   // Size the answer so it fits alone but NOT together with the full step
-  // section: the budget must drop the oldest steps, never cut the answer.
-  const overhead = cardByteSize("");
-  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
+  // panel: the budget must drop the oldest steps, never cut the answer.
+  const chrome = Buffer.byteLength(
+    JSON.stringify(buildFinalCard({ status: "done", elapsedMs: 0, sessionTitle: RUN.title, answer: "" })),
+  );
+  const answer = "A".repeat(CARD_MAX_BYTES - chrome - cardByteSize("") - 1200);
   const tools = Array.from({ length: 30 }, (_, i) => toolCall("bash", { command: `step-${i}-${"x".repeat(150)}` }));
   const files = new Map([
     [
@@ -1427,12 +1444,65 @@ test("mirrored final: many long steps + a long answer stay under the card byte l
   await r.mirror.tick();
   r.runList[0] = { ...RUN, status: "completed" };
   await r.mirror.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
-  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES, `final card ${cardByteSize(body)}B > ${CARD_MAX_BYTES}B`);
-  assert.ok(body.endsWith(answer), "the answer is never cut to make room for steps");
-  assert.match(body, /step-29-/, "the newest step survives");
-  assert.doesNotMatch(body, /step-18-/, "the oldest shown step was dropped for budget");
-  assert.match(body, /earlier steps omitted/);
+  const card = r.finalCards().at(-1);
+  const bytes = Buffer.byteLength(JSON.stringify(card), "utf8");
+  assert.ok(bytes <= CARD_MAX_BYTES, `final card ${bytes}B > ${CARD_MAX_BYTES}B`);
+  assert.ok(answerOf(card).endsWith(answer), "the answer is never cut to make room for steps");
+  const panel = panelOf(card).elements[0].content;
+  assert.match(panel, /step-29-/, "the newest step survives");
+  assert.doesNotMatch(panel, /step-18-/, "the oldest shown step was dropped for budget");
+  assert.match(panel, /earlier steps omitted/);
+});
+
+test("mirrored final: header/footer carry the real elapsed, the session file's model and title", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content:
+          sessionHead(RUN.title) +
+          line({
+            type: "message",
+            timestamp: iso(T0 + 3000),
+            message: { role: "assistant", model: "qwen-4-max", content: [toolCall("bash", { command: "ls" }), textBlock("ANSWER")] },
+          }),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files, mirrorOptions: { botName: "gh" } });
+  await r.mirror.tick();
+  r.advance(12_400);
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const card = r.finalCards().at(-1);
+  assert.equal(card.header.title.content, "gh · 完成 · 12.4s · 1 步");
+  const footer = card.body.elements.at(-1);
+  assert.equal(footer.text_size, "notation");
+  assert.match(footer.content, /<font color='grey'>用时 12\.4s · 模型 qwen-4-max · 会话 Feishu: answer @mention run 4<\/font>/);
+});
+
+test("stop button during a mirrored run: style-A stopped card with the live steps; the mirror stands down", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" }), textBlock("partial")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files, mirrorOptions: { botName: "gh" } });
+  await r.mirror.tick(); // attach + render the step and partial text
+  const result = await r.cards.handleStop({ action: STOP_ACTION, reply_to_message_id: "om_mention", card_id: r.cardId });
+  assert.ok(result);
+  assert.equal(result.card.header.template, "grey");
+  assert.equal(result.card.header.title.content, "gh · 已停止");
+  assert.match(panelOf(result.card).elements[0].content, /🔧 bash: ls/);
+  assert.equal(answerOf(result.card), "partial");
+  await r.mirror.tick();
+  assert.equal(r.mirror.active, false, "the mirror stood down");
+  assert.equal(r.finalCards().length, 1, "the mirror did not repaint the stopped card");
 });
 
 // ---------------------------------------------------------------------------
@@ -1596,9 +1666,9 @@ test("stale backstop: a card still running MIRROR_STALE_MS after its forward end
   await r.backstop.tick();
   assert.equal(r.backstop.active, false);
   const finalCard = r.finalCards().at(-1);
-  assert.equal(finalCard.header.title.content, "回复");
+  assert.match(finalCard.header.title.content, /^完成/);
   assert.equal(finalCard.header.template, "green");
-  assert.match(finalCard.body.elements[0].content, /实时镜像未接入/);
+  assert.match(answerOf(finalCard), /实时镜像未接入/);
   assert.deepEqual(r.finals, ["done"]);
   assert.ok(r.logs.some((l) => l.event === "bridge.card_stale_final"));
   assert.equal(r.cards.get(r.cardId).status, "done");
@@ -1632,7 +1702,7 @@ test("stale backstop keeps partial streamed content and appends the note", async
   await r.cards.update(r.cardId, "partial answer before the stall");
   r.clock.now = T0 + 600_000;
   await r.backstop.tick();
-  const body = r.finalCards().at(-1).body.elements[0].content;
+  const body = answerOf(r.finalCards().at(-1));
   assert.match(body, /partial answer before the stall/);
   assert.match(body, /实时镜像未接入/);
 });
@@ -1685,7 +1755,7 @@ test("orphaned card (mirror gave up, the run was told not to finalize): the back
   await backstop.tick();
   assert.equal(r.cards.get(r.cardId).status, "done");
   const finalCard = r.finalCards().at(-1);
-  assert.match(finalCard.body.elements[0].content, /实时镜像未接入/);
+  assert.match(answerOf(finalCard), /实时镜像未接入/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1787,38 +1857,4 @@ test("renderMirrorBody: progress only, text only, and the step cap marker", () =
   assert.match(capped, /🔧 read: \/a\.ts/);
   assert.doesNotMatch(capped, /bash: ls/);
   assert.match(capped, /---\n\nanswer/);
-});
-
-test("renderFinalMirrorBody: steps above the answer; no steps unchanged; step-only progress", () => {
-  const steps = [{ name: "bash", hint: "ls" }, { name: "read", hint: "/a.ts" }];
-  assert.equal(
-    renderFinalMirrorBody({ steps, text: "answer", maxSteps: 12 }),
-    "🔧 bash: ls\n🔧 read: /a.ts\n\n---\n\nanswer",
-  );
-  assert.equal(renderFinalMirrorBody({ steps: [], text: "answer", maxSteps: 12 }), "answer");
-  assert.equal(renderFinalMirrorBody({ steps, text: "", maxSteps: 12 }), "🔧 bash: ls\n🔧 read: /a.ts");
-  const capped = renderFinalMirrorBody({ steps, text: "answer", maxSteps: 1 });
-  assert.match(capped, /1 earlier steps omitted/);
-  assert.match(capped, /🔧 read: \/a\.ts/);
-});
-
-test("renderFinalMirrorBody: over budget drops the OLDEST steps, never cuts the answer", () => {
-  const overhead = cardByteSize("");
-  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
-  const steps = Array.from({ length: 30 }, (_, i) => ({ name: "bash", hint: `step-${i}-${"x".repeat(120)}` }));
-  const body = renderFinalMirrorBody({ steps, text: answer, maxSteps: 12 });
-  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES);
-  assert.ok(body.endsWith(answer), "the answer survives intact");
-  assert.match(body, /step-29-/, "the newest step survives");
-  assert.doesNotMatch(body, /step-18-/, "the oldest shown step was dropped for budget");
-  assert.match(body, /earlier steps omitted/);
-});
-
-test("renderFinalMirrorBody: an answer that alone exceeds the budget is fitted, steps yield first", () => {
-  const huge = "B".repeat(CARD_MAX_BYTES + 5000);
-  const steps = [{ name: "bash", hint: "ls" }];
-  const body = renderFinalMirrorBody({ steps, text: huge, maxSteps: 12 });
-  assert.ok(cardByteSize(body) <= CARD_MAX_BYTES);
-  assert.ok(!body.includes("🔧"), "every step yielded before the answer was fitted");
-  assert.ok(body.startsWith("B"), "the answer head is kept, with the truncation marker");
 });

@@ -10,7 +10,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CARD_MAX_BYTES, cardByteSize } from "../src/card.ts";
+import { buildFinalCard, CARD_MAX_BYTES, cardByteSize, STOP_ACTION } from "../src/card.ts";
 import { CardService } from "../src/card-kit.ts";
 import { loadConfig } from "../src/config.ts";
 import { SentMessageStore } from "../src/sent-messages.ts";
@@ -35,6 +35,11 @@ const payload = (overrides = {}) => ({
 const msg = (role, text) => ({ kind: "message", role, text });
 const tool = (name, state = "completed") => ({ kind: "tool", name, state });
 
+/** Style A final card: the answer is the top-level markdown without the notation footer. */
+const answerOf = (card) => card.body.elements.find((e) => e.tag === "markdown" && !e.text_size)?.content;
+/** The collapsed steps panel, when the turn had steps. */
+const panelOf = (card) => card.body.elements.find((e) => e.tag === "collapsible_panel");
+
 // ---------------------------------------------------------------------------
 // Fakes
 // ---------------------------------------------------------------------------
@@ -50,7 +55,7 @@ function fakeApi(events = []) {
     },
     putSettings: async () => ({ code: 0 }),
     putCard: async (cardId, card, sequence) => {
-      events.push({ type: "final", cardId, status: card.header.template, text: card.body.elements[0].content });
+      events.push({ type: "final", cardId, status: card.header.template, card, text: answerOf(card) });
       return { code: 0 };
     },
   };
@@ -117,6 +122,7 @@ function setup({ reads, waits, send, bindings: preset, routerOverrides = {} } = 
     ack: (messageId) => acked.push(messageId),
     settle: (messageId, outcome) => settled.push({ messageId, outcome }),
     log: (event, data) => logs.push({ event, ...data }),
+    botName: "gh",
     sleep: async () => {},
     ...routerOverrides,
   });
@@ -237,6 +243,7 @@ test("a bound turn sends into the session, streams only NEW entries, finalizes d
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "green");
+  assert.match(finals[0].card.header.title.content, /^gh · 完成/);
   assert.match(finals[0].text, /new answer/);
   assert.ok(!finals[0].text.includes("old answer"));
   assert.deepEqual(settled, [{ messageId: "om_in", outcome: "done" }]);
@@ -245,12 +252,12 @@ test("a bound turn sends into the session, streams only NEW entries, finalizes d
 });
 
 // ---------------------------------------------------------------------------
-// The FINAL body keeps the step list (regression: it used to be dropped)
+// The FINAL card is style A: collapsed steps panel + one answer element
 // ---------------------------------------------------------------------------
 
 const TURN_ECHO = msg("user", "[飞书群聊] Tester（ou_owner）:\nhello");
 
-test("the final card keeps the step list above the answer", async () => {
+test("the final card keeps the steps in a COLLAPSED panel above the answer", async () => {
   const { router, events } = setup({
     reads: TURN_READS, waits: DONE_WAITS,
     bindings: { [KEY]: { sessionId: SID, title: "T", boundAt: 1 } },
@@ -259,10 +266,25 @@ test("the final card keeps the step list above the answer", async () => {
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "green");
-  assert.equal(finals[0].text, "🔧 bash\n\n---\n\nnew answer");
+  const card = finals[0].card;
+  const panel = panelOf(card);
+  assert.ok(panel, "the steps panel exists");
+  assert.equal(panel.expanded, false, "collapsed by default");
+  assert.equal(panel.header.title.content, "执行过程 · 1 步");
+  assert.equal(panel.elements[0].content, "🔧 bash");
+  assert.equal(finals[0].text, "new answer", "the answer is one markdown element");
+  assert.ok(card.body.elements.indexOf(panel) < card.body.elements.findIndex((e) => e.tag === "markdown" && !e.text_size));
+  // The grey notation footer: 用时 + the bound session title, after an hr.
+  const footer = card.body.elements.at(-1);
+  assert.equal(footer.tag, "markdown");
+  assert.equal(footer.text_size, "notation");
+  assert.match(footer.content, /<font color='grey'>/);
+  assert.match(footer.content, /用时 /);
+  assert.match(footer.content, /会话 T/);
+  assert.equal(card.body.elements.at(-2).tag, "hr");
 });
 
-test("a no-step turn finalizes with the answer alone, no stray divider", async () => {
+test("a no-step turn finalizes with the answer alone: no panel, no stray divider", async () => {
   const { router, events } = setup({
     reads: [
       { entries: HISTORY, state: "done" },
@@ -275,6 +297,7 @@ test("a no-step turn finalizes with the answer alone, no stray divider", async (
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].text, "plain answer");
+  assert.equal(panelOf(finals[0].card), undefined, "no panel at zero steps");
   assert.ok(!finals[0].text.includes("---"), "no divider without steps");
 });
 
@@ -292,10 +315,11 @@ test("a step-only turn still shows its steps in the final card", async () => {
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "green");
-  assert.equal(finals[0].text, "🔧 bash");
+  assert.equal(panelOf(finals[0].card).elements[0].content, "🔧 bash");
+  assert.match(finals[0].text, /没有文本回答/, "never an empty card");
 });
 
-test("a failed turn keeps the reason prefix AND the step list", async () => {
+test("a failed turn keeps the reason prefix AND the steps panel", async () => {
   const { router, events } = setup({
     reads: TURN_READS,
     waits: [{ status: "timed_out", stage: "running" }, { status: "done", outcome: "failed" }],
@@ -305,17 +329,19 @@ test("a failed turn keeps the reason prefix AND the step list", async () => {
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "red");
+  assert.match(finals[0].card.header.title.content, /^gh · 失败/);
   assert.match(finals[0].text, /\*\*会话回合失败\*\*/);
   assert.match(finals[0].text, /new answer/);
-  assert.match(finals[0].text, /🔧 bash/);
-  assert.ok(finals[0].text.indexOf("🔧") < finals[0].text.indexOf("**会话回合失败**"), "steps stay above the reason");
+  assert.match(panelOf(finals[0].card).elements[0].content, /🔧 bash/);
 });
 
 test("many long steps + a long answer stay under the card byte limit", async () => {
-  // The answer fits alone but NOT with the full step section: the budget must
+  // The answer fits alone but NOT with the full step panel: the budget must
   // drop the oldest steps, never cut the answer.
-  const overhead = cardByteSize("");
-  const answer = "A".repeat(CARD_MAX_BYTES - overhead - 400);
+  const chrome = Buffer.byteLength(
+    JSON.stringify(buildFinalCard({ status: "done", botName: "gh", elapsedMs: 0, answer: "" })),
+  );
+  const answer = "A".repeat(CARD_MAX_BYTES - chrome - cardByteSize("") - 1200);
   const tools = Array.from({ length: 30 }, (_, i) => tool(`tool_${i}_${"x".repeat(80)}`));
   const { router, events } = setup({
     reads: [
@@ -329,9 +355,12 @@ test("many long steps + a long answer stay under the card byte limit", async () 
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals.length, 1);
   assert.equal(finals[0].status, "green");
-  assert.ok(cardByteSize(finals[0].text) <= CARD_MAX_BYTES, `final card ${cardByteSize(finals[0].text)}B > ${CARD_MAX_BYTES}B`);
+  const bytes = Buffer.byteLength(JSON.stringify(finals[0].card), "utf8");
+  assert.ok(bytes <= CARD_MAX_BYTES, `final card ${bytes}B > ${CARD_MAX_BYTES}B`);
   assert.ok(finals[0].text.endsWith(answer), "the answer is never cut to make room for steps");
-  assert.match(finals[0].text, /earlier steps omitted/);
+  const panel = panelOf(finals[0].card).elements[0].content;
+  assert.match(panel, /earlier steps omitted/);
+  assert.match(panel, /tool_29_/, "the newest step survives");
 });
 
 test("a failed send (agent_unknown) finalizes the card failed with the rebind hint", async () => {
@@ -391,6 +420,50 @@ test("the stop button wins: the streamer stands down without touching the card",
   assert.equal(finals.length, 1, "only the external stop finalized the card");
   assert.equal(finals[0].status, "grey");
   assert.equal(cards.get(cardId).status, "stopped");
+  assert.equal(router.activeTurns, 0);
+});
+
+test("the stop button mid-turn repaints style A with the turn's live steps and answer", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "bridge-router-stop-a-")), ".bridge-state.json");
+  const sent = new SentMessageStore({ path, flushDelayMs: 0 });
+  const bindings = new SessionBindingStore(sent);
+  bindings.bind(KEY, { sessionId: SID, title: "T", boundAt: 1 });
+  const events = [];
+  const cards = new CardService({ api: fakeApi(events), log: () => {} });
+  const { run } = fakeOrca({ reads: TURN_READS, waits: [{ status: "timed_out", stage: "running" }], events });
+  let cardId;
+  let pressed = false;
+  const router = createSessionRouter({
+    run, bindings, cards,
+    botName: "gh",
+    createCard: async (input) => {
+      const state = await cards.create(input);
+      cardId = state.cardId;
+      return { cardId: state.cardId, messageId: state.messageId };
+    },
+    replyCard: async () => "om_prompt",
+    replyText: async () => "om_text",
+    log: () => {},
+    // Press stop ONCE, after the turn's answer has streamed: the registered
+    // turn context gives the stop repaint the real steps/elapsed/answer.
+    sleep: async () => {
+      const state = cards.get(cardId);
+      if (!pressed && state.status === "running" && state.fullText.includes("new answer")) {
+        pressed = true;
+        await cards.handleStop({ action: STOP_ACTION, reply_to_message_id: "om_in", card_id: cardId });
+      }
+    },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1, "only the stop finalized the card");
+  assert.equal(finals[0].status, "grey");
+  assert.equal(finals[0].card.header.title.content, "gh · 已停止");
+  const panel = panelOf(finals[0].card);
+  assert.equal(panel.expanded, false);
+  assert.match(panel.elements[0].content, /🔧 bash/);
+  assert.equal(finals[0].text, "new answer");
+  assert.match(finals[0].card.body.elements.at(-1).content, /会话 T/);
   assert.equal(router.activeTurns, 0);
 });
 

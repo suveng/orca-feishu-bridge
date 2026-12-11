@@ -11,6 +11,11 @@
  *   done     「回复」 green, body frozen, no button
  *   failed   「出错了」 red
  *   stopped  「已停止」 grey (the stop button was pressed)
+ *
+ * buildCard above is the running/streaming card and the TEXT-ONLY final path
+ * (HTTP /card/final). The bridge's own reply paths finalize with buildFinalCard
+ * (style A): thin status header, collapsed steps panel, one answer markdown
+ * element, grey notation footer.
  */
 
 export type CardStatus = "running" | "done" | "failed" | "stopped";
@@ -30,6 +35,36 @@ export const CARD_MAX_BYTES = 30 * 1024;
 export function truncatedMarker(droppedChars: number): string {
   return `\n\n…(truncated: ${droppedChars} more characters)`;
 }
+
+/** One rendered tool step (the run mirror's MirrorStep is structurally identical). */
+export type CardStep = { name: string; hint: string };
+
+/**
+ * The structured FINAL card (style A, "干净应用风", the owner's pick from
+ * scripts/preview-cards.mjs): a thin status header, a COLLAPSED steps panel,
+ * the answer as ONE markdown element, and a grey notation-size footer.
+ * Every field is optional except status — the footer/title only carry what
+ * the bridge actually obtained (no placeholders).
+ */
+export type FinalCardInput = {
+  status: CardFinalStatus;
+  /** The Orca bot name, e.g. "gh" (header title prefix). */
+  botName?: string;
+  /** The real turn duration measured in the bridge. */
+  elapsedMs?: number;
+  /** Tool steps, oldest first; the newest maxSteps are rendered. */
+  steps?: CardStep[];
+  /** Newest steps rendered (default 12, same as the streaming frames). */
+  maxSteps?: number;
+  /** The answer markdown — one element; code fences/tables/bold render. */
+  answer?: string;
+  /** Failure reason: short form in the header, full form kept by the caller in the answer. */
+  reason?: string;
+  /** Footer: the model id, when the bridge could read it. */
+  model?: string;
+  /** Footer: the session/chat title, when the bridge could read it. */
+  sessionTitle?: string;
+};
 
 export type BuildCardInput = {
   status: CardStatus;
@@ -199,6 +234,140 @@ export function cardByteSize(body: string): number {
     ),
     "utf8",
   );
+}
+
+// ---------------------------------------------------------------------------
+// The structured final card (style A)
+// ---------------------------------------------------------------------------
+
+/** `12.4s` under a minute, `2m05s` above (the footer/header elapsed form). */
+export function formatElapsedMs(ms: number): string {
+  const seconds = Math.max(0, ms) / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}m${String(s).padStart(2, "0")}s`;
+}
+
+/**
+ * Step lines, newest last, capped: `🔧 name: hint` per step, with the omission
+ * marker counting EVERY step not rendered (cap drops and the maxSteps cap).
+ * "" when nothing is rendered. Shared by the streaming frames and the final
+ * panel so the two always agree on the line format.
+ */
+export function renderStepLines(steps: CardStep[], cap: number): string {
+  const shown = cap > 0 ? steps.slice(-cap) : [];
+  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
+  if (steps.length > shown.length) {
+    lines.unshift(`…(${steps.length - shown.length} earlier steps omitted)`);
+  }
+  return lines.join("\n");
+}
+
+/** The header's short failure reason: one line, whitespace collapsed, capped. */
+function shortReason(reason: string): string {
+  const line = reason.replace(/\s+/g, " ").trim();
+  return line.length > 40 ? `${line.slice(0, 40)}…` : line;
+}
+
+function finalTitle(input: FinalCardInput, shownSteps: number): string {
+  const parts: string[] = [];
+  if (input.botName) parts.push(input.botName);
+  if (input.status === "done") {
+    parts.push("完成");
+    if (input.elapsedMs !== undefined) parts.push(formatElapsedMs(input.elapsedMs));
+    if (shownSteps > 0) parts.push(`${shownSteps} 步`);
+  } else if (input.status === "failed") {
+    parts.push("失败");
+    if (input.reason?.trim()) parts.push(shortReason(input.reason));
+  } else {
+    parts.push("已停止");
+  }
+  return parts.join(" · ");
+}
+
+/** Footer fields actually obtained; "" when there is nothing to show. */
+function finalFooterText(input: FinalCardInput): string {
+  const parts: string[] = [];
+  if (input.elapsedMs !== undefined) parts.push(`用时 ${formatElapsedMs(input.elapsedMs)}`);
+  if (input.model?.trim()) parts.push(`模型 ${input.model.trim()}`);
+  if (input.sessionTitle?.trim()) parts.push(`会话 ${input.sessionTitle.trim().replace(/\s+/g, " ")}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The collapsed steps panel, exactly the preview A chrome: grey border,
+ * grey-50 header band, the down-small icon on the right. Collapsed by default.
+ */
+function buildStepsPanel(title: string, markdown: string) {
+  return {
+    tag: "collapsible_panel",
+    expanded: false,
+    header: {
+      title: { tag: "plain_text", content: title },
+      background_color: "grey-50",
+      vertical_align: "center",
+      padding: "4px 0px 4px 8px",
+      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey" },
+      icon_position: "right",
+      icon_expanded_angle: -180,
+    },
+    border: { color: "grey-200", corner_radius: "6px" },
+    vertical_spacing: "8px",
+    padding: "8px 8px 8px 8px",
+    elements: [{ tag: "markdown", content: markdown }],
+  };
+}
+
+/**
+ * Build the FINAL style-A card. Byte budget (same rule as the old
+ * renderFinalMirrorBody): the answer is fitted FIRST against the bytes the
+ * header/footer/wrapper leave; then the OLDEST steps are dropped until the
+ * whole card JSON fits — the answer is never cut to make room for steps.
+ * The collapsed panel's content counts towards CARD_MAX_BYTES like everything
+ * else (Feishu measures the whole JSON, collapsed or not).
+ *
+ * schema 2.0 rejects the 1.0 `note` tag (err 200861), so the footer is a
+ * notation-size grey markdown element — the degradation the A preview shipped.
+ */
+export function buildFinalCard(input: FinalCardInput) {
+  const steps = input.steps ?? [];
+  const maxSteps = Math.max(1, input.maxSteps ?? 12);
+  const footer = finalFooterText(input);
+  const rawAnswer = sanitizeCardMarkdown(input.answer ?? "").trim();
+
+  const assemble = (answer: string, cap: number) => {
+    const shownCount = Math.min(cap, steps.length);
+    const stepLines = sanitizeCardMarkdown(renderStepLines(steps, cap));
+    const elements: object[] = [];
+    if (stepLines) elements.push(buildStepsPanel(`执行过程 · ${shownCount} 步`, stepLines));
+    if (answer) elements.push({ tag: "markdown", content: answer });
+    else if (!stepLines) elements.push({ tag: "markdown", content: " " });
+    if (footer) {
+      elements.push({ tag: "hr" });
+      elements.push({ tag: "markdown", content: `<font color='grey'>${footer}</font>`, text_size: "notation" });
+    }
+    return {
+      schema: "2.0",
+      config: { wide_screen_mode: true, update_multi: true },
+      header: {
+        template: headerTemplate(input.status),
+        title: { tag: "plain_text", content: finalTitle(input, shownCount) },
+      },
+      body: { vertical_spacing: "12px", elements },
+    };
+  };
+
+  // fitCardBody measures a running-card wrapper (~700B overhead) on purpose;
+  // subtracting the final card's own chrome keeps the answer safely inside.
+  const chromeBytes = Buffer.byteLength(JSON.stringify(assemble("", 0)), "utf8");
+  const budget = Math.max(CARD_MAX_BYTES - chromeBytes, 1024);
+  const answer = fitCardBody(rawAnswer, budget).text.trim();
+  for (let cap = Math.min(maxSteps, steps.length); cap > 0; cap -= 1) {
+    const card = assemble(answer, cap);
+    if (Buffer.byteLength(JSON.stringify(card), "utf8") <= CARD_MAX_BYTES) return card;
+  }
+  return assemble(answer, 0);
 }
 
 export function titleForStatus(status: CardStatus) {

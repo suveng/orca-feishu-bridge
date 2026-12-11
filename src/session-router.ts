@@ -40,7 +40,7 @@ import {
 } from "./orca-session.ts";
 import { OrcaCliError, type OrcaRunner } from "./orca-cli.ts";
 import type { MentionPayload } from "./payload.ts";
-import { renderFinalMirrorBody, renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
+import { renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
 import { bindingKeyFor, type SessionBindingStore } from "./session-bindings.ts";
 
 /** Default poll interval: one read + render pass every 1.5s (same as mirror). */
@@ -100,6 +100,8 @@ export type SessionRouterDeps = {
   ack?: (messageId: string) => void;
   settle?: (messageId: string, outcome: "done" | "failed") => void;
   log: (event: string, data?: Record<string, unknown>) => void;
+  /** The Orca bot name for the final card's header/footer (config.botName). */
+  botName?: string;
   pollMs?: number;
   turnTimeoutMs?: number;
   maxSteps?: number;
@@ -123,7 +125,7 @@ export function createSessionRouter(deps: SessionRouterDeps) {
     return next;
   }
 
-  async function runTurn(payload: MentionPayload, sessionId: string, key: string): Promise<void> {
+  async function runTurn(payload: MentionPayload, sessionId: string, key: string, sessionTitle?: string): Promise<void> {
     deps.ack?.(payload.message_id);
     let cardId: string;
     try {
@@ -146,6 +148,8 @@ export function createSessionRouter(deps: SessionRouterDeps) {
       pollMs: deps.pollMs ?? DEFAULT_SESSION_POLL_MS,
       turnTimeoutMs: deps.turnTimeoutMs ?? DEFAULT_SESSION_TURN_TIMEOUT_MS,
       maxSteps: deps.maxSteps ?? DEFAULT_SESSION_MAX_STEPS,
+      ...(deps.botName ? { botName: deps.botName } : {}),
+      ...(sessionTitle ? { sessionTitle } : {}),
       ...(deps.now ? { now: deps.now } : {}),
       ...(deps.sleep ? { sleep: deps.sleep } : {}),
       onFinal: (outcome) => deps.settle?.(payload.message_id, outcome),
@@ -184,7 +188,7 @@ export function createSessionRouter(deps: SessionRouterDeps) {
         }
         return;
       }
-      await enqueue(binding.sessionId, () => runTurn(payload, binding.sessionId, key));
+      await enqueue(binding.sessionId, () => runTurn(payload, binding.sessionId, key, binding.title));
     },
 
     /** Bridge shutdown: stop polling; the cards are left as they are. */
@@ -215,6 +219,10 @@ type TurnStreamOptions = {
   pollMs: number;
   turnTimeoutMs: number;
   maxSteps: number;
+  /** The Orca bot name for the final card's header/footer. */
+  botName?: string;
+  /** The bound chat's title — the final card's footer (no placeholder when absent). */
+  sessionTitle?: string;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   onFinal?: (outcome: "done" | "failed") => void;
@@ -225,6 +233,8 @@ export class SessionTurnStream {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private stopped = false;
+  /** When the turn started in the bridge — the final card's real elapsed. */
+  private turnStartMs?: number;
   /** The previous poll's raw window (the baseline before the send). */
   private lastRead: SessionEntry[] = [];
   private lastState: string | undefined;
@@ -249,6 +259,18 @@ export class SessionTurnStream {
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     options.cards.claimMirror(options.cardId);
+    // The stop button repaints through this live view: same style-A card.
+    options.cards.setTurnContext(options.cardId, () => {
+      const { steps, texts } = this.renderParts();
+      return {
+        ...(this.turnStartMs !== undefined ? { elapsedMs: this.now() - this.turnStartMs } : {}),
+        steps,
+        maxSteps: this.options.maxSteps,
+        answer: texts.join("\n\n") || "（会话已停止，没有文本回答）",
+        ...(this.options.botName ? { botName: this.options.botName } : {}),
+        ...(this.options.sessionTitle ? { sessionTitle: this.options.sessionTitle } : {}),
+      };
+    });
   }
 
   stop(): void {
@@ -258,6 +280,7 @@ export class SessionTurnStream {
   /** Run the whole turn. Never throws: every failure ends in a final card. */
   async start(): Promise<void> {
     const { run, sessionId, cardId } = this.options;
+    this.turnStartMs = this.now();
     try {
       // Baseline BEFORE the send: everything already in the chat is history.
       // One retry — and if neither read lands, do NOT send: without a baseline
@@ -613,23 +636,29 @@ export class SessionTurnStream {
     if (!this.cardRunning()) return;
     const { steps, texts } = this.renderParts();
     const answer = texts.join("\n\n");
-    let text: string;
-    if (status === "failed") {
-      const failure = `**会话回合失败**：${reason ?? "unknown error"}${answer ? `\n\n---\n\n${answer}` : ""}`;
-      text = renderFinalMirrorBody({ steps, text: failure, maxSteps: this.options.maxSteps });
-    } else {
-      // Keep the step list the streaming frames showed: the final body is
-      // progress + divider + answer, never the answer alone. No steps renders
-      // exactly as before; a step-only turn still shows its steps.
-      text = renderFinalMirrorBody({ steps, text: answer, maxSteps: this.options.maxSteps }) || "（会话已结束，没有文本回答）";
-    }
+    // Style A: the steps move into the collapsed panel, the answer stays one
+    // markdown element. Failed keeps the reason prefix AND whatever answer
+    // exists; a step-only turn still shows its steps; never an empty card.
+    const composed =
+      status === "failed"
+        ? `**会话回合失败**：${reason ?? "unknown error"}${answer ? `\n\n---\n\n${answer}` : ""}`
+        : answer || "（会话已结束，没有文本回答）";
     try {
-      await this.options.cards.final(this.options.cardId, text, status);
+      await this.options.cards.finalStructured(this.options.cardId, {
+        status,
+        ...(this.turnStartMs !== undefined ? { elapsedMs: this.now() - this.turnStartMs } : {}),
+        steps,
+        maxSteps: this.options.maxSteps,
+        answer: composed,
+        ...(reason ? { reason } : {}),
+        ...(this.options.botName ? { botName: this.options.botName } : {}),
+        ...(this.options.sessionTitle ? { sessionTitle: this.options.sessionTitle } : {}),
+      });
     } catch (error) {
       this.log("bridge.session_final_failed", { status, error: errorMessage(error) });
       return;
     }
-    this.log("bridge.session_turn_final", { status, textChars: text.length, entries: this.turnEntries.length, ...(reason ? { reason } : {}) });
+    this.log("bridge.session_turn_final", { status, textChars: composed.length, entries: this.turnEntries.length, ...(reason ? { reason } : {}) });
     if (status === "done" || status === "failed") this.options.onFinal?.(status);
   }
 
