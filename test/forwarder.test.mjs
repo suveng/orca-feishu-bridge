@@ -28,15 +28,23 @@ let server;
 let baseUrl;
 let captured;
 let respond;
+let requests = 0;
 const logs = [];
 
 before(async () => {
   server = createServer((req, res) => {
+    requests++;
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       captured = { headers: req.headers, raw: Buffer.concat(chunks).toString("utf8") };
-      const { status, text } = respond();
+      const action = respond();
+      // Simulate a network-level failure: kill the socket mid-exchange.
+      if (action.destroy) {
+        req.socket.destroy();
+        return;
+      }
+      const { status, text } = action;
       res.writeHead(status, { "content-type": "text/plain" });
       res.end(text);
     });
@@ -48,12 +56,13 @@ before(async () => {
 
 after(() => new Promise((resolve) => server.close(resolve)));
 
-function forward() {
+function forward(overrides = {}) {
   return forwardMention({
     webhookUrl: baseUrl,
     secret: SECRET,
     payload,
     log: (event, data) => logs.push({ event, ...data }),
+    ...overrides,
   });
 }
 
@@ -96,4 +105,68 @@ test("a successful forward logs orca.forwarded with the message id", async () =>
   assert.ok(entry);
   assert.equal(entry.messageId, payload.message_id);
   assert.equal(entry.status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// Bounded retry: network errors/timeouts and 5xx get up to 3 attempts total;
+// 4xx is a bad request and is never retried. Tests shrink the backoff to 0.
+// ---------------------------------------------------------------------------
+
+test("a 5xx is retried and a later success wins", async () => {
+  requests = 0;
+  logs.length = 0;
+  let calls = 0;
+  respond = () => (++calls < 3 ? { status: 503, text: "busy" } : { status: 200, text: "ok" });
+  try {
+    await forward({ retryDelaysMs: [0, 0] });
+    assert.equal(requests, 3);
+    const done = logs.find((l) => l.event === "orca.forwarded");
+    assert.ok(done, "the eventual success is logged");
+    assert.equal(done.attempt, 3);
+    assert.equal(logs.filter((l) => l.event === "orca.forward_retry").length, 2);
+  } finally {
+    respond = () => ({ status: 200, text: "ok" });
+  }
+});
+
+test("a network error (socket killed mid-request) is retried", async () => {
+  requests = 0;
+  let calls = 0;
+  respond = () => (++calls === 1 ? { destroy: true } : { status: 200, text: "ok" });
+  try {
+    await forward({ retryDelaysMs: [0, 0] });
+    assert.equal(requests, 2);
+  } finally {
+    respond = () => ({ status: 200, text: "ok" });
+  }
+});
+
+test("retries are bounded: 3 attempts, the backoff is honoured, then the error surfaces", async () => {
+  requests = 0;
+  logs.length = 0;
+  respond = () => ({ status: 503, text: "still busy" });
+  const started = Date.now();
+  try {
+    await assert.rejects(forward({ retryDelaysMs: [20, 40] }), /orca webhook responded 503: still busy/);
+    assert.equal(requests, 3, "exactly 3 attempts, no more");
+    assert.ok(Date.now() - started >= 55, "the 20ms + 40ms backoff actually elapsed");
+    const retries = logs.filter((l) => l.event === "orca.forward_retry");
+    assert.deepEqual(retries.map((r) => r.delayMs), [20, 40]);
+    assert.equal(logs.some((l) => l.event === "orca.forwarded"), false);
+  } finally {
+    respond = () => ({ status: 200, text: "ok" });
+  }
+});
+
+test("a 4xx is never retried", async () => {
+  requests = 0;
+  logs.length = 0;
+  respond = () => ({ status: 403, text: "secret mismatch" });
+  try {
+    await assert.rejects(forward({ retryDelaysMs: [0, 0] }), /orca webhook responded 403/);
+    assert.equal(requests, 1, "one attempt only");
+    assert.equal(logs.some((l) => l.event === "orca.forward_retry"), false);
+  } finally {
+    respond = () => ({ status: 200, text: "ok" });
+  }
 });

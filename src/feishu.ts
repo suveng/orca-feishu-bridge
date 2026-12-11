@@ -74,6 +74,8 @@ const NAME_TTL_MS = 6 * 60 * 60 * 1000;
 const NAME_MISS_TTL_MS = 10 * 60 * 1000;
 const NAME_LOOKUP_TIMEOUT_MS = 2000;
 const QUOTE_MAX_CHARS = 8000;
+/** One line, plain text: a dropped forward must never leave the user in silence. */
+const FORWARD_FAILED_NOTICE = "消息转发到 Orca 失败，请稍后重新 @我 重试。";
 
 export class FeishuBridge {
   private readonly options: FeishuBridgeOptions;
@@ -489,11 +491,22 @@ export class FeishuBridge {
       });
 
       await this.options.onMention(payload, { messageId: payload.message_id });
-    })().catch((error) => {
+    })().catch(async (error) => {
       this.options.log("feishu.forward_failed", {
         messageId: message.message_id,
         error: errorMessage(error),
       });
+      // Tell the user in the same thread that the forward failed; a silent
+      // drop looks like the bot ignored them. Best effort: if even this
+      // reply fails there is nothing left to try, only log.
+      try {
+        await this.replyText(message.message_id, FORWARD_FAILED_NOTICE);
+      } catch (replyError) {
+        this.options.log("feishu.forward_failed_notice_failed", {
+          messageId: message.message_id,
+          error: errorMessage(replyError),
+        });
+      }
     });
   }
 
