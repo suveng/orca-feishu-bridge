@@ -4,6 +4,8 @@
  *
  *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
  *   mention arrives  -->  emoji ack + "正在回复…" CardKit card, before the forward
+ *   run mirror (MIRROR_RUN)  -->  tails the run's pi session JSONL, renders
+ *                                 progress + intermediate text into that card
  *   Orca run  --(POST /card/update)-->  this process  --> streams the answer into it
  *   Orca run  --(POST /card/final)-->  this process  --> done / failed / stopped
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
@@ -25,6 +27,7 @@ import {
 import { captureNotifyChatId } from "./notify-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
 import { ReactionService } from "./reactions.ts";
+import { createNodeMirrorFs, createOrcaRunsLookup, RunMirror, sessionsDirForCwd } from "./run-mirror.ts";
 import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
 import { logMaxBytes, rotateLogIfNeeded, servicePaths } from "./service.ts";
@@ -186,13 +189,44 @@ async function main(): Promise<void> {
       void reactions.ack(payload.message_id);
       // The "正在回复…" card lands now, not after the run's ~25s cold start;
       // its id rides in the webhook body so the run updates this same card.
+      const forwardTimeMs = Date.now();
+      let mirroredCardId: string | undefined;
       await forwardMentionWithCard({
         webhookUrl: config.orcaWebhookUrl,
         secret: config.bridgeSecret,
         payload,
         log,
-        createCard: createStreamingCard,
+        createCard: async (input) => {
+          const card = await createStreamingCard(input);
+          mirroredCardId = card.cardId;
+          return card;
+        },
+        mirrored: config.mirrorEnabled,
       });
+      // With a card in hand, mirror the run into it: the body carried
+      // mirrored:true, so the prompt tells the run not to stream itself.
+      if (config.mirrorEnabled && mirroredCardId) {
+        const mirror = new RunMirror({
+          cardId: mirroredCardId,
+          messageId: payload.message_id,
+          forwardTimeMs,
+          sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
+          cards: cardService,
+          runs: runsLookup,
+          fs: mirrorFs,
+          log,
+          pollMs: config.mirrorPollMs,
+          maxSteps: config.mirrorMaxSteps,
+          includeThinking: config.mirrorIncludeThinking,
+          idleEndMs: config.mirrorIdleMs,
+          onFinal: (outcome) => void reactions.settle(payload.message_id, outcome),
+        });
+        mirrors.add(mirror);
+        void mirror
+          .start()
+          .catch((error: unknown) => log("bridge.mirror_error", { cardId: mirroredCardId, error: errorMessage(error) }))
+          .finally(() => mirrors.delete(mirror));
+      }
     },
     onCardAction: (event) => bridgeHandlers().onCardAction(event),
   });
@@ -203,6 +237,12 @@ async function main(): Promise<void> {
     rootIdFor: (replyToMessageId) => mentions.get(replyToMessageId)?.rootId,
   });
   const cardService = cards;
+
+  // Run mirror: after a forward, tail the run's pi session JSONL and render
+  // progress + intermediate text into the pre-created card (run-mirror.ts).
+  const mirrorFs = createNodeMirrorFs();
+  const runsLookup = createOrcaRunsLookup(createSpawnRunner(config.orcaCli), config.mentionAutomationId);
+  const mirrors = new Set<RunMirror>();
 
   // Shared by the instant pre-create on mention and POST /card/create: the
   // card's message id counts as a bot message for REPLY_TRIGGER.
@@ -265,6 +305,11 @@ async function main(): Promise<void> {
     orcaCli: config.orcaCli,
     modelPresets: config.modelPresets.map((preset) => preset.id),
     reactEmoji: config.reactEmoji || null,
+    mirrorRun: config.mirrorEnabled,
+    mirrorPollMs: config.mirrorPollMs,
+    mirrorMaxSteps: config.mirrorMaxSteps,
+    mirrorIncludeThinking: config.mirrorIncludeThinking,
+    mirrorBotCwd: config.mirrorBotCwd,
   });
 
   try {
@@ -279,6 +324,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     log("bridge.stopping", { signal });
+    for (const mirror of mirrors) mirror.stop();
     await server.close();
     await feishu.stop();
     sentMessages.dispose();

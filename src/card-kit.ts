@@ -171,6 +171,8 @@ export class CardService {
   private readonly rootIdFor?: (replyToMessageId: string) => string | undefined;
   private readonly maxCards: number;
   private readonly cards = new Map<string, CardState>();
+  /** Cards whose content a RunMirror owns; API updates on them are ignored. */
+  private readonly mirrorOwned = new Set<string>();
 
   constructor(options: CardServiceOptions) {
     this.api = options.api;
@@ -222,11 +224,21 @@ export class CardService {
     return state;
   }
 
-  /** POST /card/update: push the full text into the streaming element. */
-  async update(cardId: string, text: string): Promise<{ card: CardState; pushed: boolean }> {
+  /**
+   * POST /card/update: push the full text into the streaming element.
+   * `source` separates the run mirror (owns the card while active) from the
+   * HTTP API: an API update on a mirror-owned card is ignored, so two writers
+   * never fight over the same element. An external /card/final still wins —
+   * the mirror stands down when it sees the final status.
+   */
+  async update(cardId: string, text: string, source: "api" | "mirror" = "api"): Promise<{ card: CardState; pushed: boolean }> {
     const state = this.get(cardId);
     if (state.status !== "running") {
       throw new Error(`card ${cardId} is ${state.status}: no more streaming updates`);
+    }
+    if (source === "api" && this.mirrorOwned.has(cardId)) {
+      this.log("card.update_mirror_ignored", { cardId, chars: text.length });
+      return { card: state, pushed: false };
     }
     state.fullText = text;
     // Cards only accept image_key; a local path in the markdown makes the whole
@@ -355,6 +367,19 @@ export class CardService {
     };
   }
 
+  /** A RunMirror takes ownership of the card content (see update()). */
+  claimMirror(cardId: string): void {
+    this.mirrorOwned.add(cardId);
+  }
+
+  releaseMirror(cardId: string): void {
+    this.mirrorOwned.delete(cardId);
+  }
+
+  isMirrorOwned(cardId: string): boolean {
+    return this.mirrorOwned.has(cardId);
+  }
+
   get(cardId: string): CardState {
     const state = this.cards.get(cardId);
     if (!state) throw new CardNotFoundError(cardId);
@@ -376,6 +401,7 @@ export class CardService {
       const oldest = this.cards.keys().next();
       if (oldest.done) break;
       this.cards.delete(oldest.value);
+      this.mirrorOwned.delete(oldest.value);
     }
   }
 

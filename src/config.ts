@@ -5,6 +5,13 @@
 import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
 import { parseModelPresets, type ModelPreset } from "./sched-card.ts";
 import { isValidAutomationId, isValidOpenId } from "./sched-prompt.ts";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_MIRROR_IDLE_END_MS,
+  DEFAULT_MIRROR_MAX_STEPS,
+  DEFAULT_MIRROR_POLL_MS,
+} from "./run-mirror.ts";
 
 export type FeishuDomain = "feishu" | "lark";
 
@@ -63,6 +70,24 @@ export type BridgeConfig = {
    * pi-feishu-bridge). An empty string disables reactions entirely.
    */
   reactEmoji: string;
+  /**
+   * MIRROR_RUN (default on): after forwarding a mention, tail the run's pi
+   * session JSONL and render progress + intermediate text into the card.
+   */
+  mirrorEnabled: boolean;
+  /** MIRROR_POLL_MS: tail/render interval (default 1500). */
+  mirrorPollMs: number;
+  /** MIRROR_MAX_STEPS: newest tool steps rendered on the card (default 12). */
+  mirrorMaxSteps: number;
+  /** MIRROR_INCLUDE_THINKING (default off): render thinking blocks too. */
+  mirrorIncludeThinking: boolean;
+  /** MIRROR_IDLE_MS: session silent this long = run over (default 90000). */
+  mirrorIdleMs: number;
+  /**
+   * MIRROR_BOT_CWD: the Orca bot folder the webhook run executes in; its pi
+   * session directory is derived from it. Default ~/.orca/bots/gh.
+   */
+  mirrorBotCwd: string;
 };
 
 import { defaultInboxDir } from "./inbox.ts";
@@ -82,6 +107,17 @@ export function parseEnvFlag(value: string | undefined, key: string, fallback = 
   if (TRUTHY.has(raw)) return true;
   if (FALSY.has(raw)) return false;
   throw new Error(`${key} must be on/off (or 1/0, true/false), got "${value}"`);
+}
+
+/** An integer env var with bounds; unset means the default, garbage is fatal. */
+function parseEnvInt(value: string | undefined, key: string, fallback: number, min: number, max: number): number {
+  const raw = value?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || String(parsed) !== raw || parsed < min || parsed > max) {
+    throw new Error(`${key} must be an integer between ${min} and ${max}, got "${value}"`);
+  }
+  return parsed;
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): BridgeConfig {
@@ -149,5 +185,11 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     modelPresets: parseModelPresets(env.MODEL_PRESETS),
     // Unset means the default ack emoji; an explicit empty value disables it.
     reactEmoji: env.REACT_EMOJI === undefined ? "Get" : env.REACT_EMOJI.trim(),
+    mirrorEnabled: parseEnvFlag(env.MIRROR_RUN, "MIRROR_RUN", true),
+    mirrorPollMs: parseEnvInt(env.MIRROR_POLL_MS, "MIRROR_POLL_MS", DEFAULT_MIRROR_POLL_MS, 250, 60_000),
+    mirrorMaxSteps: parseEnvInt(env.MIRROR_MAX_STEPS, "MIRROR_MAX_STEPS", DEFAULT_MIRROR_MAX_STEPS, 1, 100),
+    mirrorIncludeThinking: parseEnvFlag(env.MIRROR_INCLUDE_THINKING, "MIRROR_INCLUDE_THINKING"),
+    mirrorIdleMs: parseEnvInt(env.MIRROR_IDLE_MS, "MIRROR_IDLE_MS", DEFAULT_MIRROR_IDLE_END_MS, 5_000, 3_600_000),
+    mirrorBotCwd: env.MIRROR_BOT_CWD?.trim() || join(homedir(), ".orca", "bots", "gh"),
   };
 }

@@ -1,0 +1,666 @@
+/**
+ * Run mirror: live PROGRESS + INTERMEDIATE text into the pre-created card.
+ *
+ * The Orca run behind a Feishu mention is a pi agent in the bot folder; pi
+ * writes an append-only JSONL session file in REAL TIME under
+ * ~/.pi/agent/sessions/--<bot-cwd-with-slashes-as-dashes>--/. After forwarding
+ * a mention the bridge tails that file (poll ~1.5s) and renders tool steps +
+ * assistant text into the card it already created — granularity is per model
+ * turn and per tool call, NOT per token (pi appends a message entry when the
+ * turn completes, not while it streams).
+ *
+ * Why tail the file instead of a supported Orca read path (all checked):
+ *   - `orca search --scope conversation --since` is snippet search over an
+ *     async index (can lag / be degraded), excludes tool output, and has no
+ *     incremental cursor — not a live transcript feed.
+ *   - `orca bot chats` only lists lastAsked/lastSaid per chat.
+ *   - `orca agent read <chatSessionId>` returns entries but tool entries carry
+ *     only name+state (no arguments/output), caps at 100 entries with no
+ *     since/cursor, and several webhook runs share one chatSessionId, so a
+ *     per-run transcript cannot be separated. Each poll also spawns the CLI.
+ *
+ * Finding the RIGHT file: `orca automations runs --json` names the run
+ * ("Feishu: answer @mention run N"); that title equals the session file's
+ * session_info.name. When the automation reuses its chat, pi RESUMES the same
+ * session file, so the file may carry an older run's title — every run title
+ * sharing the matched run's chatSessionId is accepted, and only entries with
+ * a timestamp at/after the forward are rendered (older history is skipped).
+ *
+ * Ownership: while the mirror is active it owns the card content —
+ * CardService ignores /card/update from the API (the agent must not stream
+ * into the same card; the webhook body carries mirrored:true and the prompt
+ * tells the run to just answer normally). An external /card/final or stop
+ * button still wins: the mirror sees the final status and stands down.
+ *
+ * Ending: the run's status from `automations runs` is authoritative
+ * (completed → done with the last assistant text, failed → failed with the
+ * reason). Backstops: the session file stops growing for idleEndMs, or the
+ * card is finalized externally. If no session file appears within
+ * discoveryTimeoutMs the mirror logs bridge.mirror_unavailable, releases the
+ * card (today's behaviour: the agent may drive it again) and keeps watching
+ * the run outcome so the card still ends final, from the run's output
+ * snapshot. A card is never left saying 正在回复… because of the mirror.
+ */
+import { open, readdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { CARD_MAX_BYTES, fitCardBody, type CardFinalStatus } from "./card.ts";
+import type { CardService } from "./card-kit.ts";
+import { callOrca, type OrcaRunner } from "./orca-cli.ts";
+
+/** Default poll interval: one tail + render pass every 1.5s. */
+export const DEFAULT_MIRROR_POLL_MS = 1_500;
+/** Give the run this long to produce a session file before falling back. */
+export const DEFAULT_MIRROR_DISCOVERY_TIMEOUT_MS = 10_000;
+/** Session file silent this long = the run is over (backstop; long tool calls write nothing). */
+export const DEFAULT_MIRROR_IDLE_END_MS = 90_000;
+/** Render at most this many tool steps (the newest ones). */
+export const DEFAULT_MIRROR_MAX_STEPS = 12;
+/** Refresh the run status every Nth tick (each refresh spawns the orca CLI). */
+export const DEFAULT_MIRROR_STATUS_EVERY_TICKS = 4;
+
+/** pi's session directory name for an agent cwd: /a/b -> --a-b-- under ~/.pi/agent/sessions. */
+export function sessionsDirForCwd(cwd: string, home: string = homedir()): string {
+  const slug = `--${cwd.replace(/^\//, "").replaceAll("/", "-")}--`;
+  return join(home, ".pi", "agent", "sessions", slug);
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem seam (fake in tests)
+// ---------------------------------------------------------------------------
+
+export type MirrorFileStat = { name: string; mtimeMs: number; size: number };
+
+export type MirrorFs = {
+  list: (dir: string) => Promise<MirrorFileStat[]>;
+  /** Up to `length` bytes from `start`; a short read means EOF. */
+  read: (path: string, start: number, length: number) => Promise<Buffer>;
+};
+
+export function createNodeMirrorFs(): MirrorFs {
+  return {
+    list: async (dir) => {
+      const names = await readdir(dir);
+      const files: MirrorFileStat[] = [];
+      for (const name of names) {
+        if (!name.endsWith(".jsonl")) continue;
+        try {
+          const info = await stat(join(dir, name));
+          if (info.isFile()) files.push({ name, mtimeMs: info.mtimeMs, size: info.size });
+        } catch {
+          // vanished between readdir and stat: not a candidate
+        }
+      }
+      return files;
+    },
+    read: async (path, start, length) => {
+      const handle = await open(path, "r");
+      try {
+        const buffer = Buffer.alloc(length);
+        const { bytesRead } = await handle.read(buffer, 0, length, start);
+        return buffer.subarray(0, bytesRead);
+      } finally {
+        await handle.close();
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Run lookup seam (orca automations runs; fake in tests)
+// ---------------------------------------------------------------------------
+
+export type MirrorRun = {
+  id: string;
+  title: string;
+  status: string;
+  chatSessionId?: string;
+  createdAt?: number;
+  startedAt?: number;
+  /** Webhook event subject = the forwarded message_id. */
+  subject?: string;
+  error?: string;
+  /** outputSnapshot.content: the run's final answer, captured by Orca. */
+  output?: string;
+};
+
+export type RunsLookup = () => Promise<MirrorRun[]>;
+
+type RawRun = {
+  id?: unknown;
+  title?: unknown;
+  status?: unknown;
+  chatSessionId?: unknown;
+  createdAt?: unknown;
+  startedAt?: unknown;
+  error?: unknown;
+  outputSnapshot?: { content?: unknown };
+  event?: { subject?: unknown };
+};
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function errorText(value: unknown): string | undefined {
+  if (typeof value === "string" && value) return value;
+  if (value && typeof value === "object") {
+    const message = (value as { message?: unknown }).message;
+    if (typeof message === "string" && message) return message;
+  }
+  return undefined;
+}
+
+/** `orca automations runs --limit 50 [--id <automation>]` → recent runs, newest first. */
+export function createOrcaRunsLookup(run: OrcaRunner, automationId?: string): RunsLookup {
+  return async () => {
+    const args = ["automations", "runs", "--limit", "50"];
+    if (automationId) args.push("--id", automationId);
+    const result = await callOrca<{ runs?: RawRun[] }>(run, args);
+    const items = Array.isArray(result.runs) ? result.runs : [];
+    return items
+      .filter((item) => str(item.id) && str(item.title))
+      .map((item) => ({
+        id: str(item.id)!,
+        title: str(item.title)!,
+        status: str(item.status) ?? "unknown",
+        ...(str(item.chatSessionId) ? { chatSessionId: str(item.chatSessionId) } : {}),
+        ...(num(item.createdAt) !== undefined ? { createdAt: num(item.createdAt) } : {}),
+        ...(num(item.startedAt) !== undefined ? { startedAt: num(item.startedAt) } : {}),
+        ...(str(item.event?.subject) ? { subject: str(item.event!.subject) } : {}),
+        ...(errorText(item.error) ? { error: errorText(item.error) } : {}),
+        ...(str(item.outputSnapshot?.content) ? { output: str(item.outputSnapshot!.content) } : {}),
+      }));
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Rendering (pure)
+// ---------------------------------------------------------------------------
+
+export type MirrorStep = { name: string; hint: string };
+
+/** One compact argument hint: the most informative string arg, whitespace collapsed. */
+export function compactToolHint(args: unknown): string {
+  const record = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  const preferred = ["command", "path", "file_path", "filePath", "query", "pattern", "url"];
+  let raw = "";
+  for (const key of preferred) {
+    if (typeof record[key] === "string" && (record[key] as string).trim()) {
+      raw = record[key] as string;
+      break;
+    }
+  }
+  if (!raw) {
+    for (const value of Object.values(record)) {
+      if (typeof value === "string" && value.trim()) {
+        raw = value;
+        break;
+      }
+    }
+  }
+  if (!raw) {
+    if (Object.keys(record).length === 0) return "";
+    try {
+      raw = JSON.stringify(record) ?? "";
+    } catch {
+      raw = "";
+    }
+  }
+  return raw.replace(/\s+/g, " ").trim().slice(0, 100);
+}
+
+/**
+ * Progress section (newest last, capped) + assistant text blocks as body
+ * markdown. The text is fitted into the bytes the progress section leaves, so
+ * the whole card stays under the CardKit limit even for a very long run.
+ */
+export function renderMirrorBody(input: { steps: MirrorStep[]; texts: string[]; maxSteps: number }): string {
+  const shown = input.steps.slice(-input.maxSteps);
+  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
+  if (input.steps.length > shown.length) {
+    lines.unshift(`…(${input.steps.length - shown.length} earlier steps omitted)`);
+  }
+  const progress = lines.join("\n");
+  const text = input.texts.join("\n\n");
+  if (!progress) return text;
+  if (!text) return progress;
+  // fitCardBody measures the full running-card JSON (~700B overhead); keep a margin.
+  const budget = Math.max(CARD_MAX_BYTES - Buffer.byteLength(progress, "utf8") - 1024, 1024);
+  return `${progress}\n\n---\n\n${fitCardBody(text, budget).text}`;
+}
+
+/** session_info.name from the head of a session file (it sits in the first lines). */
+export function sessionInfoName(head: Buffer): string | undefined {
+  const text = head.toString("utf8");
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as { type?: unknown; name?: unknown };
+      if (entry.type === "session_info" && typeof entry.name === "string") return entry.name;
+    } catch {
+      // partial last line of the head window: keep scanning complete lines
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// The mirror
+// ---------------------------------------------------------------------------
+
+export type RunMirrorOptions = {
+  cardId: string;
+  /** The forwarded mention; matches the run's webhook event subject. */
+  messageId: string;
+  /** When the forward went out; entries older than this are resumed history. */
+  forwardTimeMs: number;
+  sessionsDir: string;
+  cards: CardService;
+  runs: RunsLookup;
+  log: (event: string, data?: Record<string, unknown>) => void;
+  fs?: MirrorFs;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  pollMs?: number;
+  discoveryTimeoutMs?: number;
+  idleEndMs?: number;
+  maxSteps?: number;
+  /** Render thinking blocks as progress lines (default off). */
+  includeThinking?: boolean;
+  statusEveryTicks?: number;
+  /** The mirror finalized the card itself: settle the mention's ack reaction. */
+  onFinal?: (outcome: "done" | "failed") => void;
+};
+
+type Phase = "discovering" | "mirroring" | "fallback" | "ended";
+
+/** Keep the in-memory transcript bounded; the card only shows the tail anyway. */
+const MAX_KEPT_STEPS = 500;
+const MAX_KEPT_TEXT_CHARS = 100_000;
+
+export class RunMirror {
+  private readonly options: RunMirrorOptions;
+  private readonly fs: MirrorFs;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly pollMs: number;
+  private readonly discoveryTimeoutMs: number;
+  private readonly idleEndMs: number;
+  private readonly maxSteps: number;
+  private readonly statusEveryTicks: number;
+
+  private phase: Phase = "discovering";
+  private stopped = false;
+  private ticks = 0;
+  private run?: MirrorRun;
+  private titles = new Set<string>();
+  private filePath?: string;
+  private offset = 0;
+  private pending: Buffer = Buffer.alloc(0);
+  private lastGrowthMs: number;
+  private readonly steps: MirrorStep[] = [];
+  private readonly texts: string[] = [];
+  private lastTurnTexts: string[] = [];
+  private skippedLines = 0;
+
+  constructor(options: RunMirrorOptions) {
+    this.options = options;
+    this.fs = options.fs ?? createNodeMirrorFs();
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.pollMs = options.pollMs ?? DEFAULT_MIRROR_POLL_MS;
+    this.discoveryTimeoutMs = options.discoveryTimeoutMs ?? DEFAULT_MIRROR_DISCOVERY_TIMEOUT_MS;
+    this.idleEndMs = options.idleEndMs ?? DEFAULT_MIRROR_IDLE_END_MS;
+    this.maxSteps = options.maxSteps ?? DEFAULT_MIRROR_MAX_STEPS;
+    this.statusEveryTicks = options.statusEveryTicks ?? DEFAULT_MIRROR_STATUS_EVERY_TICKS;
+    this.lastGrowthMs = options.forwardTimeMs;
+    // From now on the mirror owns the card content; API updates are ignored
+    // until the mirror ends (released on every terminal path below).
+    options.cards.claimMirror(options.cardId);
+  }
+
+  /** Poll until the run ends. Never throws: every failure is logged. */
+  async start(): Promise<void> {
+    try {
+      while (!this.stopped && this.phase !== "ended") {
+        try {
+          await this.tick();
+        } catch (error) {
+          this.log("bridge.mirror_error", { error: errorMessage(error) });
+        }
+        if (!this.active) break;
+        await this.sleep(this.pollMs);
+      }
+    } finally {
+      this.options.cards.releaseMirror(this.options.cardId);
+    }
+  }
+
+  /** Stop polling (bridge shutdown / explicit cancel). The card is left as is. */
+  stop(): void {
+    this.stopped = true;
+    this.phase = "ended";
+    this.options.cards.releaseMirror(this.options.cardId);
+  }
+
+  get active(): boolean {
+    return this.phase !== "ended" && !this.stopped;
+  }
+
+  /** One poll pass. Public so tests can drive it with a fake clock. */
+  async tick(): Promise<void> {
+    if (!this.active) return;
+    this.ticks++;
+    const now = this.now();
+
+    if (this.phase === "discovering") {
+      if (now - this.options.forwardTimeMs > this.discoveryTimeoutMs) {
+        this.log("bridge.mirror_unavailable", {
+          sessionsDir: this.options.sessionsDir,
+          waitedMs: now - this.options.forwardTimeMs,
+          runFound: Boolean(this.run),
+          note: "no session file matched; the agent may drive the card again, the run outcome is still watched",
+        });
+        this.options.cards.releaseMirror(this.options.cardId);
+        this.phase = "fallback";
+      } else {
+        await this.discover();
+        if (this.phase === "discovering") return;
+      }
+    }
+
+    if (this.phase === "fallback") {
+      await this.watchRunEnd();
+      return;
+    }
+
+    // mirroring: an external final (agent /card/final or the stop button) wins.
+    if (!this.cardRunning()) {
+      this.end("card_finalized_externally");
+      return;
+    }
+    await this.readNewLines();
+    await this.pushRender();
+    await this.checkRunEnd(now);
+  }
+
+  // -- discovery ------------------------------------------------------------
+
+  private async discover(): Promise<void> {
+    if (!this.run) await this.findRun();
+    if (!this.run) return;
+
+    let files: MirrorFileStat[];
+    try {
+      files = await this.fs.list(this.options.sessionsDir);
+    } catch {
+      return; // directory not there (yet): try again next tick
+    }
+    const candidates = files
+      .filter((file) => file.name.endsWith(".jsonl") && file.mtimeMs >= this.options.forwardTimeMs - 2_000)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const file of candidates) {
+      const path = join(this.options.sessionsDir, file.name);
+      let head: Buffer;
+      try {
+        head = await this.fs.read(path, 0, 16_384);
+      } catch {
+        continue;
+      }
+      const name = sessionInfoName(head);
+      if (name && this.titles.has(name)) {
+        this.filePath = path;
+        this.phase = "mirroring";
+        this.lastGrowthMs = this.now();
+        this.log("bridge.mirror_attached", { file: file.name, runTitle: this.run.title, sessionName: name });
+        return;
+      }
+    }
+  }
+
+  /** Match the forwarded message to its run; collect every title sharing its chat. */
+  private async findRun(): Promise<void> {
+    let runs: MirrorRun[];
+    try {
+      runs = await this.options.runs();
+    } catch (error) {
+      this.log("bridge.mirror_runs_failed", { error: errorMessage(error) });
+      return;
+    }
+    const matches = runs
+      .filter(
+        (run) =>
+          run.subject === this.options.messageId &&
+          (run.createdAt ?? run.startedAt ?? 0) >= this.options.forwardTimeMs - 10_000,
+      )
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+    const run = matches[0];
+    if (!run) return;
+    this.run = run;
+    this.titles = new Set(
+      runs.filter((other) => run.chatSessionId && other.chatSessionId === run.chatSessionId).map((other) => other.title),
+    );
+    this.titles.add(run.title);
+  }
+
+  // -- tailing ---------------------------------------------------------------
+
+  private async readNewLines(): Promise<void> {
+    if (!this.filePath) return;
+    let chunk: Buffer;
+    try {
+      chunk = await this.fs.read(this.filePath, this.offset, 1024 * 1024);
+    } catch (error) {
+      this.log("bridge.mirror_read_failed", { error: errorMessage(error) });
+      return;
+    }
+    if (chunk.length === 0) return;
+    this.lastGrowthMs = this.now();
+    this.offset += chunk.length;
+    const data = Buffer.concat([this.pending, chunk]);
+    const lastNewline = data.lastIndexOf(0x0a);
+    if (lastNewline < 0) {
+      // mid-write: keep the partial line for the next poll
+      this.pending = data;
+      return;
+    }
+    this.pending = Buffer.from(data.subarray(lastNewline + 1));
+    for (const line of data.subarray(0, lastNewline).toString("utf8").split("\n")) {
+      this.consumeLine(line);
+    }
+  }
+
+  private consumeLine(line: string): void {
+    if (!line.trim()) return;
+    let entry: { type?: unknown; timestamp?: unknown; message?: { role?: unknown; content?: unknown } };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      this.skippedLines++; // unparseable line: skip it, keep going
+      return;
+    }
+    if (entry?.type !== "message") return;
+    const ts = Date.parse(typeof entry.timestamp === "string" ? entry.timestamp : "");
+    // A resumed session file carries earlier runs' history: never re-render it.
+    if (Number.isFinite(ts) && ts < this.options.forwardTimeMs - 2_000) return;
+    const message = entry.message;
+    // system (MEMORY) and user (webhook payload) messages are NEVER rendered;
+    // toolResult output is not rendered either (the step line is enough).
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+
+    const turnTexts: string[] = [];
+    for (const raw of message.content) {
+      const block = raw as { type?: unknown; name?: unknown; arguments?: unknown; text?: unknown; thinking?: unknown };
+      if (block?.type === "toolCall" && typeof block.name === "string") {
+        this.steps.push({ name: block.name, hint: compactToolHint(block.arguments) });
+      } else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        this.texts.push(block.text);
+        turnTexts.push(block.text);
+      } else if (
+        block?.type === "thinking" &&
+        this.options.includeThinking &&
+        typeof block.thinking === "string" &&
+        block.thinking.trim()
+      ) {
+        this.steps.push({ name: "thinking", hint: block.thinking.replace(/\s+/g, " ").trim().slice(0, 100) });
+      }
+    }
+    if (turnTexts.length) this.lastTurnTexts = turnTexts;
+    while (this.steps.length > MAX_KEPT_STEPS) this.steps.shift();
+    let kept = this.texts.reduce((sum, text) => sum + text.length, 0);
+    while (kept > MAX_KEPT_TEXT_CHARS && this.texts.length > 1) {
+      kept -= this.texts.shift()!.length;
+    }
+  }
+
+  private async pushRender(): Promise<void> {
+    if (!this.steps.length && !this.texts.length) return;
+    const body = renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps });
+    try {
+      await this.options.cards.update(this.options.cardId, body, "mirror");
+    } catch (error) {
+      this.log("bridge.mirror_update_failed", { error: errorMessage(error) });
+    }
+  }
+
+  // -- ending ----------------------------------------------------------------
+
+  private async checkRunEnd(now: number): Promise<void> {
+    if (this.ticks % this.statusEveryTicks === 0) await this.refreshRun();
+    const status = this.run?.status;
+    if (status === "completed") {
+      await this.finish("done");
+      return;
+    }
+    if (status === "failed" || status === "error") {
+      await this.finish("failed", this.run?.error ?? "the Orca run failed");
+      return;
+    }
+    if (status === "cancelled" || status === "canceled" || status === "stopped") {
+      await this.finish("stopped");
+      return;
+    }
+    if (now - this.lastGrowthMs >= this.idleEndMs) {
+      const hasText = this.lastTurnTexts.length > 0 || this.texts.length > 0;
+      await this.finish(hasText ? "done" : "failed", hasText ? undefined : "the run ended without an answer (session went idle)");
+    }
+  }
+
+  private async refreshRun(): Promise<void> {
+    if (!this.run) {
+      await this.findRun();
+      return;
+    }
+    try {
+      const runs = await this.options.runs();
+      const fresh = runs.find((run) => run.id === this.run!.id);
+      if (fresh) this.run = fresh;
+    } catch (error) {
+      this.log("bridge.mirror_runs_failed", { error: errorMessage(error) });
+    }
+  }
+
+  /** Finalize the card from the mirrored transcript; the mirror's own end. */
+  private async finish(status: CardFinalStatus, reason?: string): Promise<void> {
+    // One last read so the final assistant turn is in before the card freezes.
+    await this.readNewLines();
+    if (!this.cardRunning()) {
+      this.end("card_finalized_externally");
+      return;
+    }
+    const lastText = this.lastTurnTexts.join("\n\n") || this.texts.join("\n\n");
+    let text: string;
+    if (status === "failed") {
+      text = `**Run failed**: ${reason ?? "unknown error"}${lastText ? `\n\n---\n\n${lastText}` : ""}`;
+    } else {
+      text =
+        lastText ||
+        this.run?.output ||
+        renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps }) ||
+        "(the run ended without text)";
+    }
+    try {
+      await this.options.cards.final(this.options.cardId, text, status);
+    } catch (error) {
+      // Leave the phase as is: the next tick retries, the card must end final.
+      this.log("bridge.mirror_final_failed", { status, error: errorMessage(error) });
+      return;
+    }
+    this.log("bridge.mirror_final", {
+      status,
+      steps: this.steps.length,
+      textChars: text.length,
+      skippedLines: this.skippedLines,
+      ...(reason ? { reason } : {}),
+    });
+    if (status === "done" || status === "failed") this.options.onFinal?.(status);
+    this.end();
+  }
+
+  /**
+   * No session file was found: the agent may drive the card again (ownership
+   * released), but the run outcome is still watched so the card cannot stay
+   * 正在回复… when the prompt told the run not to finalize it itself.
+   */
+  private async watchRunEnd(): Promise<void> {
+    if (!this.cardRunning()) {
+      this.end("card_finalized_externally");
+      return;
+    }
+    if (this.ticks % this.statusEveryTicks === 0) await this.refreshRun();
+    const status = this.run?.status;
+    const terminal =
+      status === "completed" || status === "failed" || status === "error" ||
+      status === "cancelled" || status === "canceled" || status === "stopped";
+    if (!terminal) {
+      // Nothing to watch (the CLI never named a run): give up after a grace period.
+      if (!this.run && this.now() - this.options.forwardTimeMs > this.discoveryTimeoutMs + 60_000) {
+        this.end("run_unknown");
+      }
+      return;
+    }
+    const finalStatus: CardFinalStatus = status === "completed" ? "done" : status === "failed" || status === "error" ? "failed" : "stopped";
+    const text =
+      finalStatus === "failed"
+        ? `**Run failed**: ${this.run?.error ?? "the Orca run failed"}${this.run?.output ? `\n\n---\n\n${this.run.output}` : ""}`
+        : this.run?.output || "(the run ended without text)";
+    try {
+      await this.options.cards.final(this.options.cardId, text, finalStatus);
+    } catch (error) {
+      this.log("bridge.mirror_final_failed", { status: finalStatus, error: errorMessage(error) });
+      return;
+    }
+    this.log("bridge.mirror_fallback_final", { status: finalStatus, runId: this.run?.id });
+    if (finalStatus === "done" || finalStatus === "failed") this.options.onFinal?.(finalStatus);
+    this.end();
+  }
+
+  private cardRunning(): boolean {
+    try {
+      return this.options.cards.get(this.options.cardId).status === "running";
+    } catch {
+      this.end("card_missing");
+      return false;
+    }
+  }
+
+  private end(reason?: string): void {
+    if (this.phase === "ended") return;
+    this.phase = "ended";
+    this.options.cards.releaseMirror(this.options.cardId);
+    if (reason) this.log("bridge.mirror_stopped", { reason });
+  }
+
+  private log(event: string, data: Record<string, unknown> = {}): void {
+    this.options.log(event, { cardId: this.options.cardId, messageId: this.options.messageId, ...data });
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

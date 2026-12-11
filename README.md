@@ -21,6 +21,8 @@ Feishu thread ◄──im.message.reply── this bridge ◄──POST /reply�
                                                                       │
 Feishu thread ◄──cardkit update──── this bridge ◄──POST /card/*───────┘
                   ("正在回复…" card, streamed, with a 停止 button)
+Feishu thread ◄──cardkit update──── this bridge ◄──tails the run's pi session JSONL
+                  (live run mirror: tool steps + intermediate text, §3)
 
 Feishu chat   ◄──im.v1.message.create── this bridge ◄──POST /notify─── Orca background wake
 ```
@@ -154,6 +156,12 @@ Reference only — setup maintains this file:
 | `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits. Without it `/model` is read-only. See §3.4 |
 | `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
 | `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
+| `MIRROR_RUN` | **Optional.** `on` (default) / `off`: mirror the run's progress + intermediate text into the pre-created card (§3, “Live run mirror”) |
+| `MIRROR_POLL_MS` | **Optional.** Mirror poll interval, default `1500` (250–60000) |
+| `MIRROR_MAX_STEPS` | **Optional.** Newest tool steps rendered on the card, default `12` (1–100) |
+| `MIRROR_INCLUDE_THINKING` | **Optional.** `on`/`off` (default `off`): also render the model's thinking blocks as progress lines |
+| `MIRROR_IDLE_MS` | **Optional.** Session file silent this long = run over, default `90000` (backstop; long tool calls write nothing) |
+| `MIRROR_BOT_CWD` | **Optional.** The Orca bot folder the webhook run executes in; its pi session directory is derived from it. Default `~/.orca/bots/gh` |
 | `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory. The directory of this file is the instance dir for the connection lock and the LaunchAgent (§6) |
 | `BRIDGE_LOCKS_FILE` | **Optional.** Connection-lock file; default `~/.orca-feishu-bridge/locks.json`. Machine-global on purpose (§6.1) |
 | `BRIDGE_LOG_MAX_BYTES` | **Optional.** Rotate `<instance>/logs/bridge.log` on start once it passes this size (default 5 MiB, one generation kept as `bridge.log.1`) |
@@ -199,6 +207,7 @@ body field):
   "chat_type": "group",
   "bridge_secret": "<BRIDGE_SECRET>",
   "card_id": "738...",
+  "mirrored": true,
   "text": "帮我看看这个报错",
   "quote": "（上一条被引用的消息，纯文本，最多 8000 字符）",
   "attachments": [
@@ -221,6 +230,7 @@ body field):
 | `chat_type` | yes | `group` or `p2p` |
 | `bridge_secret` | yes | The shared secret; the automation's `where=` matches it (header-based filters don't work: Orca excludes credential-like headers from webhook filter paths) |
 | `card_id` | only when the bridge pre-created the streaming card (the normal case) | Id of the 正在回复… card already posted in the thread; the run streams into it with `/card/update` + `/card/final` instead of calling `/card/create`. Absent when the pre-create failed — then the run creates its own card as before |
+| `mirrored` | only when `card_id` is present and `MIRROR_RUN` is on | The bridge mirrors the run into that card itself (tool steps + assistant text, live from the session file). The prompt (§4) tells the run: do NOT POST `/card/update` or `/card/final` yourself, just answer normally |
 | `text` | yes | Message text with the bot's @mention removed; **empty** when the message is only an attachment |
 | `quote` | only when the message quotes/replies to something | Plain text of the parent message, capped at 8000 chars (interactive cards are flattened to their text) |
 | `attachments` | only when the message (or the quoted message) carries files | Images/files/zips already downloaded to disk |
@@ -247,6 +257,67 @@ turn + first tool call) — measured ~25s from the webhook to the run's first
    one. If the pre-create fails it is logged (`bridge.card_precreate_failed`)
    and the mention is forwarded without `card_id` — the run falls back to
    `/card/create` exactly as before. The mention is never blocked or dropped.
+
+### Live run mirror: progress + intermediate text in the card
+
+With `MIRROR_RUN=on` (the default) the card shows the run **while it works**,
+not only the final answer: a progress section with one short line per tool
+call (`🔧 bash: rg -n reaction src`), then the assistant's intermediate text
+blocks as body markdown, newest last. Thinking blocks are skipped unless
+`MIRROR_INCLUDE_THINKING=on`; system and user messages are **never** rendered
+(they contain MEMORY and the webhook payload).
+
+**Granularity is per model turn and per tool call, NOT per token.** pi appends
+a message entry to its session file when the turn completes, so the card
+advances in turns/steps — there is no token-by-token typewriter of the answer
+(the CardKit streaming mode still animates whatever is pushed).
+
+How it works (`src/run-mirror.ts`):
+
+- The webhook run is a pi agent in the Orca bot folder (`MIRROR_BOT_CWD`,
+  default `~/.orca/bots/gh`). pi writes an append-only JSONL session at
+  `~/.pi/agent/sessions/--<cwd-with-slashes-as-dashes>--/<startTs>_<id>.jsonl`
+  in real time. After forwarding, the bridge polls that directory every
+  `MIRROR_POLL_MS` (default 1.5s) and tails the right file.
+- **Picking the right file**: `orca automations runs --json` names the run
+  (e.g. `Feishu: answer @mention run 4`), matched by the webhook event's
+  subject (= the forwarded `message_id`); that title equals the session's
+  `session_info.name`. When the automation reuses its chat, pi resumes the
+  same session file, so every run title sharing the run's `chatSessionId` is
+  accepted and only entries timestamped at/after the forward are rendered.
+  A newer unrelated file (the bot's Home chat, another run) is ignored.
+- **Why tail the file at all** — the supported read paths were checked first:
+  `orca search --scope conversation --since` is snippet search over an async
+  index (can lag, excludes tool output, no incremental cursor); `orca bot
+  chats` only lists lastAsked/lastSaid; `orca agent read <chatSessionId>`
+  gives tool entries without arguments/output, caps at 100 entries with no
+  cursor, and several webhook runs share one chatSessionId. None is a live
+  per-run transcript feed, so the session JSONL is the source.
+- **One writer per card**: while the mirror is active it owns the card —
+  `/card/update` calls from the API are ignored (`card.update_mirror_ignored`,
+  answered `pushed:false`), and the webhook body carries `mirrored:true` so
+  the prompt (§4) tells the run not to stream at all. An external
+  `/card/final` or the stop button still wins: the mirror stands down.
+- **Ending**: the run's status from `automations runs` is authoritative —
+  completed → the card ends `done` with the last assistant text, failed →
+  `failed` with the reason. Backstops: the session file stops growing for
+  `MIRROR_IDLE_MS` (default 90s), or the card is finalized externally. The
+  mention's ack reaction settles to DONE/CRY with the mirror's final.
+- **Fallback**: if no session file matches within ~10s the bridge logs
+  `bridge.mirror_unavailable`, releases the card (today's behaviour: the
+  agent may drive it via `/card/update` + `/card/final` again) and keeps
+  watching the run outcome, finalizing from the run's output snapshot if the
+  card is still running when the run ends. A card is never left saying
+  正在回复… because of the mirror.
+- **Limits**: at most `MIRROR_MAX_STEPS` (default 12) newest steps are shown
+  (older ones collapse into `…(N earlier steps omitted)`), each argument hint
+  is capped at 100 chars, and the text is fitted into the bytes the progress
+  section leaves of the 30KB CardKit limit. Unparseable lines are skipped;
+  a partial last line mid-write is buffered until the next poll.
+
+Log lines: `bridge.mirror_attached`, `bridge.mirror_final`,
+`bridge.mirror_unavailable`, `bridge.mirror_fallback_final`,
+`bridge.mirror_stopped`, `bridge.mirror_error`.
 
 ### Attachments
 
@@ -489,7 +560,7 @@ set -a; . ./.env; set +a
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id" \
+  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.mirrored" \
   --prompt '<see the prompt template below>'
 ```
 
@@ -518,6 +589,9 @@ Notes:
   agent the quoted text and the local file paths. `body.card_id` is the
   pre-created streaming card (§3): add it to `pick=` too, or the run never
   sees the card the bridge already posted and creates a second one.
+  `body.mirrored` (the live run mirror, §3) must be in `pick=` as well, or the
+  run never learns the bridge is mirroring it and streams into the same card
+  (the bridge ignores those updates, but the run wastes turns on them).
 - To rotate the secret, edit the automation's `--on` rule and `BRIDGE_SECRET`
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
@@ -538,6 +612,13 @@ the moment the mention arrived).
 Read the text, the sender and the quote; the message is what you were asked, so
 do the work. For attachments, read the file at `path` (a zip stays zipped:
 `unzip -l` it first and extract only what you need).
+
+If the event body carries mirrored: true, the bridge is mirroring your run
+into that card itself (tool steps + your text, live from your session file).
+In that case do NOT POST /card/update or /card/final yourself — just do the
+work and answer normally; the bridge finalizes the card when your run ends.
+Everything below about /card/update and /card/final applies only when
+mirrored is absent or false.
 
 Show progress while you work. The bridge already created the "正在回复…"
 streaming card and passed its id as card_id, so do NOT call /card/create when
@@ -601,7 +682,7 @@ npm start               # node --env-file-if-exists=.env src/index.ts
 npm run dev             # same, with --watch
 npm run setup -- --help # setup flags
 npm run check            # tsc --noEmit
-npm test                 # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel, sched/model cards, connection lock, LaunchAgent — no Feishu app, no real automation, no launchd
+npm test                 # endpoints, card JSON, markdown, quotes, attachments, group policy, slash panel, sched/model cards, run mirror (fake session files/clock/card API), connection lock, LaunchAgent — no Feishu app, no real automation, no launchd
 npm run service -- status # macOS autostart state of this checkout (§6)
 ```
 
@@ -756,6 +837,12 @@ for the fallback cases: no `card_id` in the event (pre-create failed), or a
 `404 unknown card_id` after a bridge restart. A pre-created card is
 indistinguishable from one created through the endpoint — same process map,
 same stop button, same `/card/update` / `/card/final`.
+
+With the live run mirror on (`MIRROR_RUN`, §3) the bridge owns the card while
+it mirrors: `/card/update` from the API is answered `{"ok":true,"pushed":false}`
+and logged as `card.update_mirror_ignored` instead of fighting the mirror over
+the same element. `/card/final` from the API still wins (the mirror stands
+down), so an older prompt that finalizes the card itself keeps working.
 
 ```sh
 # 1) "正在回复…" card, created before any work starts

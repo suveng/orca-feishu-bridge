@@ -44,6 +44,12 @@ export async function forwardMention(options: {
   retryDelaysMs?: readonly number[];
   /** Pre-created streaming card; travels in the body as card_id when present. */
   cardId?: string;
+  /**
+   * The bridge will mirror the run into the card itself (run-mirror.ts). The
+   * flag rides in the body so the automation prompt can tell the run: do NOT
+   * POST /card/update or /card/final yourself, just answer normally.
+   */
+  mirrored?: boolean;
 }): Promise<void> {
   const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   // The secret rides in the body because Orca's `where=` cannot see
@@ -52,6 +58,7 @@ export async function forwardMention(options: {
     ...options.payload,
     bridge_secret: options.secret,
     ...(options.cardId ? { card_id: options.cardId } : {}),
+    ...(options.mirrored && options.cardId ? { mirrored: true } : {}),
   });
 
   for (let attempt = 1; ; attempt++) {
@@ -116,6 +123,8 @@ export async function forwardMentionWithCard(options: {
   createCard: (input: { chatId: string; replyToMessageId: string }) => Promise<{ cardId: string; messageId?: string }>;
   /** Test seam: passed through to forwardMention. */
   retryDelaysMs?: readonly number[];
+  /** Send mirrored:true alongside card_id (the bridge mirrors the run itself). */
+  mirrored?: boolean;
 }): Promise<void> {
   let cardId: string | undefined;
   try {
@@ -136,6 +145,7 @@ export async function forwardMentionWithCard(options: {
     payload: options.payload,
     log: options.log,
     ...(cardId ? { cardId } : {}),
+    ...(options.mirrored ? { mirrored: true } : {}),
     ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
   });
 }
