@@ -179,6 +179,15 @@ export class CardService {
   private readonly rootIdFor?: (replyToMessageId: string) => string | undefined;
   private readonly maxCards: number;
   private readonly cards = new Map<string, CardState>();
+  /**
+   * The normalized body currently in flight to putContent, per card. `lastSent`
+   * is only committed AFTER the await, so without this guard two overlapping
+   * update() calls with the SAME body (e.g. duplicate HTTP /card/update posts)
+   * both pass the dedupe check and re-send an identical frame with consecutive
+   * sequence numbers. Cleared when the push settles (success or failure), so a
+   * failed push still retries on the next identical update.
+   */
+  private readonly pendingContent = new Map<string, string>();
   /** Cards whose content a RunMirror owns; API updates on them are ignored. */
   private readonly mirrorOwned = new Set<string>();
   /**
@@ -250,6 +259,12 @@ export class CardService {
    * HTTP API: an API update on a mirror-owned card is ignored, so two writers
    * never fight over the same element. An external /card/final still wins —
    * the mirror stands down when it sees the final status.
+   *
+   * Identical repaints are a central no-op: the sanitized/trimmed body is
+   * compared with what was last sent (and with what is in flight), so an
+   * unchanged render costs no putContent call, no sequence bump and no
+   * `card.updated` log — every caller (both pushRender loops, the HTTP API)
+   * benefits without knowing about it.
    */
   async update(cardId: string, text: string, source: "api" | "mirror" = "api"): Promise<{ card: CardState; pushed: boolean }> {
     const state = this.get(cardId);
@@ -270,17 +285,28 @@ export class CardService {
       this.log("card.update_too_large", { cardId, bytes: Buffer.byteLength(normalized, "utf8") });
       return { card: state, pushed: false };
     }
-    if (normalized === state.lastSent) return { card: state, pushed: false };
+    if (normalized === state.lastSent || normalized === this.pendingContent.get(cardId)) {
+      return { card: state, pushed: false };
+    }
 
     const sequence = state.sequence++;
-    const result = await this.api.putContent(state.cardId, CARD_CONTENT_ELEMENT_ID, normalized, sequence, this.uuid(state, sequence));
-    if (result.code !== undefined && result.code !== 0) {
-      this.log("card.update_failed", { cardId, sequence, code: result.code, msg: result.msg });
-      throw new Error(`cardkit content update failed: ${result.msg ?? result.code}`);
+    this.pendingContent.set(cardId, normalized);
+    try {
+      const result = await this.api.putContent(state.cardId, CARD_CONTENT_ELEMENT_ID, normalized, sequence, this.uuid(state, sequence));
+      if (result.code !== undefined && result.code !== 0) {
+        this.log("card.update_failed", { cardId, sequence, code: result.code, msg: result.msg });
+        throw new Error(`cardkit content update failed: ${result.msg ?? result.code}`);
+      }
+      // lastSent is exactly what putContent sent (sanitized + trimmed), so the
+      // dedupe can never drift into skipping a real change.
+      state.lastSent = normalized;
+      this.log("card.updated", { cardId, chars: normalized.length, sequence });
+      return { card: state, pushed: true };
+    } finally {
+      // Only clear our own marker: a newer, different body may already be in
+      // flight and must keep its guard until it settles.
+      if (this.pendingContent.get(cardId) === normalized) this.pendingContent.delete(cardId);
     }
-    state.lastSent = normalized;
-    this.log("card.updated", { cardId, chars: normalized.length, sequence });
-    return { card: state, pushed: true };
   }
 
   /**
@@ -522,6 +548,7 @@ export class CardService {
       this.cards.delete(oldest.value);
       this.mirrorOwned.delete(oldest.value);
       this.turnContexts.delete(oldest.value);
+      this.pendingContent.delete(oldest.value);
     }
   }
 

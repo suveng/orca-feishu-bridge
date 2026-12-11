@@ -101,6 +101,104 @@ test("update streams the full text into element content and skips duplicates", a
   assert.ok(contents[1].sequence > contents[0].sequence, "sequence must increase");
 });
 
+test("update: the first frame always sends; identical repaints cost no call, no sequence bump, no log spam", async () => {
+  const { cards, calls, logs } = service();
+  const state = await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+
+  // The very first update sends, even on a fresh card.
+  const first = await cards.update("card-1", "第一帧");
+  assert.equal(first.pushed, true);
+  assert.equal(calls.filter((c) => c.op === "putContent").length, 1);
+  const seqAfterFirst = state.sequence;
+
+  // Identical repaints (what both pushRender loops produce on an unchanged
+  // turn) are silent no-ops: no putContent, no sequence bump, no card.updated.
+  for (let i = 0; i < 4; i += 1) {
+    const again = await cards.update("card-1", "第一帧", "mirror");
+    assert.equal(again.pushed, false);
+  }
+  assert.equal(calls.filter((c) => c.op === "putContent").length, 1, "identical frames never re-send");
+  assert.equal(state.sequence, seqAfterFirst, "a skipped repaint must not consume a sequence number");
+  assert.equal(logs.filter((l) => l.event === "card.updated").length, 1, "no card.updated spam for identical frames");
+
+  // One character different is a real change: it sends, with the next sequence.
+  const changed = await cards.update("card-1", "第一帧!");
+  assert.equal(changed.pushed, true);
+  const contents = calls.filter((c) => c.op === "putContent");
+  assert.equal(contents.length, 2);
+  assert.equal(contents[1].content, "第一帧!");
+  assert.equal(contents[1].sequence, seqAfterFirst, "the skipped repaints left the sequence untouched");
+});
+
+test("update: whitespace-only differences are sanitized away before the dedupe", async () => {
+  const { cards, calls } = service();
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await cards.update("card-1", "答案全文");
+  // Trailing/leading whitespace never reaches Feishu (sanitize + trim), so it
+  // must not produce a new update either.
+  for (const variant of ["答案全文  ", "答案全文\n\t ", "  答案全文", "\n答案全文\n"]) {
+    const again = await cards.update("card-1", variant);
+    assert.equal(again.pushed, false, `whitespace-only variant must be a no-op: ${JSON.stringify(variant)}`);
+  }
+  assert.equal(calls.filter((c) => c.op === "putContent").length, 1);
+  // A real change after the whitespace variants still sends (no drift).
+  const changed = await cards.update("card-1", "答案全文。");
+  assert.equal(changed.pushed, true);
+  assert.equal(calls.filter((c) => c.op === "putContent").length, 2);
+});
+
+test("update: concurrent identical updates send once (the dedupe spans the in-flight await)", async () => {
+  // lastSent is committed only after putContent resolves; two overlapping
+  // identical posts (e.g. a duplicated HTTP /card/update) must not both send.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const contents = [];
+  const { cards } = service({
+    api: {
+      createCard: async () => ({ card_id: "card-1", code: 0 }),
+      replyCard: async () => ({ message_id: "om_out", code: 0 }),
+      putContent: async (cardId, elementId, content, sequence) => {
+        contents.push({ content, sequence });
+        await gate;
+        return { code: 0 };
+      },
+      putSettings: async () => ({ code: 0 }),
+      putCard: async () => ({ code: 0 }),
+    },
+  });
+  const state = await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  const seqBefore = state.sequence;
+  const p1 = cards.update("card-1", "同一帧");
+  const p2 = cards.update("card-1", "同一帧");
+  release();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual([r1.pushed, r2.pushed], [true, false]);
+  assert.equal(contents.length, 1, "an identical frame in flight is not re-sent");
+  assert.equal(state.sequence, seqBefore + 1, "only one sequence number was consumed");
+});
+
+test("update: a failed push clears the in-flight guard so the identical retry re-sends", async () => {
+  let attempts = 0;
+  const { cards } = service({
+    api: {
+      createCard: async () => ({ card_id: "card-1", code: 0 }),
+      replyCard: async () => ({ message_id: "om_out", code: 0 }),
+      putContent: async () => {
+        attempts += 1;
+        return attempts === 1 ? { code: 200570, msg: "transient" } : { code: 0 };
+      },
+      putSettings: async () => ({ code: 0 }),
+      putCard: async () => ({ code: 0 }),
+    },
+  });
+  await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
+  await assert.rejects(() => cards.update("card-1", "同一帧"), /content update failed/);
+  // The body never landed: the next identical update must send it, not skip.
+  const retry = await cards.update("card-1", "同一帧");
+  assert.equal(retry.pushed, true);
+  assert.equal(attempts, 2);
+});
+
 test("final: push last text, close streaming, repaint header, no stop button", async () => {
   const { cards, calls } = service();
   await cards.create({ chatId: "oc_1", replyToMessageId: "om_in" });
