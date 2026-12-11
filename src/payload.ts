@@ -38,4 +38,14 @@ export type MentionPayload = {
    * instructions plus ORCA_BOT_NAME / ORCA_MENTION_AUTOMATION_ID.
    */
   rotate?: true;
+  /**
+   * Only on the synthetic 新建一条 payload (session routing, README §3.6):
+   * the owner asked for a fresh Orca chat BOUND to one Feishu conversation.
+   * The run executes the prompt's new_session branch: create the chat, read
+   * its id back, POST /session/bind with bind_key. The @mention automation is
+   * NOT repointed (that is /new's rotate branch).
+   */
+  new_session?: true;
+  /** The conversation key (session-bindings.ts) the new chat must bind to. */
+  bind_key?: string;
 };

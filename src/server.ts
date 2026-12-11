@@ -6,6 +6,8 @@
  *   POST /card/create  start the "正在回复…" CardKit card in the thread
  *   POST /card/update  stream the growing answer into that card
  *   POST /card/final   finish it: done | failed | stopped
+ *   POST /session/bind the automation run binds a fresh Orca chat to a Feishu
+ *                      conversation (session routing's 新建一条, README §3.6)
  *   GET  /health       is the long connection up, is a notify chat configured
  *
  * /reply stays the simple path (one POST, one rendered answer); the /card/*
@@ -16,6 +18,8 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { CardFinalStatus } from "./card.ts";
 import { CardNotFoundError } from "./card-kit.ts";
+import { isValidSessionId } from "./orca-session.ts";
+import { parseBindingKey } from "./session-bindings.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -45,6 +49,12 @@ export type ReplyServerOptions = {
   notify: (chatId: string, text: string) => Promise<string[]>;
   /** CardKit endpoints; omitted only in tests that do not exercise them. */
   cards?: CardApi;
+  /**
+   * POST /session/bind: the automation run reports the fresh chat it created
+   * for a Feishu conversation (the bridge cannot create chats itself). Same
+   * bearer auth as every mutating endpoint; omitted = 501.
+   */
+  sessionBind?: (input: { key: string; sessionId: string; title?: string }) => void;
   /**
    * Emoji-reaction lifecycle: the ack is added on the mention itself; here the
    * run's end settles it (DONE on /reply and /card/final done, CRY on failed).
@@ -131,6 +141,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
       return;
     case "/card/final":
       await handleCardFinal(req, res, options);
+      return;
+    case "/session/bind":
+      await handleSessionBind(req, res, options);
       return;
     case "/reply":
       break;
@@ -287,6 +300,49 @@ async function handleCardFinal(
     sendJson(res, 200, { ok: true, card_id: parsed.card_id, status: finalized.status });
   } catch (error) {
     await sendCardError(res, error, options, "card.final_failed", parsed.card_id);
+  }
+}
+
+/**
+ * POST /session/bind: bind a Feishu conversation key to an Orca session id.
+ * The automation run calls this after creating the fresh chat (新建一条);
+ * the key was baked into the button and rode along in the webhook body.
+ */
+async function handleSessionBind(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ReplyServerOptions,
+): Promise<void> {
+  if (!requirePost(req, res)) return;
+  if (!requireAuth(req, res, options, "session.bind")) return;
+  if (!options.sessionBind) {
+    sendJson(res, 501, { ok: false, error: "session binding is not configured on this bridge" });
+    return;
+  }
+
+  let key: string;
+  let sessionId: string;
+  let title: string | undefined;
+  try {
+    const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("body must be a JSON object");
+    key = typeof body.key === "string" ? body.key.trim() : "";
+    sessionId = typeof body.session_id === "string" ? body.session_id.trim() : "";
+    title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined;
+    if (!parseBindingKey(key)) throw new Error("key must be a conversation key (p2p:<chat_id> or topic:<chat_id>:<root_id>)");
+    if (!isValidSessionId(sessionId)) throw new Error("session_id must be an Orca session UUID");
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: errorMessage(error) });
+    return;
+  }
+
+  try {
+    options.sessionBind({ key, sessionId, ...(title ? { title } : {}) });
+    options.log("session.bound", { key, sessionId, ...(title ? { title } : {}) });
+    sendJson(res, 200, { ok: true, key, session_id: sessionId });
+  } catch (error) {
+    options.log("session.bind_failed", { key, sessionId, error: errorMessage(error) });
+    sendJson(res, 502, { ok: false, error: errorMessage(error) });
   }
 }
 

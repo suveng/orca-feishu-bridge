@@ -29,7 +29,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts",
     "dev": "node --env-file-if-exists=.env --watch src/index.ts",
-    "check": "tsc --noEmit",
+    "check": "node --test test/*.test.mjs && tsc --noEmit",
     "setup": "node src/setup.ts",
     "test": "node --test test/*.test.mjs",
     "service": "node src/index.ts service"

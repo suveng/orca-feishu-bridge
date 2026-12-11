@@ -442,9 +442,9 @@ the run already working on that thread.
 All three are fixed at start: change `.env` (or re-run setup with the flags) and
 restart the bridge. `npm run setup -- --group-policy open --group-keywords "报警,告警" --reply-trigger on`.
 
-### 3.2 Slash-command panel: `/help`, `/status`, `/sched`, `/model`, `/new`
+### 3.2 Slash-command panel: `/help`, `/status`, `/sched`, `/model`, `/new`, `/chats`, `/where`
 
-After the first start the bridge registers five commands in the `/` dropdown
+After the first start the bridge registers seven commands in the `/` dropdown
 (API `application/v7/app_slash_commands`, scope
 `application:app_slash_command:write` — the QR flow already requests it):
 
@@ -455,11 +455,15 @@ After the first start the bridge registers five commands in the `/` dropdown
 | `/sched` | 定时任务 card: the automations named `Feishu sched:`, with pause/resume, delete and 改通知到这里 (§3.3) |
 | `/model` | 回答模型 / 思考强度 card: a fixed preset list that rewrites the @mention automation (§3.4) |
 | `/new` | 开新会话: forwards rotate=true to the @mention automation; the run rotates the chat it reuses, previous context is dropped (§3.4, owner only) |
+| `/chats` | Orca 会话列表: the bot's chats newest-first, paged, one 接入这个话题 button per chat — binds this Feishu topic to that Orca session (`ROUTING=session`, §3.6; binding owner only) |
+| `/where` | which Orca session this topic is bound to, as a small text answer (`ROUTING=session`, §3.6) |
 
 `/sched` and `/model` shell out to the `orca` CLI; `/new` forwards a synthetic
-rotate mention to the automation (the run does the CLI work); `/help` and
-`/status` are answered entirely inside the bridge and never reach Orca. `/status` reads the
-same snapshot `GET /health` serves, so the two cannot disagree.
+rotate mention to the automation (the run does the CLI work); `/chats` shells
+out to `orca bot chats` and stores bindings in `.bridge-state.json`; `/help`
+and `/status` are answered entirely inside the bridge and never reach Orca.
+`/status` reads the same snapshot `GET /health` serves, so the two cannot
+disagree.
 
 - The panel is discovery only: Feishu inserts the command text into the input
   box, the user sends it, and the bridge handles the resulting **text message**
@@ -470,7 +474,8 @@ same snapshot `GET /health` serves, so the two cannot disagree.
   the background, so a reconnect does not hammer the API.
 - **Before the app is published** (or without the scope) the platform rejects the
   call; the bridge logs `feishu.slash_register_failed` with that hint and keeps
-  running — typing `/help`, `/status`, `/sched`, `/model` or `/new` still works
+  running — typing `/help`, `/status`, `/sched`, `/model`, `/new`, `/chats` or
+  `/where` still works
   as a plain message (only their card art needs the panel entry). Publish a
   version in the console, then restart the bridge to register the panel.
 - Group policy still applies first: under `mention` a group `/help` needs the @
@@ -663,6 +668,67 @@ pi 版的 `/sched`、`/model` 有自己的任务库和会话级模型；这里�
 10. **写操作比 pi 严**：pi 的卡片按钮对会话里所有人开放；这里写了 owner gate
     （pi 没有这个限制，不是缺陷，是更严）。
 
+### 3.6 会话路由（`ROUTING=session`）：一个飞书话题 = 一个 Orca 会话
+
+默认模式（`ROUTING=webhook`）里，所有飞书消息都进同一个 @mention 自动化会话，
+`/new` 轮换的也是那一个。会话路由模式把飞书当成 Orca 的移动客户端用：
+**每个飞书话题绑定一条 Orca 会话，消息直接发进那条会话**，不再经过 webhook。
+
+可行性已在桥的真实环境（launchd 进程环境：只有 PATH，没有任何
+`ORCA_TERMINAL_HANDLE` / `ORCA_SESSION_ID` 身份变量）里验证过：
+
+- `orca bot chats --bot <name> --json` 列出 bot 的会话（id/标题/最近活跃/最后说）；
+- `orca agent read <orca_session_id> --json --limit N` 读会话历史，不需要调用者身份；
+- `orca agent send <不存在的 id> probe --json` 报 `agent_unknown`（不是身份错误），
+  证明 send 同样不需要调用者身份。`orca agent wait <request-id>` 等回合结束。
+
+桥依旧**绝不**跑 `orca orchestration send`（orca-cli.ts 的护栏不变）：建会话
+仍由自动化 run 完成（见下面「新建一条」）。
+
+**怎么切换**：在 `.env` 里写 `ROUTING=session`，重启桥接。改回
+`ROUTING=webhook`（或删掉这行）即回到原行为；@mention 自动化、`/new` 轮换、
+run mirror 在两种模式下都照常工作（`/new` 和「新建一条」的合成 payload 永远
+走 webhook，因为只有 run 有 Orca 身份）。可选调优：`SESSION_POLL_MS`
+（agent read 轮询间隔，默认 1500）、`SESSION_TURN_TIMEOUT_MS`（单回合上限，
+默认 30 分钟）。
+
+**绑定**：`/chats` 列出 bot 的会话（按最近活跃排序，分页），每条一个
+「接入这个话题」按钮（仅 owner）。绑定存在现有的 `.bridge-state.json` 里
+（新增顶层键 `session_bindings`，旧键形状不变，旧版本桥接读这个文件不受影响；
+写入和出站消息 id 共用同一个原子写者：tmp+rename）。会话键的选法：
+
+- 私聊：`p2p:<chat_id>` —— 整个私聊就是一条会话（私聊没有话题）。
+- 群话题：`topic:<chat_id>:<root_id>` —— root_id 用和 mention payload 相同的
+  折叠（`root_id || parent_id || message_id`）：话题群的消息带 root_id；普通群
+  的回复折叠 parent_id；顶层消息自己就是话题根。这样同一个话题里的后续消息
+  永远命中同一个绑定，不同话题互不干扰。
+
+`/where` 用一小段文本告诉你本话题绑的是哪条会话；解绑在 `/chats` 卡片上
+（已绑定的那条显示「解除绑定」，仅 owner）。
+
+**消息怎么流**：绑定话题里的消息 → 表情 ack + 「正在回复…」卡片（和 webhook
+路径同样的即时表面）→ `orca agent send <sessionId> <文本>`（sender/引用/附件
+路径折叠进一条文本）→ 每 `SESSION_POLL_MS` 轮询 `orca agent read <sessionId>
+--json --limit 100`。`agent read` **没有游标**、条目也没有 id，桥自己做增量
+去重：把上一次轮询的尾部和新列表按内容键对齐（最长重叠优先；流式文本增长/
+工具状态变化算原地更新，不算新条目），只渲染本回合的新条目，绝不重刷历史。
+回合结束以 `orca agent wait <request-id>` 为准（send 返回的 receipt），然后
+卡片收尾 done/failed、表情 settle——和 run mirror 的收尾一致。停止按钮依旧
+有效（卡片被外部收尾时流式渲染立即退让）。同一会话的多个回合排 FIFO（agent
+send 本来也会排队）；不同会话互不阻塞。
+
+**未绑定的话题**：不会悄悄复用旧的共享会话，而是回一张提示卡：
+「选一条已有会话」（原地展开 /chats 列表）或「新建一条」（仅 owner）。
+新建复用 /new 的机制：桥转发一个 `new_session:true` + `bind_key` 的合成
+mention 走 webhook，自动化 run 按 prompt 的 new_session 分支建新会话、读回
+id、`POST /session/bind` 把绑定写回桥接（见 §4 模板与 HTTP endpoints）。
+@mention 自动化本身不会被改指（那是 /new 的 rotate 分支）。
+
+**边界（都点名）**：`agent read` 的工具条目只有名字+状态（没有参数/输出），
+所以过程流只有 `🔧 工具名`，没有 run mirror 那种参数提示；一次轮询最多 100
+条，回合内条目超过窗口会触发一次重对齐（日志 `bridge.session_realigned`）；
+`agent wait` 的 receipt 丢失（unproven）按失败收尾并说明原因。
+
 ## 4. Create the Orca automation
 
 The automation owns the webhook: `npm run setup` asks for its URL, so if it does
@@ -678,7 +744,7 @@ set -a; . ./.env; set +a
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.mirrored,body.rotate" \
+  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.mirrored,body.rotate,body.new_session,body.bind_key" \
   --prompt '<see the prompt template below>'
 ```
 
@@ -712,7 +778,9 @@ Notes:
   (the bridge ignores those updates, but the run wastes turns on them).
   `body.rotate` is `true` only on the synthetic `/new` payload (§3.4): add it
   to `pick=` so the run sees the flag and takes the prompt's rotate branch
-  instead of answering the text as a question.
+  instead of answering the text as a question. `body.new_session` /
+  `body.bind_key` are the session-routing 新建一条 payload (§3.6): add them too
+  so the run can take the new_session branch and bind the fresh chat.
 - To rotate the secret, edit the automation's `--on` rule and `BRIDGE_SECRET`
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
@@ -731,8 +799,9 @@ optionally quote (text of the message it replies to), attachments
 ([{kind: image|file|zip, path, name, bytes}], files already on this machine),
 card_id (the streaming reply card the bridge already posted in the thread
 the moment the mention arrived), mirrored (true when the bridge mirrors this
-run into that card itself), and rotate (true only on the synthetic /new
-payload).
+run into that card itself), rotate (true only on the synthetic /new
+payload), and new_session + bind_key (only on the synthetic 新建一条 payload
+of session routing, §3.6).
 Read the text, the sender and the quote; the message is what you were asked, so
 do the work. For attachments, read the file at `path` (a zip stays zipped:
 `unzip -l` it first and extract only what you need).
@@ -768,6 +837,34 @@ text 里还会给出 ORCA_BOT_NAME 和 ORCA_MENTION_AUTOMATION_ID，以本条事
 任何一步失败：在回答里写明是哪一步失败、CLI 的原话，并说明 @mention 仍走原会话
 （自动化未改动）。不要删除任何会话，旧会话原样保留。mirrored=true 时不要自己调
 /card/*：回答文本就是卡片内容，桥接会渲染并收尾；否则进度与收尾卡片按下面的规则。
+
+new_session 分支（会话路由的「新建一条」，§3.6）：如果事件带 new_session=true，
+这也不是提问——主人要求为 bind_key 指定的飞书话题新建一条 Orca 会话并绑定。
+text 里给出 ORCA_BOT_NAME、BIND_KEY、BRIDGE_PORT，以本条事件里的值为准。
+用你自己的 Orca 身份，按顺序恰好执行下面三步，然后把结果作为回答输出（中文）：
+
+1. 建新会话（与 rotate 分支第 1 步完全相同，--chat new 的标题就是 subject）：
+
+   orca orchestration send --to bot:<ORCA_BOT_NAME> --chat new --type handoff \
+     --subject "Feishu: 新会话 <ISO8601>" --body "从飞书话题新建出来的会话。"
+
+2. 读回新会话 id（与 rotate 分支第 2 步相同，按 subject 完全相等匹配，绝不拿
+   「最新一条」）：
+
+   orca bot chats --bot <ORCA_BOT_NAME> --json
+
+3. 把绑定写回桥接（BRIDGE_SECRET 从桥接 checkout 的 .env 读，不要打印它）：
+
+   jq -n --arg key "<BIND_KEY>" --arg sid "<新 id>" --arg title "<新会话标题>" \
+     '{key: $key, session_id: $sid, title: $title}' > /tmp/feishu-bind.json
+   curl -sS -X POST http://127.0.0.1:<BRIDGE_PORT>/session/bind \
+     -H "Authorization: Bearer <BRIDGE_SECRET>" \
+     -H "Content-Type: application/json" --data-binary @/tmp/feishu-bind.json
+
+完成后把新会话 id 写进回答，例如「✅ 已为本话题新建并绑定会话：<新 id>。」
+任何一步失败：写明失败的步骤和 CLI/端点的原话。**不要**改 @mention 自动化
+（这不是 /new 轮换），不要删除任何会话。mirrored=true 时同样不要自己调
+/card/*：回答文本就是卡片内容。
 
 Show progress while you work. The bridge already created the "正在回复…"
 streaming card and passed its id as card_id, so do NOT call /card/create when
@@ -971,6 +1068,7 @@ All of them are bound to `127.0.0.1` and authenticated with
 | `POST` | `/card/final` | Close streaming and repaint: `done` / `failed` / `stopped` |
 | `POST` | `/reply` | Answer in one call, markdown rendered (text / rich text / card) |
 | `POST` | `/notify` | Push a message into a chat with no thread and no @mention |
+| `POST` | `/session/bind` | Bind a Feishu conversation key to an Orca session id (session routing's 新建一条, §3.6) |
 | `GET` | `/health` | Is the Feishu long connection up, is a notify chat configured |
 
 ### The reply card (`/card/*`)
@@ -1091,6 +1189,31 @@ curl -sS -X POST http://127.0.0.1:19800/notify \
 - Returns the created message ids so a caller can log what it delivered.
 - Errors: `400` bad body / no target chat, `401` bad secret, `502` Feishu
   rejected the message (bot no longer in the chat, scope not published).
+
+### `POST /session/bind`
+
+Session routing (§3.6) 新建一条: the automation run creates a fresh Orca chat
+and calls this to bind it to the Feishu conversation the button was pressed in.
+The bridge cannot create chats itself (no Orca caller identity), so the run
+does it and reports the id here. Same bearer auth as every mutating endpoint.
+
+```sh
+curl -sS -X POST http://127.0.0.1:19800/session/bind \
+  -H "Authorization: Bearer $BRIDGE_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"key":"topic:oc_...:om_root","session_id":"<uuid>","title":"Feishu: 新会话 …"}'
+# {"ok":true,"key":"topic:oc_...:om_root","session_id":"<uuid>"}
+```
+
+- `key` (required): the conversation key — `p2p:<chat_id>` for a DM,
+  `topic:<chat_id>:<root_id>` for a group topic (§3.6). It rode in the webhook
+  body as `bind_key`, baked into the button at render time.
+- `session_id` (required): the fresh chat's Orca session UUID.
+- `title` (optional): the chat title, shown by `/where` and the `/chats` card.
+- The binding is persisted immediately to `.bridge-state.json` (atomic), so it
+  survives a restart right after the button press.
+- Errors: `400` bad key / session id, `401` bad secret, `501` session binding
+  not wired, `502` the store rejected it.
 
 ### `GET /health`
 

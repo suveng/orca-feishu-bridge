@@ -429,6 +429,7 @@ export class FeishuBridge {
         chatId: message.chat_id,
         chatType,
         ...(message.root_id ? { rootId: message.root_id } : {}),
+        ...(message.parent_id ? { parentId: message.parent_id } : {}),
         // The owner gate on /new compares this against OWNER_OPEN_ID.
         ...(sender?.sender_id?.open_id ? { senderOpenId: sender.sender_id.open_id } : {}),
       };

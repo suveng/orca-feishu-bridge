@@ -13,6 +13,7 @@ import {
   DEFAULT_MIRROR_POLL_MS,
   DEFAULT_MIRROR_STALE_MS,
 } from "./run-mirror.ts";
+import { DEFAULT_SESSION_POLL_MS, DEFAULT_SESSION_TURN_TIMEOUT_MS } from "./session-router.ts";
 
 export type FeishuDomain = "feishu" | "lark";
 
@@ -101,6 +102,18 @@ export type BridgeConfig = {
    * session directory is derived from it. Default ~/.orca/bots/gh.
    */
   mirrorBotCwd: string;
+  /**
+   * ROUTING: `webhook` (default) forwards every mention to the @mention
+   * automation; `session` routes bound Feishu conversations directly into
+   * their Orca chat (agent send/read/wait) and prompts unbound ones to pick
+   * or create a session. /new and the webhook automation keep working in
+   * both modes (README §3.6).
+   */
+  routing: "webhook" | "session";
+  /** SESSION_POLL_MS: agent read/render interval in session mode (default 1500). */
+  sessionPollMs: number;
+  /** SESSION_TURN_TIMEOUT_MS: hard cap for one session turn (default 30 min). */
+  sessionTurnTimeoutMs: number;
 };
 
 import { defaultInboxDir } from "./inbox.ts";
@@ -191,6 +204,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   }
   const groupPolicy: GroupPolicy = isGroupPolicy(rawPolicy) ? rawPolicy : "mention";
 
+  // Routing mode: an unknown value is a config error, not a silent fallback —
+  // silently routing messages into the wrong conversation is worse than refusing
+  // to start.
+  const rawRouting = env.ROUTING?.trim().toLowerCase() || "webhook";
+  if (rawRouting !== "webhook" && rawRouting !== "session") {
+    throw new Error(`ROUTING must be webhook or session, got "${env.ROUTING}"`);
+  }
+
   return {
     feishuAppId: env.FEISHU_APP_ID!.trim(),
     feishuAppSecret: env.FEISHU_APP_SECRET!.trim(),
@@ -218,5 +239,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mirrorIdleMs: parseEnvInt(env.MIRROR_IDLE_MS, "MIRROR_IDLE_MS", DEFAULT_MIRROR_IDLE_END_MS, 5_000, 3_600_000),
     mirrorStaleMs: parseEnvInt(env.MIRROR_STALE_MS, "MIRROR_STALE_MS", DEFAULT_MIRROR_STALE_MS, 10_000, 86_400_000),
     mirrorBotCwd: env.MIRROR_BOT_CWD?.trim() || join(homedir(), ".orca", "bots", "gh"),
+    routing: rawRouting,
+    sessionPollMs: parseEnvInt(env.SESSION_POLL_MS, "SESSION_POLL_MS", DEFAULT_SESSION_POLL_MS, 250, 60_000),
+    sessionTurnTimeoutMs: parseEnvInt(env.SESSION_TURN_TIMEOUT_MS, "SESSION_TURN_TIMEOUT_MS", DEFAULT_SESSION_TURN_TIMEOUT_MS, 30_000, 7_200_000),
   };
 }

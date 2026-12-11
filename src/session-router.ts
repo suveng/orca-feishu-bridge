@@ -1,0 +1,435 @@
+/**
+ * Session routing (ROUTING=session, README §3.6): one Feishu topic = one Orca
+ * chat session.
+ *
+ * A message in a BOUND conversation goes straight into its Orca chat:
+ *
+ *   emoji ack + "正在回复…" card (the same instant surfaces as the webhook path)
+ *   → orca agent send <sessionId> <text>          (no caller identity needed)
+ *   → poll orca agent read <sessionId> --limit 100 (no cursor: diffSessionEntries
+ *     dedupes incrementally, only this turn's entries are rendered)
+ *   → orca agent wait <request-id>                (the turn's end is authoritative)
+ *   → card final done/failed + reaction settle    (like the run mirror's end)
+ *
+ * An UNBOUND conversation gets a prompt card (选一条已有会话 / 新建一条) —
+ * never a silent reuse of the old shared conversation. Creating a chat is the
+ * automation run's job (chats-panel.ts's new_session button), because the
+ * launchd bridge has no Orca caller identity.
+ *
+ * Turns in the same session are serialized (a FIFO per session id): agent send
+ * would queue them anyway, and two streamers on one chat would double-render.
+ * The stop button still wins: the streamer sees the card finalized externally
+ * and stands down without touching it.
+ */
+import type { CardFinalStatus } from "./card.ts";
+import type { CardService } from "./card-kit.ts";
+import { buildUnboundCard } from "./chats-card.ts";
+import {
+  diffSessionEntries,
+  readAgentSession,
+  sendAgentMessage,
+  waitAgentTurn,
+  MAX_READ_LIMIT,
+  type AgentWaitResult,
+  type SessionEntry,
+} from "./orca-session.ts";
+import { OrcaCliError, type OrcaRunner } from "./orca-cli.ts";
+import type { MentionPayload } from "./payload.ts";
+import { renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
+import { bindingKeyFor, type SessionBindingStore } from "./session-bindings.ts";
+
+/** Default poll interval: one read + render pass every 1.5s (same as mirror). */
+export const DEFAULT_SESSION_POLL_MS = 1_500;
+/** Hard cap for one turn; afterwards the card is finalized from what was read. */
+export const DEFAULT_SESSION_TURN_TIMEOUT_MS = 30 * 60_000;
+/** One `agent wait` chunk; timed_out just loops again until the deadline. */
+const WAIT_CHUNK_SECONDS = 10;
+/** Bounded turn transcript; the card only shows the tail anyway. */
+const MAX_TURN_ENTRIES = 300;
+/** Newest tool steps rendered while working (same default as the mirror). */
+const DEFAULT_SESSION_MAX_STEPS = 12;
+
+/**
+ * The routing decision, pure so tests can assert it: session mode routes
+ * ordinary mentions into their bound chat; the synthetic /new (rotate) and
+ * 新建一条 (new_session) payloads ALWAYS take the webhook path — only the
+ * automation run has the Orca identity to create chats. Webhook mode (the
+ * default) routes nothing, so the existing automation keeps working.
+ */
+export function routesToSession(
+  routing: "webhook" | "session",
+  payload: { rotate?: true; new_session?: true },
+): boolean {
+  return routing === "session" && !payload.rotate && !payload.new_session;
+}
+
+/**
+ * The plain text `agent send` delivers: the webhook payload's structured
+ * fields (sender, quote, attachments) folded into one readable message, so
+ * the session agent sees what the webhook run would have seen.
+ */
+export function buildSessionText(payload: MentionPayload): string {
+  const lines = [
+    `[飞书${payload.chat_type === "p2p" ? "私聊" : "群聊"}] ${payload.sender_name}（${payload.sender_open_id}）:`,
+    payload.text || "（这条消息没有文字，见引用/附件）",
+  ];
+  if (payload.quote) lines.push("", `引用：${payload.quote}`);
+  if (payload.attachments?.length) {
+    lines.push("", "附件（已下载到本机）：");
+    for (const attachment of payload.attachments) {
+      lines.push(`- ${attachment.kind} ${attachment.name}: ${attachment.path}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export type SessionRouterDeps = {
+  run: OrcaRunner;
+  bindings: SessionBindingStore;
+  cards: CardService;
+  /** The same pre-created streaming card the webhook path uses. */
+  createCard: (input: { chatId: string; replyToMessageId: string }) => Promise<{ cardId: string; messageId?: string }>;
+  replyCard: (messageId: string, card: object) => Promise<unknown>;
+  replyText: (messageId: string, text: string) => Promise<unknown>;
+  /** Instant emoji ack (fire and forget) and the end-of-turn settle. */
+  ack?: (messageId: string) => void;
+  settle?: (messageId: string, outcome: "done" | "failed") => void;
+  log: (event: string, data?: Record<string, unknown>) => void;
+  pollMs?: number;
+  turnTimeoutMs?: number;
+  maxSteps?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+};
+
+export function createSessionRouter(deps: SessionRouterDeps) {
+  const streams = new Set<SessionTurnStream>();
+  const queues = new Map<string, Promise<void>>();
+
+  /** Serialize turns per session; a failed turn never blocks the next one. */
+  function enqueue(sessionId: string, task: () => Promise<void>): Promise<void> {
+    const prev = queues.get(sessionId) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const guarded = next.catch(() => {});
+    queues.set(sessionId, guarded);
+    void guarded.then(() => {
+      if (queues.get(sessionId) === guarded) queues.delete(sessionId);
+    });
+    return next;
+  }
+
+  async function runTurn(payload: MentionPayload, sessionId: string, key: string): Promise<void> {
+    deps.ack?.(payload.message_id);
+    let cardId: string;
+    try {
+      const card = await deps.createCard({ chatId: payload.chat_id, replyToMessageId: payload.message_id });
+      cardId = card.cardId;
+    } catch (error) {
+      // Without the card there is no streaming surface; say so in the thread.
+      deps.log("bridge.session_card_failed", { sessionId, error: errorMessage(error) });
+      await deps.replyText(payload.message_id, `❌ 回复卡片创建失败：${errorMessage(error)}`).catch(() => {});
+      return;
+    }
+    const stream = new SessionTurnStream({
+      run: deps.run,
+      sessionId,
+      text: buildSessionText(payload),
+      cardId,
+      messageId: payload.message_id,
+      cards: deps.cards,
+      log: deps.log,
+      pollMs: deps.pollMs ?? DEFAULT_SESSION_POLL_MS,
+      turnTimeoutMs: deps.turnTimeoutMs ?? DEFAULT_SESSION_TURN_TIMEOUT_MS,
+      maxSteps: deps.maxSteps ?? DEFAULT_SESSION_MAX_STEPS,
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.sleep ? { sleep: deps.sleep } : {}),
+      onFinal: (outcome) => deps.settle?.(payload.message_id, outcome),
+    });
+    streams.add(stream);
+    deps.log("bridge.session_turn_started", { key, sessionId, cardId, messageId: payload.message_id });
+    try {
+      await stream.start();
+    } catch (error) {
+      deps.log("bridge.session_turn_error", { sessionId, cardId, error: errorMessage(error) });
+    } finally {
+      streams.delete(stream);
+    }
+  }
+
+  return {
+    /**
+     * Route one mention payload. Bound → a session turn (queued per session);
+     * unbound → the prompt card. Never throws: failures are logged and answered.
+     */
+    async route(payload: MentionPayload): Promise<void> {
+      const key = bindingKeyFor({
+        chatId: payload.chat_id,
+        chatType: payload.chat_type,
+        rootId: payload.root_id,
+        messageId: payload.message_id,
+      });
+      const binding = deps.bindings.get(key);
+      if (!binding) {
+        deps.log("bridge.session_unbound_prompt", { key, chatId: payload.chat_id, messageId: payload.message_id });
+        try {
+          await deps.replyCard(payload.message_id, buildUnboundCard({ key }));
+        } catch (error) {
+          deps.log("bridge.session_unbound_prompt_failed", { key, error: errorMessage(error) });
+          await deps.replyText(payload.message_id, "本话题尚未绑定 Orca 会话。发 /chats 选一条接入。").catch(() => {});
+        }
+        return;
+      }
+      await enqueue(binding.sessionId, () => runTurn(payload, binding.sessionId, key));
+    },
+
+    /** Bridge shutdown: stop polling; the cards are left as they are. */
+    stopAll(): void {
+      for (const stream of streams) stream.stop();
+    },
+
+    get activeTurns(): number {
+      return streams.size;
+    },
+  };
+}
+
+export type SessionRouter = ReturnType<typeof createSessionRouter>;
+
+// ---------------------------------------------------------------------------
+// One turn: send → poll/read/diff/render → wait → final
+// ---------------------------------------------------------------------------
+
+type TurnStreamOptions = {
+  run: OrcaRunner;
+  sessionId: string;
+  text: string;
+  cardId: string;
+  messageId: string;
+  cards: CardService;
+  log: (event: string, data?: Record<string, unknown>) => void;
+  pollMs: number;
+  turnTimeoutMs: number;
+  maxSteps: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  onFinal?: (outcome: "done" | "failed") => void;
+};
+
+export class SessionTurnStream {
+  private readonly options: TurnStreamOptions;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private stopped = false;
+  /** The previous poll's raw window (the baseline before the send). */
+  private lastRead: SessionEntry[] = [];
+  private lastState: string | undefined;
+  /** Only this turn's entries — old history is never rendered. */
+  private turnEntries: SessionEntry[] = [];
+
+  constructor(options: TurnStreamOptions) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    options.cards.claimMirror(options.cardId);
+  }
+
+  stop(): void {
+    this.stopped = true;
+  }
+
+  /** Run the whole turn. Never throws: every failure ends in a final card. */
+  async start(): Promise<void> {
+    const { run, sessionId, cardId } = this.options;
+    try {
+      // Baseline BEFORE the send: everything already in the chat is history.
+      // One retry: without a baseline the first poll would render old history.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const baseline = await readAgentSession(run, sessionId, { limit: MAX_READ_LIMIT });
+          this.lastRead = baseline.entries;
+          this.lastState = baseline.state;
+          break;
+        } catch (error) {
+          this.log("bridge.session_baseline_failed", { attempt, error: errorMessage(error) });
+        }
+      }
+
+      let requestId: string;
+      try {
+        const sent = await sendAgentMessage(run, sessionId, this.options.text);
+        requestId = sent.requestId;
+        this.log("bridge.session_sent", { requestId });
+      } catch (error) {
+        const hint = error instanceof OrcaCliError && error.cliCode === "agent_unknown"
+          ? "（会话不存在或已关闭：用 /chats 重新接入）"
+          : "";
+        await this.finish("failed", `发送失败：${errorMessage(error)}${hint}`);
+        return;
+      }
+
+      const deadline = this.now() + this.options.turnTimeoutMs;
+      let waitOutcome: AgentWaitResult | undefined;
+      // The wait loop runs beside the render loop; `done` (or a refusal) ends
+      // the turn, `timed_out` just waits again until the deadline.
+      const waiter = (async () => {
+        while (!this.stopped && this.now() < deadline) {
+          try {
+            const result = await waitAgentTurn(run, requestId, { timeoutSeconds: WAIT_CHUNK_SECONDS });
+            if (result.status !== "timed_out") {
+              waitOutcome = result;
+              return;
+            }
+          } catch (error) {
+            waitOutcome = { status: "unproven", reason: errorMessage(error) };
+            return;
+          }
+          // A wait that returns instantly (queued, or a fast CLI) must not
+          // busy-spin the microtask queue: breathe between chunks.
+          await this.sleep(this.options.pollMs);
+        }
+        waitOutcome ??= { status: "timed_out", reason: "turn deadline reached" };
+      })();
+
+      while (!this.stopped) {
+        if (!this.cardRunning()) {
+          this.stopped = true; // let the waiter stand down too
+          return; // stop button / external final wins
+        }
+        await this.pollOnce();
+        if (waitOutcome || this.now() >= deadline) break;
+        await this.sleep(this.options.pollMs);
+      }
+      await waiter;
+      if (this.stopped || !this.cardRunning()) {
+        this.stopped = true;
+        return;
+      }
+
+      // One last read so the final assistant text is in before the card freezes.
+      await this.pollOnce();
+      const { status, reason } = this.decideEnd(waitOutcome);
+      await this.finish(status, reason);
+    } finally {
+      this.options.cards.releaseMirror(cardId);
+    }
+  }
+
+  /** One read + diff + render pass. Public so tests can drive it directly. */
+  async pollOnce(): Promise<void> {
+    let read;
+    try {
+      read = await readAgentSession(this.options.run, this.options.sessionId, { limit: MAX_READ_LIMIT });
+    } catch (error) {
+      this.log("bridge.session_read_failed", { error: errorMessage(error) });
+      return;
+    }
+    const diff = diffSessionEntries(this.lastRead, read.entries);
+    this.lastRead = read.entries;
+    this.lastState = read.state;
+
+    if (diff.realigned) {
+      this.log("bridge.session_realigned", { entries: read.entries.length });
+      this.turnEntries = [...diff.fresh];
+    } else {
+      if (diff.replaceTail.length > 0) {
+        this.turnEntries.splice(-diff.replaceTail.length, diff.replaceTail.length, ...diff.replaceTail);
+      }
+      this.turnEntries.push(...diff.fresh);
+    }
+    while (this.turnEntries.length > MAX_TURN_ENTRIES) this.turnEntries.shift();
+    await this.pushRender();
+  }
+
+  private async pushRender(): Promise<void> {
+    const { steps, texts } = this.renderParts();
+    if (steps.length === 0 && texts.length === 0) return;
+    const body = renderMirrorBody({ steps, texts, maxSteps: this.options.maxSteps });
+    try {
+      await this.options.cards.update(this.options.cardId, body, "mirror");
+    } catch (error) {
+      this.log("bridge.session_update_failed", { error: errorMessage(error) });
+    }
+  }
+
+  /** Tool steps + assistant text from THIS turn's entries (user echoes skipped). */
+  private renderParts(): { steps: MirrorStep[]; texts: string[] } {
+    const steps: MirrorStep[] = [];
+    const texts: string[] = [];
+    for (const entry of this.turnEntries) {
+      if (entry.kind === "tool") {
+        steps.push({ name: entry.name ?? "?", hint: entry.state === "running" ? "运行中" : "" });
+      } else if (entry.kind === "message" && entry.role === "assistant" && entry.text?.trim()) {
+        texts.push(entry.text);
+      } else if (entry.kind === "error" && entry.text?.trim()) {
+        texts.push(`❌ ${entry.text}`);
+      } else if (entry.kind === "other" && entry.pending) {
+        steps.push({ name: entry.rawKind ?? "question", hint: (entry.text ?? "").replace(/\s+/g, " ").slice(0, 80) });
+      }
+    }
+    return { steps, texts };
+  }
+
+  private decideEnd(wait: AgentWaitResult | undefined): { status: CardFinalStatus; reason?: string } {
+    if (!wait) return { status: "failed", reason: "the turn ended without a wait result" };
+    switch (wait.status) {
+      case "done":
+        return wait.outcome === "success"
+          ? { status: "done" }
+          : { status: "failed", reason: `the turn ended with outcome=${wait.outcome ?? "unknown"}` };
+      case "timed_out": {
+        // The deadline hit while the turn still ran: trust a finished read
+        // state with text, otherwise report the timeout honestly.
+        const { texts } = this.renderParts();
+        if (this.lastState === "done" && texts.length > 0) return { status: "done" };
+        return { status: "failed", reason: `等待超时（${Math.round(this.options.turnTimeoutMs / 60_000)} 分钟），会话可能仍在运行` };
+      }
+      case "refused":
+        return { status: "failed", reason: `会话拒绝了这条消息：${wait.message ?? wait.reason ?? "refused"}` };
+      case "fenced":
+        return { status: "failed", reason: "会话的对话已被替换（fenced），请用 /chats 重新接入" };
+      default:
+        return { status: "failed", reason: `无法确认回合结束（${wait.status}${wait.reason ? `: ${wait.reason}` : ""}）` };
+    }
+  }
+
+  private async finish(status: CardFinalStatus, reason?: string): Promise<void> {
+    if (!this.cardRunning()) return;
+    const { texts } = this.renderParts();
+    const answer = texts.join("\n\n");
+    let text: string;
+    if (status === "failed") {
+      text = `**会话回合失败**：${reason ?? "unknown error"}${answer ? `\n\n---\n\n${answer}` : ""}`;
+    } else {
+      text = answer || "（会话已结束，没有文本回答）";
+    }
+    try {
+      await this.options.cards.final(this.options.cardId, text, status);
+    } catch (error) {
+      this.log("bridge.session_final_failed", { status, error: errorMessage(error) });
+      return;
+    }
+    this.log("bridge.session_turn_final", { status, textChars: text.length, entries: this.turnEntries.length, ...(reason ? { reason } : {}) });
+    if (status === "done" || status === "failed") this.options.onFinal?.(status);
+  }
+
+  private cardRunning(): boolean {
+    try {
+      return this.options.cards.get(this.options.cardId).status === "running";
+    } catch {
+      return false; // card evicted/unknown: nothing left to stream into
+    }
+  }
+
+  private log(event: string, data: Record<string, unknown> = {}): void {
+    this.options.log(event, {
+      cardId: this.options.cardId,
+      messageId: this.options.messageId,
+      sessionId: this.options.sessionId,
+      ...data,
+    });
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

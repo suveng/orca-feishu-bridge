@@ -359,9 +359,10 @@ test("the panel syncs once per process, so a reconnect does not hammer the API",
 });
 
 test("the registered command names match the specs the handler answers", () => {
-  // /sched and /model are answered by sched-panel.ts, /new by new-chat.ts, the
-  // other two here; the panel advertises exactly the set the bridge recognises.
-  assert.deepEqual(SLASH_COMMANDS.map((spec) => spec.command).sort(), ["help", "model", "new", "sched", "status"]);
+  // /sched and /model are answered by sched-panel.ts, /new by new-chat.ts,
+  // /chats and /where by chats-panel.ts, the other two here; the panel
+  // advertises exactly the set the bridge recognises.
+  assert.deepEqual(SLASH_COMMANDS.map((spec) => spec.command).sort(), ["chats", "help", "model", "new", "sched", "status", "where"]);
   for (const spec of SLASH_COMMANDS) {
     assert.match(spec.command, /^[a-z][a-z0-9_-]{0,31}$/);
     assert.ok(spec.zh && spec.en);
