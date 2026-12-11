@@ -55,9 +55,10 @@ export type BridgeConfig = {
    */
   mentionAutomationId?: string;
   /**
-   * ORCA_BOT_NAME: the Orca bot the bridge runs as. `/new` creates the fresh
-   * conversation with `orchestration send --to bot:<name> --chat new` and reads
-   * its id from `bot chats --bot <name>`. Default "gh".
+   * ORCA_BOT_NAME: the Orca bot the bridge runs as. The `/new` rotate text
+   * names it so the automation RUN creates the fresh conversation with
+   * `orchestration send --to bot:<name> --chat new` (the bridge itself has no
+   * Orca caller identity and never spawns that command). Default "gh".
    */
   botName: string;
   /** `orca` binary (ORCA_CLI) — the PATH of a GUI-launched bridge is short. */
@@ -133,8 +134,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     );
   }
 
-  // A malformed bot name would make /new mail a bot that does not exist; an
-  // unset one means the default, not an error.
+  // A malformed bot name would make the /new rotate text name a bot that does
+  // not exist; an unset one means the default, not an error.
   const rawBotName = env.ORCA_BOT_NAME?.trim();
   if (rawBotName && !isValidBotName(rawBotName)) {
     throw new Error(`ORCA_BOT_NAME must be an Orca bot name (letters/digits/._-), got "${env.ORCA_BOT_NAME}"`);

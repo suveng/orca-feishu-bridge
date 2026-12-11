@@ -31,4 +31,11 @@ export type MentionPayload = {
   quote?: string;
   /** Downloaded attachments, current message first, then the quoted message's. */
   attachments?: BridgeAttachment[];
+  /**
+   * Only on the synthetic `/new` payload: the owner asked for a new
+   * conversation. The run executes the prompt's rotate branch (README §4)
+   * instead of answering `text` as a question; `text` carries the rotate
+   * instructions plus ORCA_BOT_NAME / ORCA_MENTION_AUTOMATION_ID.
+   */
+  rotate?: true;
 };

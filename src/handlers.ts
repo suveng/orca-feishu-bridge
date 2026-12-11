@@ -4,8 +4,9 @@
  * Two dispatch chains, both ordered by specificity, and both worth testing on
  * their own because getting the order wrong is silent:
  *
- *   text   `/sched`, `/model` (Orca automations) → `/new` (rotate the shared
- *          conversation) → `/help`, `/status` (bridge)
+ *   text   `/sched`, `/model` (Orca automations) → `/new` (forward rotate=true
+ *          to the automation; the run rotates the shared conversation)
+ *          → `/help`, `/status` (bridge)
  *          → anything else continues to Orca as ordinary text
  *   card   `/sched` + `/model` buttons (repaint, plus a text refusal for a
  *          non-owner) → the reply card's stop button → ignored
@@ -13,6 +14,7 @@
  * `index.ts` keeps the wiring (config, clients, log) and this file keeps the
  * order, so a test can drive it with fakes instead of a Feishu app.
  */
+import type { MentionPayload } from "./payload.ts";
 import type { SchedOutcome } from "./sched-panel.ts";
 import type { SlashEvent } from "./slash-commands.ts";
 
@@ -20,6 +22,8 @@ import type { SlashEvent } from "./slash-commands.ts";
 export type HandlerActions = {
   replyText: (messageId: string, text: string) => Promise<string | undefined>;
   replyCard: (messageId: string, card: object) => Promise<string | undefined>;
+  /** The normal mention forwarding path; only `/new` uses it (rotate payload). */
+  forwardMention?: (payload: MentionPayload) => Promise<void>;
 };
 
 export type CardActionInput = {
@@ -37,8 +41,8 @@ export type BridgeHandlerDeps = {
   };
   /** `/help` + `/status` (bridge-internal only). */
   slash: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
-  /** `/new` (rotates the @mention automation's chat; owner-gated). Optional
-   *  so a caller that only wires the other panels still type-checks. */
+  /** `/new` (forwards rotate=true to the @mention automation; owner-gated).
+   *  Optional so a caller that only wires the other panels still type-checks. */
   newChat?: {
     handleCommand: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
   };

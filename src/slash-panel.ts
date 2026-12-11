@@ -11,6 +11,7 @@
  * "ephemeral" here means "purely informational", and it is safe to delete.
  */
 import { createMarkdownCard } from "./markdown.ts";
+import type { MentionPayload } from "./payload.ts";
 import type { BridgeHealth } from "./server.ts";
 import type { GroupPolicy } from "./group-policy.ts";
 import type { SlashEvent } from "./slash-commands.ts";
@@ -19,6 +20,13 @@ import type { SlashEvent } from "./slash-commands.ts";
 export type SlashActions = {
   replyText: (messageId: string, text: string) => Promise<string | undefined>;
   replyCard: (messageId: string, card: object) => Promise<string | undefined>;
+  /**
+   * Forward a mention payload through the normal mention path (emoji ack +
+   * pre-created streaming card + webhook). Only `/new` uses it, for the
+   * synthetic rotate payload; the bridge binds it to the same onMention
+   * callback a real @mention goes through.
+   */
+  forwardMention?: (payload: MentionPayload) => Promise<void>;
 };
 
 export type SlashPanelDeps = {

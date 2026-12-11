@@ -9,8 +9,8 @@ message), and `/help` + `/status` are registered in the Feishu slash panel (§3.
 Scheduled tasks are **Orca automations**: `/sched` lists the ones named
 `Feishu sched:` and pauses / deletes / retargets them through the `orca` CLI
 (§3.3), and `/model` switches the @mention automation's model or reasoning
-effort (§3.4). `/new` rotates the shared conversation the @mention automation
-reuses (§3.4). All writes are owner-gated. One app id may hold only one long
+effort (§3.4). `/new` asks the automation run to rotate the shared conversation
+it reuses (§3.4). All writes are owner-gated. One app id may hold only one long
 connection per machine, enforced by a connection lock (§6.1), and a macOS
 LaunchAgent can start the bridge at login (§6.2). Every gap against
 pi-feishu-bridge is listed by name in §3.5 and §6.3.
@@ -88,7 +88,7 @@ fills what is missing. Flags for the non-interactive cases:
 | `--reply-trigger <on\|off>` | replying to a bot message continues without @ |
 | `--owner-open-id <ou_…>` | the only user allowed to use the mutating `/sched` and `/model` buttons (§3.3); `""` clears it |
 | `--mention-automation-id <uuid>` | the `Feishu: answer @mention` automation the `/model` card edits (§3.4) |
-| `--bot-name <name>` | the Orca bot the bridge runs as (default `gh`); `/new` creates the fresh conversation as this bot (§3.4) |
+| `--bot-name <name>` | the Orca bot the bridge runs as (default `gh`); `/new`'s rotate text names this bot so the run creates the fresh conversation as it (§3.4) |
 | `--react-emoji <s>` | instant ack reaction on a mention (default `Get`); `""` disables reactions (§3) |
 | `--rescan` | create another app even though `.env` already has credentials |
 | `-h`, `--help` | usage |
@@ -153,8 +153,8 @@ Reference only — setup maintains this file:
 | `BRIDGE_STATE_FILE` | **Optional.** Where the outbound message ids are remembered for `REPLY_TRIGGER`; defaults to `.bridge-state.json` next to `.env` |
 | `BRIDGE_INBOX_DIR` | **Optional.** Where attachments are downloaded: `<dir>/<message_id>/<name>`. Defaults to `<repo>/inbox` (gitignored) |
 | `OWNER_OPEN_ID` | **Optional but needed for writes.** The only Feishu user (`ou_…`) allowed to press the mutating `/sched` and `/model` buttons and to use `/new`. Unset = nobody can mutate; listing stays open. See §3.3 |
-| `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits and `/new` rotates. Without it `/model` is read-only and `/new` refuses. See §3.4 |
-| `ORCA_BOT_NAME` | **Optional.** The Orca bot the bridge runs as (default `gh`); `/new` creates the fresh conversation with `orchestration send --to bot:<name> --chat new`. `npm run setup -- --bot-name <name>` |
+| `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits and `/new`'s rotate text names (the run repoints it). Without it `/model` is read-only and `/new` refuses. See §3.4 |
+| `ORCA_BOT_NAME` | **Optional.** The Orca bot the bridge runs as (default `gh`); `/new`'s rotate text names it and the automation run creates the fresh conversation with `orchestration send --to bot:<name> --chat new` (the bridge never runs that itself). `npm run setup -- --bot-name <name>` |
 | `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
 | `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
 | `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory. The directory of this file is the instance dir for the connection lock and the LaunchAgent (§6) |
@@ -326,10 +326,11 @@ After the first start the bridge registers five commands in the `/` dropdown
 | `/status` | bridge health: Feishu long-connection state + reconnect count, notify chat configured (and which), inbox path, group policy / keywords / reply-trigger |
 | `/sched` | 定时任务 card: the automations named `Feishu sched:`, with pause/resume, delete and 改通知到这里 (§3.3) |
 | `/model` | 回答模型 / 思考强度 card: a fixed preset list that rewrites the @mention automation (§3.4) |
-| `/new` | 开新会话: rotates the chat the @mention automation reuses, previous context is dropped (§3.4, owner only) |
+| `/new` | 开新会话: forwards rotate=true to the @mention automation; the run rotates the chat it reuses, previous context is dropped (§3.4, owner only) |
 
-`/sched`, `/model` and `/new` shell out to the `orca` CLI; `/help` and `/status`
-are answered entirely inside the bridge and never reach Orca. `/status` reads the
+`/sched` and `/model` shell out to the `orca` CLI; `/new` forwards a synthetic
+rotate mention to the automation (the run does the CLI work); `/help` and
+`/status` are answered entirely inside the bridge and never reach Orca. `/status` reads the
 same snapshot `GET /health` serves, so the two cannot disagree.
 
 - The panel is discovery only: Feishu inserts the command text into the input
@@ -456,28 +457,44 @@ MODEL_PRESETS="低思考|effort=low,高思考|effort=high,Opus|model=claude-opus
 #### 新会话：`/new`（轮换 @mention 的共享会话）
 
 @mention 自动化以 `--runs-in chat:<id>` 复用**同一个** Orca 会话：每条飞书消息
-都续在同一个上下文里，越聊越长。`/new` 是从飞书侧重新开始的办法，桥接拦下它
-（绝不转发给 Orca），按顺序走三步 CLI：
+都续在同一个上下文里，越聊越长。`/new` 是从飞书侧重新开始的办法。
+
+**桥接自己建不了 Orca 会话**：它是 LaunchAgent，没有 Orca 调用方身份（没有
+终端、没有 `ORCA_AGENT_SESSION_ID`），`orca orchestration send` 会直接拒绝
+（“Could not determine the calling terminal”），借一个终端句柄也会被当成
+“另一个调用方”挡回来。所以轮换由**自动化的 run** 执行（它有自己的 Orca
+身份），桥接只做两件事：
+
+1. 拦下 `/new`（仅 owner，绝不作为普通文本转发）；
+2. 组一条带 `rotate: true` 的合成 @mention payload，走和普通 @mention **完全
+   相同**的转发路径发给自动化——emoji 回应、桥接预建的「正在回复…」卡片、
+   webhook 转发都照常发生；payload 带着原消息的 `message_id` / `root_id`，
+   卡片就挂在 /new 这条消息下面。`text` 说明主人要求开新会话，并附上
+   `ORCA_BOT_NAME` 和 `ORCA_MENTION_AUTOMATION_ID` 的具体值。
+
+run 收到 `rotate=true` 后按 prompt 的 rotate 分支（§4）执行两步：
 
 1. `orca orchestration send --to bot:<ORCA_BOT_NAME> --chat new --type handoff
-   --subject "Feishu: 新会话 <ISO 时间戳>"` —— 建新会话（`--chat new` 的标题
-   就是 subject）。
+   --subject "Feishu: 新会话 <ISO8601>" --body "从飞书 /new 轮换出来的新会话。"`
+   —— 建新会话（`--chat new` 的标题就是 subject）。
 2. `orca bot chats --bot <ORCA_BOT_NAME> --json` —— 按刚才的 subject **精确匹配**
-   出新会话 id（不是拿“最新一条”，并发建的别的会话不会被认错）。
-3. `orca automations edit <ORCA_MENTION_AUTOMATION_ID> --runs-in chat:<新 id>` ——
+   出新会话 id（绝不拿“最新一条”，并发建的别的会话不会被认错），然后
+   `orca automations edit <ORCA_MENTION_AUTOMATION_ID> --runs-in chat:<新 id>`
    把自动化指过去，下一次 @ 起生效。
 
+- run 完成后把**新会话 id** 写进卡片；**任何一步失败**就在卡片里写明是哪一步、
+  CLI 的原话，并说明 @mention **仍走原会话**（自动化未改动）。
 - **仅 owner**（`OWNER_OPEN_ID`，和 /sched /model 的写按钮同一道门）：轮换的是
   大家共用的会话，非 owner 只会收到拒绝，什么都不会发生。
-- 成功回一句「✅ 已开新会话，之前的上下文不再带入」，日志 `bridge.new_chat`
-  带 automationId/chatId。
-- **任何一步失败**（建会话、找 id、改自动化）都停在那一步，回复里写明失败的
-  步骤和原因（日志 `bridge.new_chat_failed`），自动化**仍指向原会话**——坏的
-  `/new` 绝不会让 @mention 没人接。
-- **不删任何东西**：自动化的结果发到它运行所在的会话，会话被关/被删会让运行
-  直接失败，所以旧会话原样保留，只是不再被指向。
+- **桥接从不自己改自动化**：run 的 edit 生效之前，@mention 一直在原会话里跑，
+  坏的 `/new` 绝不会让 @mention 没人接。
+- **不删任何东西**：旧会话原样保留，只是不再被指向。
 - 需要 `ORCA_MENTION_AUTOMATION_ID`（没配就拒绝并说明）；bot 名来自
-  `ORCA_BOT_NAME`（默认 `gh`，`npm run setup -- --bot-name <name>`）。
+  `ORCA_BOT_NAME`（默认 `gh`，`npm run setup -- --bot-name <name>`）。两个值都由
+  桥接写进 rotate 文本，prompt 里不用写死。
+- 日志：转发成功 `bridge.new_chat_forwarded`，非 owner 拒绝
+  `bridge.new_chat_denied`，配置/转发失败 `bridge.new_chat_failed`；轮换步骤
+  本身的成败在 run 的卡片里。
 
 ### 3.5 和 pi-feishu-bridge 的差距（都点名）
 
@@ -519,7 +536,7 @@ set -a; . ./.env; set +a
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id" \
+  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.rotate" \
   --prompt '<see the prompt template below>'
 ```
 
@@ -548,13 +565,17 @@ Notes:
   agent the quoted text and the local file paths. `body.card_id` is the
   pre-created streaming card (§3): add it to `pick=` too, or the run never
   sees the card the bridge already posted and creates a second one.
+  `body.rotate` is `true` only on the synthetic `/new` payload (§3.4): add it
+  to `pick=` so the run sees the flag and takes the prompt's rotate branch
+  instead of answering the text as a question.
 - To rotate the secret, edit the automation's `--on` rule and `BRIDGE_SECRET`
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
   for webhook runs; the Feishu reply is the answer surface.
 - Note the automation's id (`orca automations list --json`) and give it to the
   `/model` card: `npm run setup -- --mention-automation-id <uuid>`. That is the
-  one automation `/model` edits; without it `/model` only reports.
+  one automation `/model` edits and `/new`'s rotate text names; without it
+  `/model` only reports and `/new` refuses.
 
 ### Prompt template for the automation
 
@@ -563,11 +584,36 @@ You were woken by a Feishu @mention, forwarded by the orca-feishu-bridge.
 The webhook body has chat_id, message_id, root_id, sender_name, text, and
 optionally quote (text of the message it replies to), attachments
 ([{kind: image|file|zip, path, name, bytes}], files already on this machine),
-and card_id (the streaming reply card the bridge already posted in the thread
-the moment the mention arrived).
+card_id (the streaming reply card the bridge already posted in the thread
+the moment the mention arrived), and rotate (true only on the synthetic /new
+payload).
 Read the text, the sender and the quote; the message is what you were asked, so
 do the work. For attachments, read the file at `path` (a zip stays zipped:
 `unzip -l` it first and extract only what you need).
+
+rotate 分支（/new）：如果事件带 rotate=true，这不是提问——主人要求开新会话。
+text 里还会给出 ORCA_BOT_NAME 和 ORCA_MENTION_AUTOMATION_ID，以本条事件里的值
+为准。不要把 text 当问题回答；用你自己的 Orca 身份，按顺序恰好执行下面两步，
+然后在卡片里回复（中文）：
+
+1. 建新会话（--chat new 的标题就是 subject；<ISO8601> 用当前 UTC 时间，
+   形如 2026-11-24T08:00:00.000Z）：
+
+   orca orchestration send --to bot:<ORCA_BOT_NAME> --chat new --type handoff \
+     --subject "Feishu: 新会话 <ISO8601>" --body "从飞书 /new 轮换出来的新会话。"
+
+2. 读回新会话 id：
+
+   orca bot chats --bot <ORCA_BOT_NAME> --json
+
+   找到标题与第 1 步 subject **完全相等**的会话（绝不拿“最新一条”，并发建的
+   别的会话不能被认错），然后把自动化指过去：
+
+   orca automations edit <ORCA_MENTION_AUTOMATION_ID> --runs-in chat:<新 id>
+
+完成后把新会话 id 写进卡片，例如「✅ 已开新会话：<新 id>，之前的上下文不再带入。」
+任何一步失败：在卡片里写明是哪一步失败、CLI 的原话，并说明 @mention 仍走原会话
+（自动化未改动）。不要删除任何会话，旧会话原样保留。进度与收尾卡片按下面的规则。
 
 Show progress while you work. The bridge already created the "正在回复…"
 streaming card and passed its id as card_id, so do NOT call /card/create when
@@ -1003,7 +1049,7 @@ Notes for the automation prompt:
 | A `/sched` button says `只有 suveng 能操作` | `OWNER_OPEN_ID` is unset or does not match the presser; copy `senderOpenId` from a `feishu.mention` line and `npm run setup -- --owner-open-id ou_…` |
 | `改通知到这里` says the prompt has no `FEISHU_NOTIFY_CHAT=` line | the automation was not created from the §3.3 template; add that one line and click again |
 | `/model` shows `没配 ORCA_MENTION_AUTOMATION_ID` | pass the automation's full UUID: `npm run setup -- --mention-automation-id <uuid>` |
-| `/new` answers `❌ /new 失败（…）` | the named step failed (create / discover / edit); the automation still points at the old chat, mentions keep working. Check `bridge.new_chat_failed` for the CLI's own error |
+| `/new` answers `❌ /new …` | the bridge refused: `ORCA_MENTION_AUTOMATION_ID` unset, or the forward failed (`bridge.new_chat_failed`); the automation is untouched. A failing rotation step is reported by the run in the card (rotate branch, §4) — the automation still points at the old chat, mentions keep working |
 | `bridge.sched_failed … invalid_argument` | Orca refused the flag (e.g. an effort level the agent does not support); the CLI's own sentence is what the card shows |
 | `bridge.lock_busy` then exit 2 | another bridge started from **this checkout** holds the app id: stop it (Ctrl-C, or `npm run service -- uninstall`) or give this one a different `FEISHU_APP_ID` (§6.1) |
 | `bridge.instance_foreign` then exit 2 | that `FEISHU_APP_ID` is already connected by **another checkout** (`ownerInstanceDir` in the log line): start the bridge there instead, or create a second Feishu app (§6.1) |

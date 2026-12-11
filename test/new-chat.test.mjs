@@ -1,86 +1,32 @@
 /**
- * /new: rotate the Orca conversation the @mention automation reuses.
+ * /new: the owner asks for a fresh conversation; the automation RUN rotates it.
  *
- * Nothing here touches a real Orca or Feishu: `stubOrca()` answers
- * `orchestration send`, `bot chats` and `automations edit` in memory and
- * records every argv, so the tests prove the three commands run in order,
- * that each failing step stops the rest, and that the automation is never
- * edited unless the new chat's id was found by its exact subject.
+ * The bridge cannot create an Orca chat itself (LaunchAgent, no Orca caller
+ * identity), so /new forwards a synthetic mention with rotate:true through the
+ * SAME path as a real @mention. Nothing here touches a real Orca or Feishu:
+ * the forwarder is a fake that records payloads, the CLI guard is exercised
+ * with a stub runner and a harmless /bin/echo spawn, and the prompt text is
+ * asserted against README.md / setup.ts so the live automation's instructions
+ * cannot drift from the code.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { createBridgeHandlers } from "../src/handlers.ts";
-import {
-  NEW_CHAT_BODY,
-  NEW_CHAT_OK_TEXT,
-  createNewChatPanel,
-} from "../src/new-chat.ts";
+import { buildRotateText, createNewChatPanel } from "../src/new-chat.ts";
+import { callOrca, createSpawnRunner } from "../src/orca-cli.ts";
 import { NOT_OWNER_TEXT } from "../src/sched-panel.ts";
 import { parseSlashCommand } from "../src/slash-commands.ts";
 
 const OWNER = "ou_owner";
 const OTHER = "ou_someone";
 const MENTION_ID = "892781ed-1ab0-4212-be9a-77a5306cb984";
-const NEW_CHAT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const OTHER_CHAT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-const NOW = new Date("2026-11-24T08:00:00.000Z");
-const SUBJECT = `Feishu: 新会话 ${NOW.toISOString()}`;
-
-// ---------------------------------------------------------------------------
-// A stub `orca` CLI: same JSON envelope, same argv, no real chats/automations
-// ---------------------------------------------------------------------------
-
-function envelopeOk(result) {
-  return { code: 0, stdout: JSON.stringify({ id: "stub", ok: true, result }), stderr: "" };
-}
-
-function envelopeError(message) {
-  return { code: 1, stdout: JSON.stringify({ id: "stub", ok: false, error: { code: "runtime_error", message } }), stderr: "" };
-}
-
-/**
- * `send --chat new` really appends the titled chat, `bot chats` lists them,
- * `edit` records the flags. `fail` makes one named step return a CLI error;
- * `dropCreated` simulates the id never showing up in the list.
- */
-function stubOrca({ chats = [], fail = {}, dropCreated = false } = {}) {
-  const calls = [];
-  const list = chats.map((chat) => ({ ...chat }));
-  let clock = 1_000;
-
-  const run = async (args) => {
-    calls.push(args);
-    if (args.at(-1) !== "--json") throw new Error(`stub got a call without --json: ${args.join(" ")}`);
-    const [head, sub] = args;
-    if (head === "orchestration" && sub === "send") {
-      if (fail.create) return envelopeError(fail.create);
-      const subject = args[args.indexOf("--subject") + 1];
-      if (!dropCreated) {
-        list.unshift({ id: NEW_CHAT_ID, title: subject, lastActivityAt: (clock += 10), closed: false });
-      }
-      return envelopeOk({ delivered: true });
-    }
-    if (head === "bot" && sub === "chats") {
-      if (fail.discover) return envelopeError(fail.discover);
-      return envelopeOk({ bot: args[args.indexOf("--bot") + 1], chats: list });
-    }
-    if (head === "automations" && sub === "edit") {
-      if (fail.edit) return envelopeError(fail.edit);
-      return envelopeOk({ automation: { id: args[2], name: "Feishu: answer @mention", enabled: true } });
-    }
-    return envelopeError(`stub does not understand ${args.join(" ")}`);
-  };
-
-  return {
-    run,
-    calls,
-    edits: () => calls.filter((args) => args[0] === "automations" && args[1] === "edit"),
-  };
-}
+const SRC_DIR = fileURLToPath(new URL("../src/", import.meta.url));
+const README = readFileSync(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8");
 
 function slashEvent(overrides = {}) {
   return {
@@ -94,16 +40,16 @@ function slashEvent(overrides = {}) {
   };
 }
 
-function panel(cli, overrides = {}) {
+/** A panel whose forwarder is a fake recording every payload it is handed. */
+function panel(overrides = {}, { forwardImpl } = {}) {
   const replies = [];
   const logs = [];
+  const forwarded = [];
   const instance = createNewChatPanel({
-    run: cli.run,
     ownerOpenId: OWNER,
     mentionAutomationId: MENTION_ID,
     botName: "gh",
     log: (event, data) => logs.push({ event, ...data }),
-    now: () => NOW,
     ...overrides,
   });
   const actions = {
@@ -111,178 +57,140 @@ function panel(cli, overrides = {}) {
       replies.push({ messageId, text });
       return "om_reply";
     },
+    forwardMention: forwardImpl ?? (async (payload) => {
+      forwarded.push(payload);
+    }),
   };
-  return { panel: instance, actions, replies, logs };
+  return { panel: instance, actions, replies, logs, forwarded };
 }
 
 // ---------------------------------------------------------------------------
-// Success path: three commands, in order, then one short line
+// The synthetic rotate payload: same path as a mention, original ids kept
 // ---------------------------------------------------------------------------
 
-test("/new creates the chat, finds its id by subject, and repoints the automation", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions, replies, logs } = panel(cli);
+test("/new forwards a synthetic rotate mention and answers nothing itself (the run does)", async () => {
+  const { panel: instance, actions, replies, logs, forwarded } = panel();
 
   assert.equal(await instance.handleCommand(slashEvent(), actions), true);
 
-  assert.deepEqual(cli.calls, [
-    [
-      "orchestration", "send",
-      "--to", "bot:gh",
-      "--chat", "new",
-      "--type", "handoff",
-      "--subject", SUBJECT,
-      "--body", NEW_CHAT_BODY,
-      "--json",
-    ],
-    ["bot", "chats", "--bot", "gh", "--json"],
-    ["automations", "edit", MENTION_ID, "--runs-in", `chat:${NEW_CHAT_ID}`, "--json"],
-  ], "the three commands run in exactly this order");
+  assert.equal(forwarded.length, 1, "exactly one synthetic mention is forwarded");
+  const payload = forwarded[0];
+  assert.equal(payload.rotate, true, "the run sees rotate=true and takes the rotate branch");
+  assert.equal(payload.chat_id, "oc_group");
+  assert.equal(payload.sender_open_id, OWNER);
+  assert.match(payload.text, /\/new/, "the text says the owner asked for a new conversation");
+  assert.match(payload.text, /新会话/);
+  assert.match(payload.text, /ORCA_BOT_NAME=gh/, "the configured bot rides in the text");
+  assert.match(payload.text, new RegExp(`ORCA_MENTION_AUTOMATION_ID=${MENTION_ID}`), "the automation to repoint rides in the text");
 
-  assert.deepEqual(replies, [{ messageId: "om_in", text: NEW_CHAT_OK_TEXT }]);
-  const success = logs.find((entry) => entry.event === "bridge.new_chat");
-  assert.ok(success, "bridge.new_chat is logged");
+  // No bridge success reply: the run reports the new chat id in the card.
+  assert.deepEqual(replies, []);
+  const success = logs.find((entry) => entry.event === "bridge.new_chat_forwarded");
+  assert.ok(success, "bridge.new_chat_forwarded is logged");
   assert.equal(success.automationId, MENTION_ID);
-  assert.equal(success.chatId, NEW_CHAT_ID);
-  assert.equal(success.bot, "gh");
+  assert.equal(success.messageId, "om_in");
   assert.ok(!logs.some((entry) => entry.event === "bridge.new_chat_failed"));
 });
 
-test("a concurrently created newer chat is not mistaken for ours: the subject decides", async () => {
-  const cli = stubOrca({
-    chats: [
-      // Newer than anything /new creates, but a different title.
-      { id: OTHER_CHAT_ID, title: "someone else's chat", lastActivityAt: 99_999, closed: false },
-      // An older chat with a similar-but-not-equal title must not match either.
-      { id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", title: `${SUBJECT} (old)`, lastActivityAt: 5, closed: false },
-    ],
-  });
-  const { panel: instance, actions, replies } = panel(cli);
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.deepEqual(cli.edits()[0].slice(3, 5), ["--runs-in", `chat:${NEW_CHAT_ID}`]);
-  assert.equal(replies[0].text, NEW_CHAT_OK_TEXT);
+test("the rotate payload threads under the original message: message_id and root_id ride along", async () => {
+  // In a thread: the card must hang under the /new message, root preserved.
+  const threaded = panel();
+  assert.equal(await threaded.panel.handleCommand(slashEvent({ messageId: "om_new", rootId: "om_root" }), threaded.actions), true);
+  assert.equal(threaded.forwarded[0].message_id, "om_new", "the original message id is kept so the card threads correctly");
+  assert.equal(threaded.forwarded[0].root_id, "om_root");
+
+  // Top-level message: it is its own thread root.
+  const topLevel = panel();
+  assert.equal(await topLevel.panel.handleCommand(slashEvent({ messageId: "om_top" }), topLevel.actions), true);
+  assert.equal(topLevel.forwarded[0].message_id, "om_top");
+  assert.equal(topLevel.forwarded[0].root_id, "om_top", "a top-level /new is its own root");
 });
 
-test("the bot name is config: /new mails bot:<ORCA_BOT_NAME>, not a hardcoded gh", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions } = panel(cli, { botName: "medusa" });
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls[0][cli.calls[0].indexOf("--to") + 1], "bot:medusa");
-  assert.equal(cli.calls[1][cli.calls[1].indexOf("--bot") + 1], "medusa");
+test("buildRotateText names the configured bot and automation and the rotate branch", () => {
+  const text = buildRotateText({ botName: "medusa", automationId: MENTION_ID });
+  assert.match(text, /ORCA_BOT_NAME=medusa/);
+  assert.match(text, new RegExp(`ORCA_MENTION_AUTOMATION_ID=${MENTION_ID}`));
+  assert.match(text, /rotate/, "the text points the run at the prompt's rotate branch");
+  assert.match(text, /\/new/);
+  assert.match(text, /仍走原会话/, "failure reporting keeps mentions routed");
 });
 
 // ---------------------------------------------------------------------------
 // Owner gate: same rule as the mutating /sched and /model buttons
 // ---------------------------------------------------------------------------
 
-test("a non-owner is refused and nothing is sent to orca", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions, replies, logs } = panel(cli);
+test("a non-owner is refused and nothing is forwarded", async () => {
+  const { panel: instance, actions, replies, logs, forwarded } = panel();
   assert.equal(await instance.handleCommand(slashEvent({ senderOpenId: OTHER }), actions), true);
   assert.deepEqual(replies, [{ messageId: "om_in", text: NOT_OWNER_TEXT }]);
-  assert.equal(cli.calls.length, 0, "the rotation never starts for a non-owner");
+  assert.equal(forwarded.length, 0, "the rotation never starts for a non-owner");
   assert.ok(logs.some((entry) => entry.event === "bridge.new_chat_denied" && entry.operator === OTHER));
 });
 
 test("an unset OWNER_OPEN_ID locks /new instead of opening it", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions, replies } = panel(cli, { ownerOpenId: undefined });
+  const { panel: instance, actions, replies, forwarded } = panel({ ownerOpenId: undefined });
   assert.equal(await instance.handleCommand(slashEvent(), actions), true);
   assert.deepEqual(replies, [{ messageId: "om_in", text: NOT_OWNER_TEXT }]);
-  assert.equal(cli.calls.length, 0);
+  assert.equal(forwarded.length, 0);
 });
 
 // ---------------------------------------------------------------------------
-// Each failing step reports itself and never runs the later steps
+// Fail-closed config and forward errors: mentions stay on the old chat
 // ---------------------------------------------------------------------------
 
-test("a failing chat creation stops before the list and the edit", async () => {
-  const cli = stubOrca({ fail: { create: "bot gh has no Home Chat" } });
-  const { panel: instance, actions, replies, logs } = panel(cli);
+test("without ORCA_MENTION_AUTOMATION_ID /new refuses before forwarding", async () => {
+  const { panel: instance, actions, replies, logs, forwarded } = panel({ mentionAutomationId: undefined });
   assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls.length, 1, "only the send was attempted");
-  assert.equal(cli.edits().length, 0, "the automation is untouched");
-  assert.match(replies[0].text, /创建新会话/);
-  assert.match(replies[0].text, /bot gh has no Home Chat/);
-  assert.match(replies[0].text, /仍走原会话/);
-  const failure = logs.find((entry) => entry.event === "bridge.new_chat_failed");
-  assert.equal(failure.step, "create");
-  assert.equal(failure.automationId, MENTION_ID);
-});
-
-test("a failing chat list stops before the edit", async () => {
-  const cli = stubOrca({ fail: { discover: "orca is busy" } });
-  const { panel: instance, actions, replies, logs } = panel(cli);
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls.length, 2, "send + chats, no edit");
-  assert.equal(cli.edits().length, 0);
-  assert.match(replies[0].text, /读取新会话 id/);
-  assert.match(replies[0].text, /orca is busy/);
-  assert.equal(logs.find((entry) => entry.event === "bridge.new_chat_failed").step, "discover");
-});
-
-test("a subject that never shows up in the list is a discover failure, not a wrong id", async () => {
-  const cli = stubOrca({ dropCreated: true });
-  const { panel: instance, actions, replies, logs } = panel(cli);
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls.length, 2);
-  assert.equal(cli.edits().length, 0, "no id means no edit — mentions stay routed");
-  assert.match(replies[0].text, /读取新会话 id/);
-  assert.match(replies[0].text, /找不到新会话 id/);
-  assert.equal(logs.find((entry) => entry.event === "bridge.new_chat_failed").step, "discover");
-});
-
-test("a closed chat with our subject is not picked even when it is newer", async () => {
-  // A closed chat titled exactly like the one /new creates, and newer than it:
-  // pointing the automation at a closed chat would fail every run.
-  const cli = stubOrca({
-    chats: [{ id: OTHER_CHAT_ID, title: SUBJECT, lastActivityAt: 99_999, closed: true }],
-  });
-  const { panel: instance, actions, replies } = panel(cli);
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.deepEqual(cli.edits()[0].slice(3, 5), ["--runs-in", `chat:${NEW_CHAT_ID}`]);
-  assert.equal(replies[0].text, NEW_CHAT_OK_TEXT);
-});
-
-test("a failing automation edit reports the step and the id it tried", async () => {
-  const cli = stubOrca({ fail: { edit: "Automation not found." } });
-  const { panel: instance, actions, replies, logs } = panel(cli);
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls.length, 3, "all three were attempted, in order");
-  assert.match(replies[0].text, /切换自动化到新会话/);
-  assert.match(replies[0].text, /Automation not found\./);
-  assert.match(replies[0].text, /仍走原会话/);
-  const failure = logs.find((entry) => entry.event === "bridge.new_chat_failed");
-  assert.equal(failure.step, "edit");
-  assert.equal(failure.chatId, NEW_CHAT_ID);
-  assert.ok(!logs.some((entry) => entry.event === "bridge.new_chat"));
-});
-
-test("without ORCA_MENTION_AUTOMATION_ID /new refuses before touching orca", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions, replies, logs } = panel(cli, { mentionAutomationId: undefined });
-  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
-  assert.equal(cli.calls.length, 0);
+  assert.equal(forwarded.length, 0);
   assert.match(replies[0].text, /ORCA_MENTION_AUTOMATION_ID/);
   assert.equal(logs.find((entry) => entry.event === "bridge.new_chat_failed").step, "config");
 });
 
+test("a missing forwardMention action is a config refusal, not a crash", async () => {
+  const { panel: instance, replies, logs } = panel();
+  // No forwardMention on the actions: a caller that never wired /new.
+  const actions = {
+    replyText: async (messageId, text) => {
+      replies.push({ messageId, text });
+      return "om_reply";
+    },
+  };
+  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
+  assert.match(replies[0].text, /转发/);
+  assert.match(replies[0].text, /仍走原会话/);
+  assert.equal(logs.find((entry) => entry.event === "bridge.new_chat_failed").step, "config");
+});
+
+test("a failing forward reports itself and says mentions stay on the old chat", async () => {
+  const { panel: instance, actions, replies, logs } = panel({}, {
+    forwardImpl: async () => {
+      throw new Error("webhook 502");
+    },
+  });
+  assert.equal(await instance.handleCommand(slashEvent(), actions), true);
+  assert.match(replies[0].text, /\/new 转发失败/);
+  assert.match(replies[0].text, /webhook 502/);
+  assert.match(replies[0].text, /仍走原会话/);
+  const failure = logs.find((entry) => entry.event === "bridge.new_chat_failed");
+  assert.equal(failure.step, "forward");
+  assert.equal(failure.automationId, MENTION_ID);
+  assert.ok(!logs.some((entry) => entry.event === "bridge.new_chat_forwarded"));
+});
+
 test("anything but /new falls through untouched", async () => {
-  const cli = stubOrca();
-  const { panel: instance, actions, replies } = panel(cli);
+  const { panel: instance, actions, replies, forwarded } = panel();
   assert.equal(await instance.handleCommand(slashEvent({ name: "help" }), actions), false);
   assert.equal(await instance.handleCommand(slashEvent({ name: "deploy" }), actions), false);
-  assert.equal(cli.calls.length, 0);
+  assert.equal(forwarded.length, 0);
   assert.equal(replies.length, 0);
 });
 
 // ---------------------------------------------------------------------------
-// Interception: /new is answered by the bridge, never forwarded to Orca
+// Interception: /new is answered by the bridge, never forwarded as ordinary text
 // ---------------------------------------------------------------------------
 
 test("the dispatch chain answers /new before the help/status handler sees it", async () => {
-  const cli = stubOrca();
-  const { panel: newChatPanel, actions } = panel(cli);
+  const { panel: newChatPanel, actions, forwarded } = panel();
   const slashCalls = [];
   const beforeSlash = [];
   const handlers = createBridgeHandlers({
@@ -301,21 +209,21 @@ test("the dispatch chain answers /new before the help/status handler sees it", a
   assert.equal(await handlers.onSlashCommand(slashEvent(), actions), true);
   assert.deepEqual(slashCalls, [], "/new never reaches the help/status handler");
   assert.deepEqual(beforeSlash, ["new"], "the notify-chat capture still runs first");
-  assert.equal(cli.calls.length, 3);
+  assert.equal(forwarded.length, 1, "the rotate payload went out");
+  assert.equal(forwarded[0].rotate, true);
 
   assert.equal(await handlers.onSlashCommand(slashEvent({ name: "help" }), actions), true);
   assert.deepEqual(slashCalls, ["help"]);
   assert.equal(await handlers.onSlashCommand(slashEvent({ name: "deploy" }), actions), false, "unknown commands go to Orca");
 });
 
-test("parseSlashCommand recognises /new and the WS handler never forwards it", async () => {
+test("the WS handler intercepts /new: only the rotate payload goes out, ordinary text still forwards", async () => {
   assert.deepEqual(parseSlashCommand("/new"), { name: "new", args: "" });
 
   // Same shape as slash.test.mjs's makeBridge: a FeishuBridge instance with
   // fakes, driven through handleEvent so the real dispatch path is exercised.
   const { FeishuBridge } = await import("../src/feishu.ts");
-  const cli = stubOrca();
-  const { panel: newChatPanel } = panel(cli);
+  const { panel: newChatPanel } = panel();
   const forwards = [];
   const replies = [];
   const handlers = createBridgeHandlers({
@@ -353,25 +261,101 @@ test("parseSlashCommand recognises /new and the WS handler never forwards it", a
     },
   };
 
-  await instance.handleEvent({
+  const messageEvent = (messageId, text) => ({
     event: {
       message: {
-        message_id: "om_new",
+        message_id: messageId,
         chat_id: "oc_group",
         chat_type: "group",
         message_type: "text",
-        content: JSON.stringify({ text: "/new" }),
+        content: JSON.stringify({ text }),
         mentions: [],
       },
       sender: { sender_type: "user", sender_id: { open_id: OWNER } },
     },
   });
+
+  await instance.handleEvent(messageEvent("om_new", "/new"));
   await new Promise((resolve) => setTimeout(resolve, 30));
 
-  assert.equal(forwards.length, 0, "/new is intercepted, never forwarded to Orca");
-  assert.equal(cli.calls.length, 3, "the rotation ran");
-  assert.equal(replies.length, 1, "the answer went back as a Feishu reply");
-  assert.match(JSON.stringify(replies[0]), /已开新会话/);
+  assert.equal(forwards.length, 1, "/new produced exactly one forward: the synthetic rotate mention");
+  assert.equal(forwards[0].rotate, true);
+  assert.equal(forwards[0].message_id, "om_new", "the card threads under the /new message");
+  assert.equal(forwards[0].sender_name, "Tester", "the sender name is resolved like a normal mention");
+  assert.equal(replies.length, 0, "no ordinary bridge reply: the run answers in the streaming card");
+
+  // An ordinary message in the same chat still forwards as ordinary text —
+  // /new is intercepted specifically, not everything.
+  await instance.handleEvent(messageEvent("om_hello", "hello there"));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(forwards.length, 2);
+  assert.equal(forwards[1].text, "hello there");
+  assert.ok(!forwards[1].rotate, "ordinary text carries no rotate flag");
+});
+
+// ---------------------------------------------------------------------------
+// The bridge can never spawn `orchestration send`: guard at both seams
+// ---------------------------------------------------------------------------
+
+test("callOrca refuses orchestration send before the runner is touched", async () => {
+  const run = async () => {
+    throw new Error("the runner must never be reached for orchestration send");
+  };
+  await assert.rejects(
+    () => callOrca(run, ["orchestration", "send", "--to", "bot:gh", "--chat", "new", "--type", "handoff", "--subject", "s", "--body", "b"]),
+    /must never run/,
+  );
+});
+
+test("createSpawnRunner refuses orchestration send at the spawn seam; other commands still spawn", async () => {
+  const run = createSpawnRunner("/bin/echo");
+  await assert.rejects(() => run(["orchestration", "send", "--chat", "new"]), /must never run/);
+  // A harmless allowed command proves the guard is specific, not a blanket ban.
+  const ok = await run(["automations", "list"]);
+  assert.equal(ok.code, 0);
+  assert.match(ok.stdout, /automations list/);
+});
+
+test("no bridge source constructs an orchestration send argv", () => {
+  // The only place allowed to even name the command as a string literal is the
+  // guard in orca-cli.ts; every other module would be a new spawn path.
+  const offenders = readdirSync(SRC_DIR)
+    .filter((name) => name.endsWith(".ts"))
+    .filter((name) => name !== "orca-cli.ts")
+    .filter((name) => readFileSync(join(SRC_DIR, name), "utf8").includes('"orchestration"'));
+  assert.deepEqual(offenders, [], "only orca-cli.ts's guard may reference the orchestration argv");
+
+  // /new itself must not import the CLI at all: it only forwards a payload.
+  const newChatSource = readFileSync(join(SRC_DIR, "new-chat.ts"), "utf8");
+  assert.ok(!/from "\.\/orca-cli/.test(newChatSource), "new-chat.ts never imports the CLI runner");
+});
+
+// ---------------------------------------------------------------------------
+// The prompt the run follows: README §4 and setup guidance carry the rotate branch
+// ---------------------------------------------------------------------------
+
+test("README §4's prompt carries the rotate branch with the exact two commands", () => {
+  assert.match(README, /rotate=true/, "the branch triggers on the rotate flag");
+  assert.match(README, /--chat new --type handoff/, "step 1 creates the fresh chat");
+  assert.match(README, /Feishu: 新会话/, "the subject the run matches on");
+  assert.match(README, /从飞书 \/new 轮换出来的新会话。/, "the exact handoff body");
+  assert.match(README, /bot chats --bot/, "step 2 reads the id back");
+  assert.match(README, /完全相等/, "the id is matched by exact subject, never the newest");
+  assert.match(README, /automations edit/, "step 2 repoints the automation");
+  assert.match(README, /--runs-in chat:/);
+  assert.match(README, /仍走原会话/, "a failure says the old session is still in use");
+  assert.match(README, /body\.rotate/, "the --on pick list hands the flag to the run");
+});
+
+test("setup's automation guidance prints the rotate branch and body.rotate", async () => {
+  const { printAutomationCommand } = await import("../src/setup.ts");
+  const lines = [];
+  printAutomationCommand((line) => lines.push(line));
+  const text = lines.join("\n");
+  assert.match(text, /body\.rotate/, "the printed --on pick list includes the rotate flag");
+  assert.match(text, /rotate=true/, "the guidance names the rotate trigger");
+  assert.match(text, /README §4/, "the guidance points at the prompt template");
+  assert.match(text, /never runs `orchestration send`/, "the guidance says the bridge never spawns it");
 });
 
 // ---------------------------------------------------------------------------

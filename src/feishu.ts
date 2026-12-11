@@ -435,6 +435,15 @@ export class FeishuBridge {
       const actions: SlashActions = {
         replyText: (messageId, body) => this.replyText(messageId, body),
         replyCard: (messageId, card) => this.replyCard(messageId, card),
+        // /new's synthetic rotate payload goes through the SAME onMention
+        // path as a real @mention: emoji ack, bridge-created streaming card
+        // and webhook forward all happen in index.ts's onMention. The sender
+        // name is resolved here (cached, best effort) exactly like the normal
+        // path does before building its payload.
+        forwardMention: async (payload) => {
+          const senderName = await this.resolveSenderName(payload.sender_open_id);
+          await this.options.onMention({ ...payload, sender_name: senderName }, { messageId: payload.message_id });
+        },
       };
       const handled = await this.options.onSlashCommand(event, actions).catch((error) => {
         this.options.log("feishu.slash_failed", { command: slash.name, error: errorMessage(error) });

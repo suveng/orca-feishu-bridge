@@ -53,6 +53,7 @@ export class OrcaCliError extends Error {
 /** Spawn `bin` (default `orca`, from ORCA_CLI) and collect its output. */
 export function createSpawnRunner(bin = "orca", env: NodeJS.ProcessEnv = process.env): OrcaRunner {
   return async (args, options = {}) => {
+    assertNotOrchestrationSend(args);
     const timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
     return await new Promise<OrcaRunResult>((resolve, reject) => {
       let child: ReturnType<typeof spawn>;
@@ -123,8 +124,26 @@ export function parseEnvelope<T = unknown>(stdout: string, args: string[] = []):
   }
 }
 
+/**
+ * The bridge must NEVER run `orca orchestration send`: it is a LaunchAgent
+ * with no Orca caller identity (no terminal, no ORCA_AGENT_SESSION_ID), so
+ * the CLI refuses it ("Could not determine the calling terminal"), and a
+ * borrowed terminal handle is fenced as a different caller. Creating chats is
+ * the automation run's job (the /new rotate branch, README §4). Enforced here
+ * at the spawn seam AND in callOrca, so no code path can reach it.
+ */
+function assertNotOrchestrationSend(args: string[]): void {
+  if (args[0] === "orchestration" && args[1] === "send") {
+    throw new OrcaCliError(
+      "the bridge must never run `orca orchestration send` (it has no Orca caller identity); the /new rotation is executed by the automation run, see README §4 rotate branch",
+      { args },
+    );
+  }
+}
+
 /** Run one command and return `result`, or throw OrcaCliError with the CLI's message. */
 export async function callOrca<T = unknown>(run: OrcaRunner, args: string[], options: { timeoutMs?: number } = {}): Promise<T> {
+  assertNotOrchestrationSend(args);
   const fullArgs = [...args, "--json"];
   const result = await run(fullArgs, options);
   let envelope: OrcaEnvelope<T>;

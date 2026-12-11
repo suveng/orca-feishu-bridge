@@ -586,6 +586,29 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   };
 }
 
+/**
+ * The automation guidance printed right before the URL prompt. Exported so a
+ * test can assert it carries the rotate branch (the /new rotation is executed
+ * by the run, never by the bridge) without driving the interactive setup.
+ */
+export function printAutomationCommand(log: (line: string) => void = console.log): void {
+  log("");
+  log("Orca automation (run this in the same shell — it reads the secret from .env,");
+  log("so the secret is never printed or pasted):");
+  log("  set -a; . ./.env; set +a");
+  log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
+  log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.rotate" \\');
+  log("    --prompt '<paste the prompt from README §4>'");
+  log("The prompt must use body.card_id: the bridge already posted the 正在回复… card when");
+  log("the mention arrived, so the run streams into that id with /card/update and /card/final");
+  log("instead of calling /card/create. If card_id is absent or /card/update answers 404");
+  log("(unknown card_id), fall back to /card/create (and to /reply if that fails too).");
+  log("The prompt must also include the rotate branch (README §4): /new forwards a synthetic");
+  log("mention with rotate=true, and the RUN creates the fresh chat and repoints the automation");
+  log("(the bridge has no Orca caller identity and never runs `orchestration send` itself).");
+  log("Then click Copy URL on the new automation card and paste it here.");
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -620,21 +643,6 @@ async function main(): Promise<void> {
     } catch {
       return undefined;
     }
-  };
-
-  const printAutomationCommand = (): void => {
-    console.log("");
-    console.log("Orca automation (run this in the same shell — it reads the secret from .env,");
-    console.log("so the secret is never printed or pasted):");
-    console.log("  set -a; . ./.env; set +a");
-    console.log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
-    console.log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id" \\');
-    console.log("    --prompt '<paste the prompt from README §4>'");
-    console.log("The prompt must use body.card_id: the bridge already posted the 正在回复… card when");
-    console.log("the mention arrived, so the run streams into that id with /card/update and /card/final");
-    console.log("instead of calling /card/create. If card_id is absent or /card/update answers 404");
-    console.log("(unknown card_id), fall back to /card/create (and to /reply if that fails too).");
-    console.log("Then click Copy URL on the new automation card and paste it here.");
   };
 
   let result: SetupResult;
@@ -687,7 +695,8 @@ async function main(): Promise<void> {
   } else {
     console.log("  /model needs ORCA_MENTION_AUTOMATION_ID: npm run setup -- --mention-automation-id <uuid>");
   }
-  console.log(`/new rotates that automation's conversation as bot ${result.botName} (ORCA_BOT_NAME).`);
+  console.log(`/new forwards rotate=true to that automation; the run rotates its conversation as bot ${result.botName} (ORCA_BOT_NAME).`);
+  console.log("The automation prompt needs the rotate branch from README §4 (the bridge itself never runs `orchestration send`).");
   console.log(
     result.reactEmoji
       ? `Emoji ack: ${result.reactEmoji} on every mention, settled to DONE/CRY when the run ends.`
