@@ -160,6 +160,12 @@ export type CardServiceOptions = {
   maxCards?: number;
 };
 
+/**
+ * The answer every shutdown-interrupted card carries: the real cause, not a
+ * fake turn end. The partial content stays in the Orca session it names.
+ */
+export const SHUTDOWN_INTERRUPT_ANSWER = "桥正在重启，这一轮被中断；内容仍在这条 Orca 会话里。";
+
 export class CardNotFoundError extends Error {
   constructor(cardId: string) {
     super(`unknown card_id: ${cardId} (only cards created by this process can be updated)`);
@@ -181,6 +187,12 @@ export class CardService {
    * card (real steps/elapsed/answer), not a bare text repaint.
    */
   private readonly turnContexts = new Map<string, () => Omit<FinalCardInput, "status">>();
+  /**
+   * Shutdown snapshot (captureShutdownCards): the cards a live turn owned when
+   * SIGTERM/SIGINT arrived, with their context providers captured BEFORE the
+   * owners are stopped (RunMirror.stop() releases ownership immediately).
+   */
+  private shutdownCards: Array<{ cardId: string; context?: () => Omit<FinalCardInput, "status"> }> | undefined;
 
   constructor(options: CardServiceOptions) {
     this.api = options.api;
@@ -427,6 +439,66 @@ export class CardService {
     return this.mirrorOwned.has(cardId);
   }
 
+  /**
+   * Shutdown phase 1: snapshot every card a live turn still owns — a session
+   * turn / run mirror with a registered context, or a card still holding bare
+   * mirror ownership. Must run BEFORE the owners are stopped: stop() releases
+   * mirror ownership, which empties the registry this reads. Released or
+   * already-finalized cards are never captured. Returns the count (0 = the
+   * common case, shutdown stays as fast as today).
+   */
+  captureShutdownCards(): number {
+    const ids = new Set([...this.turnContexts.keys(), ...this.mirrorOwned]);
+    this.shutdownCards = [];
+    for (const cardId of ids) {
+      if (this.cards.get(cardId)?.status !== "running") continue;
+      const context = this.turnContexts.get(cardId);
+      this.shutdownCards.push({ cardId, ...(context ? { context } : {}) });
+    }
+    return this.shutdownCards.length;
+  }
+
+  /**
+   * Shutdown phase 2 (after the state flush, BEFORE exit): repaint each
+   * captured card through the SAME style-A final a normal turn end uses, as
+   * stopped (grey header) with the interruption answer. The turn's real steps
+   * /elapsed/bot/session come from its captured context, so the panel is not
+   * empty when it has steps. Bounded: a per-card timeout inside a total budget
+   * (~2.5s), every card individually guarded — one failure never blocks the
+   * others or the exit. A card finished/released since the snapshot is skipped.
+   */
+  async finalizeShutdownCards(options: { perCardTimeoutMs?: number; totalBudgetMs?: number } = {}): Promise<void> {
+    const pending = this.shutdownCards ?? [];
+    this.shutdownCards = undefined;
+    if (pending.length === 0) return;
+    const perCardTimeoutMs = options.perCardTimeoutMs ?? 1_500;
+    const deadline = Date.now() + (options.totalBudgetMs ?? 2_500);
+    await Promise.all(
+      pending.map(async ({ cardId, context }) => {
+        // A normal end won the race between snapshot and repaint: never
+        // rewrite a card that is no longer a live streaming surface.
+        if (this.cards.get(cardId)?.status !== "running") return;
+        try {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) throw new Error("shutdown time budget exhausted");
+          let base: Omit<FinalCardInput, "status"> = {};
+          if (context) {
+            try {
+              base = context();
+            } catch {
+              // A broken live view must not cost the card its interruption notice.
+            }
+          }
+          const input: FinalCardInput = { ...base, status: "stopped", answer: SHUTDOWN_INTERRUPT_ANSWER };
+          await withTimeout(this.finalStructured(cardId, input), Math.min(perCardTimeoutMs, remainingMs));
+          this.log("bridge.shutdown_card_finalized", { cardId });
+        } catch (error) {
+          this.log("bridge.shutdown_card_failed", { cardId, error: errorMessage(error) });
+        }
+      }),
+    );
+  }
+
   get(cardId: string): CardState {
     const state = this.cards.get(cardId);
     if (!state) throw new CardNotFoundError(cardId);
@@ -460,4 +532,21 @@ export class CardService {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Reject after `ms` so one hung CardKit call cannot hold the shutdown open. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }

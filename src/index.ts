@@ -486,12 +486,20 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     log("bridge.stopping", { signal });
+    // Snapshot the live turn cards BEFORE stopping the owners: RunMirror.stop()
+    // releases mirror ownership, which would empty the registry the finalizer
+    // reads. Cheap and synchronous; with no active card this is a no-op.
+    cardService.captureShutdownCards();
     for (const mirror of mirrors) mirror.stop();
     for (const backstop of backstops) backstop.stop();
     router?.stopAll();
     await server.close();
     await feishu.stop();
     sentMessages.dispose();
+    // After the state flush, before exit: repaint every card the process still
+    // owned mid-stream as interrupted (bounded ~2.5s, per-card guarded), so a
+    // restart never leaves a card stuck at 正在回复… forever.
+    await cardService.finalizeShutdownCards();
     releaseLock();
     process.exit(0);
   };

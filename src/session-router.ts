@@ -191,7 +191,7 @@ export function createSessionRouter(deps: SessionRouterDeps) {
       await enqueue(binding.sessionId, () => runTurn(payload, binding.sessionId, key, binding.title));
     },
 
-    /** Bridge shutdown: stop polling; the cards are left as they are. */
+    /** Bridge shutdown: stop polling; CardService.finalizeShutdownCards repaints the live cards. */
     stopAll(): void {
       for (const stream of streams) stream.stop();
     },
