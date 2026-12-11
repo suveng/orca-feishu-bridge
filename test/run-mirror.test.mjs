@@ -39,6 +39,7 @@ import {
   createOrcaChatTitleLookup,
   DEFAULT_MIRROR_STALE_MS,
   renderMirrorBody,
+  readContextUsage,
   resolveMirrorTarget,
   RunMirror,
   sessionInfoName,
@@ -1511,7 +1512,198 @@ test("mirrored final: header/footer carry the real elapsed, the session file's m
   assert.equal(card.header.title.content, "gh · 完成 · 12.4s · 1 步");
   const footer = card.body.elements.at(-1);
   assert.equal(footer.text_size, "notation");
-  assert.match(footer.content, /<font color='grey'>用时 12\.4s · 模型 qwen-4-max · 会话 Feishu: answer @mention run 4<\/font>/);
+  // No usage entry in the file → no 上下文 item (no placeholder), one log line.
+  assert.match(footer.content, /<font color='grey'>用时 12\.4s · Feishu: answer @mention run 4 · qwen-4-max<\/font>/);
+  const unavailable = r.logs.filter((l) => l.event === "bridge.context_usage_unavailable");
+  assert.equal(unavailable.length, 1);
+  assert.match(unavailable[0].reason, /no usage entry/);
+});
+
+test("mirrored final: the footer carries 上下文 from the attached file's last usage", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content:
+          sessionHead(RUN.title) +
+          line({ type: "model_change", timestamp: iso(T0 + 1600), provider: "devpilot", modelId: "deepseek-v4-1-flash" }) +
+          line({
+            type: "message",
+            timestamp: iso(T0 + 3000),
+            message: {
+              role: "assistant",
+              model: "deepseek-v4-1-flash",
+              usage: { input: 938, output: 938, cacheRead: 251_724, cacheWrite: 0, totalTokens: 253_600 },
+              content: [toolCall("bash", { command: "ls" }), textBlock("ANSWER")],
+            },
+          }),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files, mirrorOptions: { botName: "gh" } });
+  await r.mirror.tick();
+  r.advance(12_400);
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const footer = r.finalCards().at(-1).body.elements.at(-1);
+  assert.match(footer.content, /<font color='grey'>用时 12\.4s · 上下文 253\.6k · Feishu: answer @mention run 4 · deepseek-v4-1-flash<\/font>/);
+  assert.equal(r.logs.filter((l) => l.event === "bridge.context_usage_unavailable").length, 0);
+});
+
+test("mirrored final: usage older than the forward → no 上下文 item, one log line", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content:
+          sessionHead(RUN.title) +
+          line({
+            type: "message",
+            timestamp: iso(T0 - 60_000), // a previous run's usage, resumed history
+            message: { role: "assistant", model: "m", usage: { totalTokens: 999_000 }, content: [textBlock("OLD")] },
+          }) +
+          assistant([textBlock("ANSWER")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.advance(5000);
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const footer = r.finalCards().at(-1).body.elements.at(-1);
+  assert.doesNotMatch(footer.content, /上下文/);
+  const unavailable = r.logs.filter((l) => l.event === "bridge.context_usage_unavailable");
+  assert.equal(unavailable.length, 1);
+  assert.match(unavailable[0].reason, /older than the turn/);
+});
+
+// ---------------------------------------------------------------------------
+// readContextUsage: the shared session-file usage lookup (discovery mode)
+// ---------------------------------------------------------------------------
+
+const usageEntry = (ts, usage, model) =>
+  line({ type: "message", timestamp: iso(ts), message: { role: "assistant", ...(model ? { model } : {}), usage, content: [textBlock("x")] } });
+
+test("readContextUsage: exact title match, fresh usage, model from the last model_change", async () => {
+  const files = new Map([
+    ["unrelated.jsonl", { content: sessionHead("Other chat") + usageEntry(T0 + 9000, { totalTokens: 1 }), mtimeMs: T0 + 9000 }],
+    [
+      "home.jsonl",
+      {
+        content:
+          sessionHead("Home") +
+          line({ type: "model_change", timestamp: iso(T0 + 100), modelId: "old-model" }) +
+          usageEntry(T0 + 2000, { totalTokens: 100_000 }, "old-model") +
+          line({ type: "model_change", timestamp: iso(T0 + 2500), modelId: "deepseek-v4-1-flash" }) +
+          usageEntry(T0 + 3000, { input: 600, cacheRead: 253_000, cacheWrite: 0, totalTokens: 253_600 }, "deepseek-v4-1-flash"),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.deepEqual(result, { ok: true, tokens: 253_600, model: "deepseek-v4-1-flash" });
+});
+
+test("readContextUsage: no totalTokens → input + cacheRead + cacheWrite; no model_change → assistant model", async () => {
+  const files = new Map([
+    ["home.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3000, { input: 600, cacheRead: 253_000, cacheWrite: 0 }, "m-assistant"), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.deepEqual(result, { ok: true, tokens: 253_600, model: "m-assistant" });
+});
+
+test("readContextUsage: no matching file / no title / unreadable dir → ok:false with a reason", async () => {
+  const files = new Map([["other.jsonl", { content: sessionHead("Other"), mtimeMs: T0 }]]);
+  const absent = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(absent.ok, false);
+  assert.match(absent.reason, /no session file named/);
+  const noTitle = await readContextUsage({ sessionsDir: "/sessions", title: "  ", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(noTitle.ok, false);
+  const unreadable = await readContextUsage({
+    sessionsDir: "/sessions", title: "Home", turnStartMs: T0,
+    fs: { list: async () => { throw new Error("ENOENT"); }, read: async () => Buffer.alloc(0) },
+  });
+  assert.equal(unreadable.ok, false);
+  assert.match(unreadable.reason, /unreadable/);
+});
+
+test("readContextUsage: two files share the title → ambiguous, omitted (no guess)", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3000, { totalTokens: 1000 }), mtimeMs: T0 + 4000 }],
+    ["b.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3500, { totalTokens: 2000 }), mtimeMs: T0 + 5000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /ambiguous/);
+});
+
+test("readContextUsage: THREE same-title files, one fresh → the fresh file wins (freshness before ambiguity)", async () => {
+  // The live "Home" shape: rotated chats leave namesake files. The fresh file
+  // is NOT the newest by mtime — freshness, not recency, must pick it.
+  const files = new Map([
+    ["stale-newest.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 999_000 }), mtimeMs: T0 + 9000 }],
+    ["no-usage.jsonl", { content: sessionHead("Home") + assistant([textBlock("hi")], T0 + 2000), mtimeMs: T0 + 5000 }],
+    [
+      "live.jsonl",
+      {
+        content:
+          sessionHead("Home") +
+          line({ type: "model_change", timestamp: iso(T0 + 100), modelId: "deepseek-v4-1-flash" }) +
+          usageEntry(T0 + 3000, { totalTokens: 253_600 }, "deepseek-v4-1-flash"),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.deepEqual(result, { ok: true, tokens: 253_600, model: "deepseek-v4-1-flash" });
+});
+
+test("readContextUsage: three same-title files ALL stale → omitted with the survivor count", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 1000 }), mtimeMs: T0 + 9000 }],
+    ["b.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 120_000, { totalTokens: 2000 }), mtimeMs: T0 + 5000 }],
+    ["c.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 180_000, { totalTokens: 3000 }), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no fresh candidate among 3 same-title files/);
+  assert.match(result.reason, /older than the turn/);
+});
+
+test("readContextUsage: three same-title files, TWO fresh → still ambiguous, omitted", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 1000 }), mtimeMs: T0 + 9000 }],
+    ["b.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3000, { totalTokens: 2000 }), mtimeMs: T0 + 5000 }],
+    ["c.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3500, { totalTokens: 3000 }), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /ambiguous: 2 fresh session files/);
+});
+
+test("readContextUsage: newest usage older than the turn → ok:false (stale, not reported)", async () => {
+  const files = new Map([
+    ["home.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 500_000 }), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /older than the turn/);
+});
+
+test("readContextUsage: no usage at all / untimestamped usage → ok:false, never a guess", async () => {
+  const noUsage = new Map([["home.jsonl", { content: sessionHead("Home") + assistant([textBlock("hi")], T0 + 3000), mtimeMs: T0 + 4000 }]]);
+  const a = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(noUsage) });
+  assert.equal(a.ok, false);
+  assert.match(a.reason, /no usage entry/);
+  const noTs = new Map([
+    ["home.jsonl", { content: sessionHead("Home") + line({ type: "message", message: { role: "assistant", usage: { totalTokens: 5 }, content: [] } }), mtimeMs: T0 + 4000 }],
+  ]);
+  const b = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(noTs) });
+  assert.equal(b.ok, false);
+  assert.match(b.reason, /no timestamp/);
 });
 
 test("stop button during a mirrored run: style-A stopped card with the live steps; the mirror stands down", async () => {

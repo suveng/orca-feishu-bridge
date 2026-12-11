@@ -277,7 +277,7 @@ test("finalStructured: closes streaming, repaints style A, keeps the answer as f
   assert.equal(panel.elements[0].content, "🔧 bash: ls");
   const answer = full.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
   assert.equal(answer.content, "答案全文");
-  assert.match(full.body.elements.at(-1).content, /用时 12\.4s · 会话 Home/);
+  assert.match(full.body.elements.at(-1).content, /用时 12\.4s · Home/);
   assert.ok(!JSON.stringify(full).includes(STOP_ACTION), "final card keeps no callback");
   assert.ok(logs.some((entry) => entry.event === "card.final" && entry.status === "done"));
 
@@ -460,7 +460,7 @@ test("shutdown repaints one active turn card as stopped with the interruption te
   assert.equal(panel.elements[0].content, "🔧 bash: ls", "the turn's real steps survive");
   const answer = full.body.elements.find((e) => e.tag === "markdown" && !e.text_size);
   assert.equal(answer.content, SHUTDOWN_INTERRUPT_ANSWER);
-  assert.match(full.body.elements.at(-1).content, /用时 5\.0s · 会话 Home/);
+  assert.match(full.body.elements.at(-1).content, /用时 5\.0s · Home/);
   assert.ok(!JSON.stringify(full).includes(STOP_ACTION));
   const finalized = logs.filter((entry) => entry.event === "bridge.shutdown_card_finalized");
   assert.deepEqual(finalized.map((entry) => entry.cardId), ["card-1"]);

@@ -60,10 +60,12 @@ export type FinalCardInput = {
   answer?: string;
   /** Failure reason: short form in the header, full form kept by the caller in the answer. */
   reason?: string;
-  /** Footer: the model id, when the bridge could read it. */
+  /** Footer: the model id, when the bridge could read it (bare, no prefix). */
   model?: string;
-  /** Footer: the session/chat title, when the bridge could read it. */
+  /** Footer: the session/chat title, when the bridge could read it (bare, no prefix). */
   sessionTitle?: string;
+  /** Footer: the CURRENT context size in tokens, when the session file resolved. */
+  contextTokens?: number;
 };
 
 export type BuildCardInput = {
@@ -250,6 +252,20 @@ export function formatElapsedMs(ms: number): string {
 }
 
 /**
+ * Compact token count for the footer: <1000 → `812`, <1M → one decimal
+ * `253.6k`, else `1.2M`. A k value that rounds up to 1000.0 becomes 1.0M.
+ */
+export function formatTokenCount(tokens: number): string {
+  const n = Math.max(0, Math.round(tokens));
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) {
+    const k = (n / 1000).toFixed(1);
+    return k === "1000.0" ? "1.0M" : `${k}k`;
+  }
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+/**
  * Step lines, newest last, capped: `🔧 name: hint` per step, with the omission
  * marker counting EVERY step not rendered (cap drops and the maxSteps cap).
  * "" when nothing is rendered. Shared by the streaming frames and the final
@@ -286,12 +302,31 @@ function finalTitle(input: FinalCardInput, shownSteps: number): string {
   return parts.join(" · ");
 }
 
-/** Footer fields actually obtained; "" when there is nothing to show. */
+/**
+ * Footer titles/models are capped so one absurdly long chat title can never
+ * push the card chrome past CARD_MAX_BYTES (the answer budget assumes the
+ * chrome fits). Whitespace is collapsed: the footer stays ONE line.
+ */
+const FOOTER_FIELD_MAX_CHARS = 80;
+
+function footerField(value: string): string {
+  const line = value.trim().replace(/\s+/g, " ");
+  return line.length > FOOTER_FIELD_MAX_CHARS ? `${line.slice(0, FOOTER_FIELD_MAX_CHARS)}…` : line;
+}
+
+/**
+ * Footer fields actually obtained; "" when there is nothing to show. One line:
+ * `用时 12.4s · 上下文 253.6k · Home · deepseek-v4-1-flash` — the title and the
+ * model are bare (no prefix), every missing item is dropped, never a placeholder.
+ */
 function finalFooterText(input: FinalCardInput): string {
   const parts: string[] = [];
   if (input.elapsedMs !== undefined) parts.push(`用时 ${formatElapsedMs(input.elapsedMs)}`);
-  if (input.model?.trim()) parts.push(`模型 ${input.model.trim()}`);
-  if (input.sessionTitle?.trim()) parts.push(`会话 ${input.sessionTitle.trim().replace(/\s+/g, " ")}`);
+  if (input.contextTokens !== undefined && Number.isFinite(input.contextTokens) && input.contextTokens >= 0) {
+    parts.push(`上下文 ${formatTokenCount(input.contextTokens)}`);
+  }
+  if (input.sessionTitle?.trim()) parts.push(footerField(input.sessionTitle));
+  if (input.model?.trim()) parts.push(footerField(input.model));
   return parts.join(" · ");
 }
 
