@@ -9,8 +9,8 @@
  *   → poll orca agent read <sessionId> --limit 100 (no cursor: diffSessionEntries
  *     dedupes incrementally, only this turn's entries are rendered; when the
  *     window no longer aligns, realignAccept anchors on the sent user echo /
- *     positional history runs / the previous window — never on content-key
- *     membership, which collides across history and turn)
+ *     the previous window's turn tail / front-anchored history runs — never on
+ *     content-key membership, which collides across history and turn)
  *   → orca agent wait <request-id>                (the turn's end is authoritative)
  *   → card final done/failed + reaction settle    (like the run mirror's end)
  *
@@ -369,8 +369,19 @@ export class SessionTurnStream {
         // already slid out of the 100-entry window.
         this.turnEntries.push(...accepted);
       } else if (accepted.length > 0) {
-        // echo/history anchor: the window is authoritative for the turn tail.
-        this.turnEntries = accepted;
+        if (anchor === "history" && this.lastEchoIndex(prevWindow) >= 0) {
+          // The turn provably started and the window's post-history tail
+          // continues it: append beyond the overlap so turn text that slid out
+          // of the window (or was compacted away) is not silently truncated.
+          const cont = diffSessionEntries(this.turnEntries, accepted);
+          if (cont.replaceTail.length > 0 && cont.replaceTail.length <= this.turnEntries.length) {
+            this.turnEntries.splice(-cont.replaceTail.length, cont.replaceTail.length, ...cont.replaceTail);
+          }
+          this.turnEntries.push(...cont.fresh);
+        } else {
+          // echo/history anchor: the window is authoritative for the turn tail.
+          this.turnEntries = accepted;
+        }
       }
     } else {
       if (diff.replaceTail.length > 0) {
@@ -391,28 +402,41 @@ export class SessionTurnStream {
    *  1. echo — the LAST occurrence of the exact user message we sent: entries
    *     strictly after it are provably this turn's (history and any compaction
    *     summary precede it; the turn's own colliding tool names follow it).
-   *  2. history — no echo in the window, but a contiguous POSITIONAL run of
-   *     baseline entries is (compaction rewrote the window): the boundary is
-   *     the end of the longest such run; nothing after it = unalignable.
-   *  3. turn-tail — the echo slid out of the window but the previous poll still
-   *     had it: align the new window's prefix against the known turn tail
-   *     positionally; the continuation is the boundary.
-   *  4. burst — nothing provably old anywhere: the whole window is new since
-   *     the last poll (>100 entries), accept all.
+   *  2. turn-tail — the echo slid out of the window but the previous poll still
+   *     had it (the turn PROVABLY started): align the new window's prefix
+   *     against the known turn tail positionally; the continuation is the
+   *     boundary. Tried BEFORE any history anchor so a turn-internal colliding
+   *     tool run can never veto a healthy turn (R7/R7c).
+   *  3. history (front-anchored) — with the turn provably started, a baseline
+   *     run is history ONLY when it heads the window: a front prefix equal to a
+   *     baseline SUFFIX (history precedes the turn), optionally behind a
+   *     compaction-summary prefix. Nothing after it = unalignable. A run in the
+   *     middle/end of the window is turn content, never a boundary.
+   *  4. history (pre-turn) — no echo now AND none in the previous window: the
+   *     window is provably pre-turn, so the longest contiguous baseline run
+   *     anywhere marks the history boundary (compaction rewrote the window).
+   *  5. burst — nothing provably old: the whole window is new since the last
+   *     poll (>100 entries), accept all.
    */
   private realignAccept(next: SessionEntry[], prevWindow: SessionEntry[]): { accepted: SessionEntry[]; anchor: string } {
     const echoIdx = this.lastEchoIndex(next);
     if (echoIdx >= 0) return { accepted: next.slice(echoIdx + 1), anchor: "echo" };
 
-    const runEnd = this.longestBaselineRunEnd(next);
-    if (runEnd >= 0) return { accepted: next.slice(runEnd), anchor: "history" };
-
     const prevEcho = this.lastEchoIndex(prevWindow);
     if (prevEcho >= 0) {
+      // The turn provably started: positional turn-tail alignment FIRST.
       const tail = prevWindow.slice(prevEcho + 1);
       const k = prefixMatchLen(next, tail);
       if (k > 0) return { accepted: next.slice(k), anchor: "turn-tail" };
+      // A baseline run is history only when FRONT-anchored (a baseline suffix
+      // heading the window); a turn-internal colliding run never vetoes.
+      const frontEnd = this.frontHistoryEnd(next);
+      if (frontEnd >= 0) return { accepted: next.slice(frontEnd), anchor: "history" };
+      return { accepted: [...next], anchor: "burst" };
     }
+    // Provably pre-turn: no echo now and none in the previous window either.
+    const runEnd = this.longestBaselineRunEnd(next);
+    if (runEnd >= 0) return { accepted: next.slice(runEnd), anchor: "history" };
     return { accepted: [...next], anchor: "burst" };
   }
 
@@ -426,10 +450,49 @@ export class SessionTurnStream {
   }
 
   /**
+   * End of a FRONT-anchored history run, or -1: the longest baseline SUFFIX
+   * (≥2 entries — a lone colliding tool name proves nothing) that heads the
+   * window, optionally behind a compaction-summary prefix (leading entries
+   * whose keys match NO baseline entry). History precedes the turn, so only a
+   * front prefix can be history. The longest-run-anywhere heuristic is NOT
+   * used here: a turn-internal contiguous tool pair (bash,read) also occurs in
+   * the baseline and would fake a boundary, failing/truncating a healthy turn
+   * whose echo slid out (R7/R7c).
+   */
+  private frontHistoryEnd(next: SessionEntry[]): number {
+    const baseKeys = this.baseline.map(entryKey);
+    if (baseKeys.length < 2 || next.length < 2) return -1;
+    const baseSet = new Set(baseKeys);
+    const nextKeys = next.map(entryKey);
+    for (let len = Math.min(baseKeys.length, nextKeys.length); len >= 2; len -= 1) {
+      const suffix = baseKeys.slice(baseKeys.length - len);
+      for (let start = 0; start + len <= nextKeys.length; start += 1) {
+        // Everything before the run must be summary-like (no baseline key);
+        // otherwise the run is not front-anchored. Later starts only lengthen
+        // a non-summary prefix, so stop once one contains a baseline key.
+        let front = true;
+        for (let p = 0; p < start; p += 1) {
+          if (baseSet.has(nextKeys[p]!)) { front = false; break; }
+        }
+        if (!front) break;
+        let match = true;
+        for (let i = 0; i < len; i += 1) {
+          if (nextKeys[start + i] !== suffix[i]) { match = false; break; }
+        }
+        if (match) return start + len;
+      }
+    }
+    return -1;
+  }
+
+  /**
    * End position of the longest contiguous run in `next` that equals a
    * contiguous baseline subsequence (≥2 entries: a lone tool-name collision
-   * proves nothing). Positional, so repeated tool NAMES never fake a boundary
-   * unless the whole sequence repeats — the documented identical-content limit.
+   * proves nothing). ONLY for provably pre-turn windows (no echo now and none
+   * in the previous window): there the whole window may still be history, so a
+   * run anywhere marks the boundary. Positional, so repeated tool NAMES never
+   * fake a boundary unless the whole sequence repeats — the documented
+   * identical-content limit.
    */
   private longestBaselineRunEnd(next: SessionEntry[]): number {
     const baseKeys = this.baseline.map(entryKey);

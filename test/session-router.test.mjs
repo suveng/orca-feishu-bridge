@@ -750,3 +750,136 @@ test("R6: unalignable stands the waiter down — the failed card lands promptly,
   assert.ok(elapsed < 5_000, `failed final took ${elapsed}ms — it must not wait for the 60s deadline`);
   assert.ok(waitCalls() < 100, `waiter spun ${waitCalls()} chunks after unalignable`);
 });
+
+// ---------------------------------------------------------------------------
+// Review v3: the secondary history anchor must not veto a provably-started
+// turn. When the echo slid out of a >100 burst, a turn-internal contiguous
+// tool pair (bash,read) that also occurs in the baseline is NOT a history
+// boundary: turn-tail/burst win, and history is reserved for front-anchored
+// runs / provably pre-turn windows (R7/R7c). Adapted from the reviewer's
+// /tmp/pr2-repro-v3.mjs and /tmp/pr2-r7c.mjs (failing before, passing after).
+// ---------------------------------------------------------------------------
+
+test("R7: a healthy >100 burst whose echo slid out and whose tail is a colliding tool PAIR is not a false failure", async () => {
+  const baseline = [tool("bash"), tool("read"), ...Array.from({ length: 98 }, (_, i) => msg("assistant", `history ${i}`))];
+  // >100 since the last poll: the echo slid out and the window ENDS on the
+  // [bash,read] pair that also heads the baseline. History precedes the turn,
+  // so a run at the window end is turn content, never a boundary.
+  const turnWin = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turn text ${i}`)), tool("bash"), tool("read")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: baseline, state: "done" },
+      { entries: [...baseline, ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst", "the colliding tail pair must not fake a history boundary");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "wait said done/success; the turn is healthy");
+  assert.match(finals[0].text, /early turn/);
+  assert.match(finals[0].text, /turn text 0/);
+  assert.match(finals[0].text, /turn text 97/);
+  assert.ok(!finals[0].text.includes("history"), "no baseline replay");
+});
+
+test("R7c: a >100 burst (97 unique msgs + colliding pair + final answer) keeps ALL turn text, no silent truncation", async () => {
+  const baseline = [tool("bash"), tool("read"), ...Array.from({ length: 98 }, (_, i) => msg("assistant", `history ${i}`))];
+  const turnWin = [
+    ...Array.from({ length: 97 }, (_, i) => msg("assistant", `turn text ${i}`)),
+    tool("bash"), tool("read"), msg("assistant", "final answer"),
+  ];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: baseline, state: "done" },
+      { entries: [...baseline, ECHO, msg("assistant", "early turn")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst");
+  assert.equal(realign.accepted, 100, "the whole window is provably new; nothing is replaced away");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /early turn/, "already-rendered turn text survives");
+  assert.match(finals[0].text, /turn text 0/, "the 97 unique turn messages are not truncated");
+  assert.match(finals[0].text, /turn text 96/);
+  assert.match(finals[0].text, /final answer/);
+  assert.ok(!finals[0].text.includes("history"), "no baseline replay");
+});
+
+test("front-anchored history (echo compacted away) recovers WITHOUT truncating turn text that slid out", async () => {
+  // Compaction removes the echo and the front history, keeping a summary + a
+  // baseline SUFFIX heading the window, then the turn tail. The boundary is
+  // the end of that front run; the continuation appends beyond the overlap so
+  // EARLY (already rendered, now gone from the window) is not lost.
+  const summary = msg("assistant", "[compacted summary]");
+  const early = msg("assistant", "EARLY TURN TEXT");
+  const turn1 = msg("assistant", "turn one");
+  const turn2 = msg("assistant", "turn two");
+  const tail = [summary, ...H5.slice(2), turn1, turn2];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, early, turn1], state: "working" },
+      { entries: tail, state: "working" },
+      { entries: [...tail, msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "history", "a front prefix equal to a baseline suffix is history");
+  assert.equal(realign.accepted, 2, "only the turn tail after the front history run");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /EARLY TURN TEXT/, "slid-out turn text is not silently truncated");
+  assert.match(finals[0].text, /turn one/);
+  assert.match(finals[0].text, /turn two/);
+  assert.match(finals[0].text, /fresh answer/);
+  for (const entry of [...events.filter((e) => e.type === "content").map((e) => e.content), finals[0].text]) {
+    assert.ok(!entry.includes("OLD ANSWER"), "history is never replayed");
+    assert.ok(!entry.includes("[compacted summary]"), "the summary is pre-turn content too");
+  }
+});
+
+test("R9: echo compacted and the window EQUALS a baseline suffix — honest failure, not a guess", async () => {
+  // The window is exactly a baseline suffix with the echo gone: indistinguishable
+  // from "the turn was compacted away". Prefer the honest fallback (fail early,
+  // tell the user to open Orca) over silently guessing or replaying history.
+  const base = [...H5, tool("bash"), tool("read")];
+  const started = Date.now();
+  const { router, events, logs, waitCalls } = streamSetup({
+    reads: [
+      { entries: base, state: "done" },
+      { entries: [...base, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: [H5[3], H5[4], tool("bash"), tool("read")], state: "working" },
+    ],
+    readsDone: 99,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+    routerOverrides: {
+      turnTimeoutMs: 60_000,
+      sleep: () => new Promise((resolve) => setTimeout(resolve, 5)),
+    },
+  });
+  await router.route(payload());
+  const elapsed = Date.now() - started;
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "history");
+  assert.equal(realign.accepted, 0, "a front-anchored history run with no turn content after it");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "red");
+  assert.match(finals[0].text, /重写/);
+  assert.ok(!finals[0].text.includes("OLD ANSWER"), "history never reaches the final card");
+  assert.ok(elapsed < 5_000, `failed final took ${elapsed}ms — it must not wait for the 60s deadline`);
+  assert.ok(waitCalls() < 100, `waiter spun ${waitCalls()} chunks after unalignable`);
+});
