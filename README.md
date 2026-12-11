@@ -288,11 +288,16 @@ How it works (`src/run-mirror.ts`):
   `session_info.name`. When the automation reuses its chat, pi resumes the
   same session file, so every run title sharing the run's `chatSessionId` is
   accepted and only entries timestamped at/after the forward are rendered.
+  pi actually names a session after its **chat's title**, so the run chat's
+  title (`orca bot chats`) is accepted too: after `/new` rotates the
+  automation into a fresh chat (§3.4) the session is named
+  `Feishu: 新会话 …` — no run title equals it, the chat title does.
   A newer unrelated file (the bot's Home chat, another run) is ignored.
 - **Why tail the file at all** — the supported read paths were checked first:
   `orca search --scope conversation --since` is snippet search over an async
   index (can lag, excludes tool output, no incremental cursor); `orca bot
-  chats` only lists lastAsked/lastSaid; `orca agent read <chatSessionId>`
+  chats` only lists chat metadata (id/title/lastAsked/lastSaid — the mirror
+  uses it for the chat title, not as a transcript); `orca agent read <chatSessionId>`
   gives tool entries without arguments/output, caps at 100 entries with no
   cursor, and several webhook runs share one chatSessionId. None is a live
   per-run transcript feed, so the session JSONL is the source.
@@ -320,7 +325,9 @@ How it works (`src/run-mirror.ts`):
 
 Log lines: `bridge.mirror_attached`, `bridge.mirror_final`,
 `bridge.mirror_unavailable`, `bridge.mirror_fallback_final`,
-`bridge.mirror_stopped`, `bridge.mirror_error`.
+`bridge.mirror_stopped`, `bridge.mirror_error`,
+`bridge.mirror_chat_title_failed` (the chat-title lookup is best effort;
+run-title matching still works without it).
 
 ### Attachments
 
@@ -549,6 +556,9 @@ MODEL_PRESETS="低思考|effort=low,高思考|effort=high,Opus|model=claude-opus
   直接失败，所以旧会话原样保留，只是不再被指向。
 - 需要 `ORCA_MENTION_AUTOMATION_ID`（没配就拒绝并说明）；bot 名来自
   `ORCA_BOT_NAME`（默认 `gh`，`npm run setup -- --bot-name <name>`）。
+- **live run mirror 跟着轮换走**（§3）：pi 的会话文件以**会话标题**命名，轮换后
+  新会话里的运行不再叫「Feishu: answer @mention run N」；mirror 同时接受运行
+  所在会话的标题（`orca bot chats`），所以 `/new` 之后进度镜像照常工作。
 
 ### 3.5 和 pi-feishu-bridge 的差距（都点名）
 

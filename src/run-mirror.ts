@@ -13,7 +13,8 @@
  *   - `orca search --scope conversation --since` is snippet search over an
  *     async index (can lag / be degraded), excludes tool output, and has no
  *     incremental cursor — not a live transcript feed.
- *   - `orca bot chats` only lists lastAsked/lastSaid per chat.
+ *   - `orca bot chats` only lists chat metadata (id/title/lastAsked/lastSaid);
+ *     the mirror uses it for the run chat's title, not as a transcript feed.
  *   - `orca agent read <chatSessionId>` returns entries but tool entries carry
  *     only name+state (no arguments/output), caps at 100 entries with no
  *     since/cursor, and several webhook runs share one chatSessionId, so a
@@ -25,6 +26,9 @@
  * session file, so the file may carry an older run's title — every run title
  * sharing the matched run's chatSessionId is accepted, and only entries with
  * a timestamp at/after the forward are rendered (older history is skipped).
+ * pi actually names a session after its CHAT's title, so after /new rotates
+ * the automation into a fresh chat ("Feishu: 新会话 …") the run chat's title
+ * (orca bot chats) is accepted as well — no run title equals it then.
  *
  * Ownership: while the mirror is active it owns the card content —
  * CardService ignores /card/update from the API (the agent must not stream
@@ -126,6 +130,9 @@ export type MirrorRun = {
 
 export type RunsLookup = () => Promise<MirrorRun[]>;
 
+/** The title of one Orca chat, by its chatSessionId (undefined when unknown). */
+export type ChatTitleLookup = (chatSessionId: string) => Promise<string | undefined>;
+
 type RawRun = {
   id?: unknown;
   title?: unknown;
@@ -175,6 +182,25 @@ export function createOrcaRunsLookup(run: OrcaRunner, automationId?: string): Ru
         ...(errorText(item.error) ? { error: errorText(item.error) } : {}),
         ...(str(item.outputSnapshot?.content) ? { output: str(item.outputSnapshot!.content) } : {}),
       }));
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Chat title seam (orca bot chats; fake in tests)
+// ---------------------------------------------------------------------------
+
+/**
+ * The run chat's title via `orca bot chats --bot <name> --json`. pi names a
+ * session after its chat's title: a run-created chat is titled after the run
+ * (so the run title matches), but after /new rotates the automation into a
+ * fresh chat ("Feishu: 新会话 …") only the chat title matches the session file.
+ */
+export function createOrcaChatTitleLookup(run: OrcaRunner, botName: string): ChatTitleLookup {
+  return async (chatSessionId) => {
+    const result = await callOrca<{ chats?: { id?: unknown; title?: unknown }[] }>(run, ["bot", "chats", "--bot", botName]);
+    const chats = Array.isArray(result.chats) ? result.chats : [];
+    const chat = chats.find((item) => str(item.id) === chatSessionId);
+    return str(chat?.title);
   };
 }
 
@@ -262,6 +288,8 @@ export type RunMirrorOptions = {
   sessionsDir: string;
   cards: CardService;
   runs: RunsLookup;
+  /** The run chat's title; accepted as a session name too (/new rotation). */
+  chatTitleFor?: ChatTitleLookup;
   log: (event: string, data?: Record<string, unknown>) => void;
   fs?: MirrorFs;
   now?: () => number;
@@ -446,6 +474,18 @@ export class RunMirror {
       runs.filter((other) => run.chatSessionId && other.chatSessionId === run.chatSessionId).map((other) => other.title),
     );
     this.titles.add(run.title);
+    // /new rotates the automation into a fresh chat titled "Feishu: 新会话 …":
+    // pi names the session after the CHAT title, which then equals no run
+    // title. Accept the run chat's title too (best effort: without it the
+    // run-title matching above still works).
+    if (run.chatSessionId && this.options.chatTitleFor) {
+      try {
+        const title = await this.options.chatTitleFor(run.chatSessionId);
+        if (title) this.titles.add(title);
+      } catch (error) {
+        this.log("bridge.mirror_chat_title_failed", { error: errorMessage(error) });
+      }
+    }
   }
 
   // -- tailing ---------------------------------------------------------------

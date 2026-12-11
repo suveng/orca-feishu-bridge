@@ -28,7 +28,7 @@ import { captureNotifyChatId } from "./notify-chat.ts";
 import { createNewChatPanel } from "./new-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
 import { ReactionService } from "./reactions.ts";
-import { createNodeMirrorFs, createOrcaRunsLookup, RunMirror, sessionsDirForCwd } from "./run-mirror.ts";
+import { createNodeMirrorFs, createOrcaChatTitleLookup, createOrcaRunsLookup, RunMirror, sessionsDirForCwd } from "./run-mirror.ts";
 import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
 import { logMaxBytes, rotateLogIfNeeded, servicePaths } from "./service.ts";
@@ -227,6 +227,7 @@ async function main(): Promise<void> {
           sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
           cards: cardService,
           runs: runsLookup,
+          chatTitleFor,
           fs: mirrorFs,
           log,
           pollMs: config.mirrorPollMs,
@@ -255,7 +256,11 @@ async function main(): Promise<void> {
   // Run mirror: after a forward, tail the run's pi session JSONL and render
   // progress + intermediate text into the pre-created card (run-mirror.ts).
   const mirrorFs = createNodeMirrorFs();
-  const runsLookup = createOrcaRunsLookup(createSpawnRunner(config.orcaCli), config.mentionAutomationId);
+  const mirrorRunner = createSpawnRunner(config.orcaCli);
+  const runsLookup = createOrcaRunsLookup(mirrorRunner, config.mentionAutomationId);
+  // pi names sessions after the chat title: after /new rotates the automation
+  // into a fresh chat, the session file matches the chat title, not a run title.
+  const chatTitleFor = createOrcaChatTitleLookup(mirrorRunner, config.botName);
   const mirrors = new Set<RunMirror>();
 
   // Shared by the instant pre-create on mention and POST /card/create: the

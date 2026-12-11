@@ -4,7 +4,8 @@
  * pre-created. All fakes: in-memory session files, a fake clock, a fake card
  * API and a fake `automations runs` lookup — no real bot folder, no Orca, no
  * Feishu. Covers: picking the file by session_info.name (ignoring newer
- * unrelated files), resumed-session history, rendering rules (tool steps +
+ * unrelated files), resumed-session history, the /new rotated chat (session
+ * named after the chat title, not a run title), rendering rules (tool steps +
  * assistant text; never thinking/system/user by default), step and size caps,
  * partial last line mid-write, ownership vs the API writer, run end (status,
  * idle, external final) and the no-file fallback.
@@ -18,6 +19,7 @@ import { loadConfig } from "../src/config.ts";
 import { forwardMentionWithCard } from "../src/forwarder.ts";
 import {
   compactToolHint,
+  createOrcaChatTitleLookup,
   renderMirrorBody,
   RunMirror,
   sessionInfoName,
@@ -178,6 +180,93 @@ test("no matching run or no file yet: keeps discovering without touching the car
   assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0);
   assert.equal(r.mirror.active, true);
   assert.equal(r.cards.isMirrorOwned(r.cardId), true);
+});
+
+test("/new rotated chat: attaches via the chat title when no run title matches", async () => {
+  // /new pointed the automation at a fresh chat titled by its subject; pi
+  // names the session after the CHAT title, which equals no run title.
+  const rotatedTitle = "Feishu: 新会话 2026-12-11T07:57:38Z";
+  const files = new Map([
+    [
+      "rotated.jsonl",
+      {
+        content:
+          sessionHead(rotatedTitle, T0 - 60_000) +
+          assistant([textBlock("OLD-HANDOFF answer")], T0 - 50_000) +
+          assistant([textBlock("ANSWER-ROTATED")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: { chatTitleFor: async (id) => (id === RUN.chatSessionId ? rotatedTitle : undefined) },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "mirror attached via the chat title");
+  assert.equal(attached.file, "rotated.jsonl");
+  assert.equal(attached.sessionName, rotatedTitle);
+  const content = r.lastContent();
+  assert.match(content, /ANSWER-ROTATED/);
+  assert.doesNotMatch(content, /OLD-HANDOFF/);
+});
+
+test("the chat title is scoped to the run's chat: another chat's title never attaches", async () => {
+  const files = new Map([
+    ["other.jsonl", { content: sessionHead("Some Other Chat"), mtimeMs: T0 + 5000 }],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: { chatTitleFor: async (id) => (id === "chat-OTHER" ? "Some Other Chat" : undefined) },
+  });
+  await r.mirror.tick();
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false);
+  assert.equal(r.mirror.active, true, "still discovering");
+  assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0);
+});
+
+test("a failing chat-title lookup never blocks run-title matching", async () => {
+  const files = new Map([["target.jsonl", { content: sessionHead(RUN.title), mtimeMs: T0 + 5000 }]]);
+  const r = await rig({
+    files,
+    mirrorOptions: {
+      chatTitleFor: async () => {
+        throw new Error("CLI down");
+      },
+    },
+  });
+  await r.mirror.tick();
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_attached"));
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_chat_title_failed"));
+});
+
+test("createOrcaChatTitleLookup reads the title by chat id from bot chats", async () => {
+  const calls = [];
+  const runner = async (args) => {
+    calls.push(args);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        id: "x",
+        ok: true,
+        result: {
+          chats: [
+            { id: "chat-1", title: "Feishu: 新会话 X" },
+            { id: "chat-2", title: "Home" },
+            { id: "chat-3", title: "" },
+          ],
+        },
+      }),
+      stderr: "",
+    };
+  };
+  const lookup = createOrcaChatTitleLookup(runner, "gh");
+  assert.equal(await lookup("chat-1"), "Feishu: 新会话 X");
+  assert.equal(await lookup("chat-2"), "Home");
+  assert.equal(await lookup("chat-3"), undefined, "empty title is no title");
+  assert.equal(await lookup("chat-unknown"), undefined);
+  assert.deepEqual(calls[0], ["bot", "chats", "--bot", "gh", "--json"]);
 });
 
 // ---------------------------------------------------------------------------
