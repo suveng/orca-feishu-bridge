@@ -265,6 +265,9 @@ async function main(): Promise<void> {
           // discovery could fail on timing where the resolver succeeded).
           expected: { filePath: mirrorTarget.filePath, sessionName: mirrorTarget.sessionName },
           chatTitleFor,
+          // Discovery fallback (no expected target): the pinned chat title is
+          // the deterministic session name while the run has no chatSessionId.
+          ...(automationChatFor ? { automationChatFor } : {}),
           fs: mirrorFs,
           log,
           pollMs: config.mirrorPollMs,

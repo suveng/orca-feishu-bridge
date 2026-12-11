@@ -12,7 +12,17 @@
  * /new the latest run still belongs to the old chat), rendering rules (tool steps + assistant text; never
  * thinking/system/user by default), step and size caps, partial last line
  * mid-write, ownership vs the API writer, run end (status, idle, external
- * final), the no-file fallback and the stale-card hard backstop.
+ * final), the no-file fallback and the stale-card hard backstop. Also covers
+ * the discovery fallback's rotate shape where the run record has NO
+ * chatSessionId yet (the pinned chat title as the deterministic session-name
+ * source, exact titles only — never a "Feishu: 新会话" prefix), the
+ * late-appearing chatSessionId, and non-empty fallback/final bodies for
+ * tool-only runs. The pinned-chat fallback is ordered: its snapshot is
+ * accepted only when the read completed before the run existed (blocker
+ * repros A/B: retry-after-repoint and late-first-read must never attach the
+ * next run's session), discovery refreshes every tick, the mirroring phase
+ * never spawns the pinned lookup, and the fallback preserves an
+ * agent-streamed body.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -732,6 +742,250 @@ test("createOrcaAutomationChatLookup reads bot.chat of the configured automation
 });
 
 // ---------------------------------------------------------------------------
+// Discovery fallback: rotate shape with NO chatSessionId on the run record
+// (the 2026-12-11 09:34 incident)
+// ---------------------------------------------------------------------------
+
+const ROTATED_TITLE = "Feishu: 新会话 2026-12-11T07:57:38Z";
+const RUN_NO_CHAT = { ...RUN, chatSessionId: undefined };
+
+/** The real incident's directory: the run's chat-titled file plus a NEWER stray
+ * session of the freshly rotated chat (same "Feishu: 新会话" prefix, another run). */
+function rotateFiles() {
+  return new Map([
+    [
+      "stray-new-chat.jsonl",
+      {
+        content: sessionHead("Feishu: 新会话 2026-12-11T09:34:41.000Z") + assistant([textBlock("STRAY-NEW-CHAT")], T0 + 5000),
+        mtimeMs: T0 + 6000,
+      },
+    ],
+    [
+      "rotated.jsonl",
+      {
+        content:
+          sessionHead(ROTATED_TITLE, T0 - 60_000) +
+          assistant([textBlock("OLD-HANDOFF answer")], T0 - 50_000) +
+          assistant([textBlock("ANSWER-ROTATED")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+}
+
+test("discovery: run without chatSessionId attaches via the pinned chat title, not the newer stray", async () => {
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      automationChatFor: async () => ({ sessionId: "chat-rotated", title: ROTATED_TITLE }),
+    },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "mirror attached without a chatSessionId on the run");
+  assert.equal(attached.file, "rotated.jsonl", "the exact chat title wins over the newer same-prefix stray");
+  assert.equal(attached.sessionName, ROTATED_TITLE);
+  const content = r.lastContent();
+  assert.match(content, /ANSWER-ROTATED/);
+  assert.doesNotMatch(content, /OLD-HANDOFF/);
+  assert.doesNotMatch(content, /STRAY-NEW-CHAT/);
+});
+
+test("discovery: without the pinned-chat lookup a 新会话-prefixed session is NOT attached blindly", async () => {
+  const r = await rig({ files: rotateFiles(), runs: [RUN_NO_CHAT] });
+  await r.mirror.tick();
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false, "no prefix guessing");
+  assert.equal(r.mirror.active, true, "still discovering");
+  assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0);
+});
+
+test("discovery: chatSessionId appearing after the first snapshot rebuilds the titles and attaches", async () => {
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: { chatTitleFor: async (id) => (id === "chat-1" ? ROTATED_TITLE : undefined) },
+  });
+  await r.mirror.tick();
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false, "no chat id yet: no chat title");
+  // Orca assigns the chat session lazily; the next discovery refresh sees it.
+  r.runList[0] = { ...RUN };
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "attached once chatSessionId appeared");
+  assert.equal(attached.file, "rotated.jsonl");
+  assert.match(r.lastContent(), /ANSWER-ROTATED/);
+});
+
+test("discovery: the run's own chat wins over a repointed automation; the pinned-chat lookup is not even called", async () => {
+  let automationCalls = 0;
+  const files = new Map([
+    ["new-chat.jsonl", { content: sessionHead("Feishu: 新会话 NEW") + assistant([textBlock("NEXT-RUN")], T0 + 5000), mtimeMs: T0 + 6000 }],
+    ["run-chat.jsonl", { content: sessionHead("Old Chat Title") + assistant([textBlock("THIS-RUN")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: {
+      chatTitleFor: async (id) => (id === "chat-1" ? "Old Chat Title" : undefined),
+      automationChatFor: async () => {
+        automationCalls++;
+        return { sessionId: "chat-new", title: "Feishu: 新会话 NEW" };
+      },
+    },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached);
+  assert.equal(attached.file, "run-chat.jsonl");
+  assert.match(r.lastContent(), /THIS-RUN/);
+  assert.doesNotMatch(r.lastContent(), /NEXT-RUN/);
+  assert.equal(automationCalls, 0, "with a chatSessionId the pinned-chat fallback is unnecessary");
+});
+
+test("discovery: a failing pinned-chat lookup never blocks run-title matching", async () => {
+  let calls = 0;
+  const files = new Map([["target.jsonl", { content: sessionHead(RUN.title), mtimeMs: T0 + 5000 }]]);
+  const r = await rig({
+    files,
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      automationChatFor: async () => {
+        calls++;
+        throw new Error("CLI down");
+      },
+    },
+  });
+  await r.mirror.tick();
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_attached"));
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_automation_chat_failed"));
+  assert.equal(calls, 1);
+});
+
+test("discovery ORDERING (blocker A): a retry after the run repointed is never attempted — no wrong attach", async () => {
+  // First read fails; by the time a retry could land, the run exists and has
+  // repointed the automation to the NEW chat. A retry then would read the
+  // next run's chat title and attach its session — it must not be attempted.
+  let calls = 0;
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      automationChatFor: async () => {
+        calls++;
+        if (calls === 1) throw new Error("CLI down");
+        return { sessionId: "chat-new", title: "Feishu: 新会话 2026-12-11T09:34:41.000Z" }; // post-repoint
+      },
+    },
+  });
+  await r.mirror.tick(); // read throws; run found; no pinned title, no attach
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false);
+  r.advance(5000); // now past the run's createdAt: the mid-run repoint landed
+  await r.mirror.tick();
+  assert.equal(calls, 1, "no retry once a read can no longer be ordered before the run");
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false, "the stray session never attaches");
+  assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0, "no next-run answer rendered");
+});
+
+test("discovery ORDERING (blocker B): a first read completing after the run's creation is rejected — no wrong attach", async () => {
+  // No failure at all: the first read is simply slow and completes after the
+  // run was created and repointed. Its title may name the NEXT run's chat, so
+  // it must be rejected, not accepted by exact equality.
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      automationChatFor: async () => {
+        r.advance(5000); // the read completes after the run's createdAt (+1000)
+        return { sessionId: "chat-new", title: "Feishu: 新会话 2026-12-11T09:34:41.000Z" }; // post-repoint
+      },
+    },
+  });
+  await r.mirror.tick();
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_pinned_chat_rejected"), "the late read is rejected out loud");
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false, "the stray session never attaches");
+  assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0, "no next-run answer rendered");
+});
+
+test("discovery ORDERING: a read completing before the run's creation is still accepted (the legitimate rotate)", async () => {
+  // The guard must not kill the real fix: a snapshot read before the run
+  // exists cannot carry this run's repoint, so its title is accepted.
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT], // createdAt T0+1000; the read below completes at T0
+    mirrorOptions: { automationChatFor: async () => ({ sessionId: "chat-rotated", title: ROTATED_TITLE }) },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "the ordered pre-run read attaches the run's own chat session");
+  assert.equal(attached.file, "rotated.jsonl");
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_pinned_chat_rejected"), false);
+});
+
+test("discovery refreshes EVERY tick: a late chatSessionId attaches even with statusEveryTicks=4", async () => {
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      statusEveryTicks: 4, // the production default; tick 2 is not a refresh tick under the old throttle
+      chatTitleFor: async (id) => (id === "chat-1" ? ROTATED_TITLE : undefined),
+    },
+  });
+  await r.mirror.tick();
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false);
+  r.runList[0] = { ...RUN }; // chatSessionId assigned between status refreshes
+  await r.mirror.tick(); // tick 2: discovery refreshes every tick now
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "attached on tick 2 despite statusEveryTicks=4");
+  assert.equal(attached.file, "rotated.jsonl");
+});
+
+test("mirroring phase (expected target) never spawns the pinned-chat lookup", async () => {
+  let calls = 0;
+  const files = new Map([
+    ["target.jsonl", { content: sessionHead(RUN.title) + assistant([textBlock("answer")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: {
+      expected: { filePath: "/sessions/target.jsonl", sessionName: RUN.title },
+      automationChatFor: async () => {
+        calls++;
+        return { sessionId: "chat-x", title: "unused" };
+      },
+    },
+  });
+  await r.mirror.tick();
+  await r.mirror.tick();
+  assert.equal(calls, 0, "no wasted automations list while mirroring");
+  assert.match(r.lastContent(), /answer/);
+});
+
+test("discovery: the pinned-chat snapshot is frozen — a later repoint cannot swap the accepted title", async () => {
+  // The snapshot is read once, before the run exists (ordering guard); the
+  // rotate run then repoints the automation — the frozen pre-edit title stays
+  // the accepted one, and no second read happens.
+  let title = ROTATED_TITLE;
+  let calls = 0;
+  const r = await rig({
+    files: rotateFiles(),
+    runs: [RUN_NO_CHAT],
+    mirrorOptions: {
+      automationChatFor: async () => {
+        calls++;
+        return { sessionId: "chat-rotated", title };
+      },
+    },
+  });
+  await r.mirror.tick();
+  assert.ok(r.logs.some((l) => l.event === "bridge.mirror_attached"));
+  title = "Feishu: 新会话 2026-12-11T09:34:41.000Z"; // the rotate edit landed
+  await r.mirror.tick();
+  assert.match(r.lastContent(), /ANSWER-ROTATED/);
+  assert.doesNotMatch(r.lastContent(), /STRAY-NEW-CHAT/);
+  assert.equal(calls, 1, "the snapshot is read once");
+});
+
+// ---------------------------------------------------------------------------
 // Rendering rules
 // ---------------------------------------------------------------------------
 
@@ -982,6 +1236,107 @@ test("fallback with no run ever named gives up after a grace period, leaving the
   assert.equal(r.mirror.active, false);
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_stopped" && l.reason === "run_unknown"));
   assert.equal(r.finalCards().length, 0);
+});
+
+test("fallback: a completed run with no output snapshot still finalizes with a non-empty body", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick(); // -> fallback
+  r.runList[0] = { ...RUN, status: "completed", output: undefined };
+  await r.mirror.tick();
+  assert.equal(r.mirror.active, false);
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.ok(body.trim().length > 0, "the card body is not empty");
+  assert.match(body, /without text/);
+  assert.deepEqual(r.finals, ["done"]);
+});
+
+test("fallback: a whitespace-only output snapshot is treated as no text, not an empty card", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed", output: "  \n " };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.ok(body.trim().length > 0);
+  assert.match(body, /without text/);
+});
+
+test("fallback: a stopped run without output ends with a neutral stopped line", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "cancelled", output: undefined };
+  await r.mirror.tick();
+  const finalCard = r.finalCards().at(-1);
+  assert.equal(finalCard.header.title.content, "已停止");
+  assert.ok(finalCard.body.elements[0].content.trim().length > 0);
+  assert.match(finalCard.body.elements[0].content, /stopped without text/);
+});
+
+test("fallback: a whitespace-only error still names the failure", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "failed", error: "   ", output: undefined };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /\*\*Run failed\*\*: the Orca run failed/);
+});
+
+test("fallback preserves an agent-streamed body instead of overwriting it with the neutral line", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick(); // -> fallback, ownership released
+  const pushed = await r.cards.update(r.cardId, "the agent's real streamed answer");
+  assert.equal(pushed.pushed, true);
+  r.runList[0] = { ...RUN, status: "completed", output: undefined }; // tool-only run, no snapshot
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /the agent's real streamed answer/);
+  assert.doesNotMatch(body, /without text/);
+});
+
+test("fallback failed run keeps the agent-streamed body under the reason", async () => {
+  const r = await rig({ files: new Map() });
+  r.advance(10_001);
+  await r.mirror.tick();
+  await r.cards.update(r.cardId, "partial streamed work");
+  r.runList[0] = { ...RUN, status: "failed", error: "model refused", output: undefined };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /\*\*Run failed\*\*: model refused/);
+  assert.match(body, /partial streamed work/);
+});
+
+test("mirrored final: a tool-only run with no output snapshot ends on its progress, never empty", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" })], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed", output: undefined };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.ok(body.trim().length > 0);
+  assert.match(body, /🔧 bash: ls/);
+});
+
+test("mirrored final: a run with no transcript content at all ends on a neutral line", async () => {
+  const files = new Map([["target.jsonl", { content: sessionHead(RUN.title), mtimeMs: T0 + 4000 }]]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.runList[0] = { ...RUN, status: "completed", output: undefined };
+  await r.mirror.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.ok(body.trim().length > 0);
+  assert.match(body, /without text/);
 });
 
 // ---------------------------------------------------------------------------

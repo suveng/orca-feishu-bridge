@@ -298,6 +298,27 @@ How it works (`src/run-mirror.ts`):
   an attach criterion — the title match, scoped to the run's chat, picks the
   file (newest mtime first). A newer unrelated file (the bot's Home chat,
   another run) is ignored.
+  A webhook run's `chatSessionId` is assigned **lazily** and can still be null
+  when the run first appears in `automations runs`, so the discovery fallback
+  re-fetches the run **every tick** and rebuilds the accepted titles when the
+  `chatSessionId` appears. While it is absent, the automation's pinned chat
+  title (`bot.chat`, the same source the resolver uses) is the deterministic
+  fallback, under an **ordering guard**: the snapshot is read once, as early in
+  discovery as possible, and its title is accepted **only when the read
+  completed before the run's `createdAt`** — a run can repoint the automation
+  only after it exists, so such a read cannot carry this run's mid-run `/new`
+  repoint. A read completing at/after the run's creation (late first read,
+  retry after a failure, slow CLI) is rejected
+  (`bridge.mirror_pinned_chat_rejected`): no fallback rather than a
+  possibly-wrong attach. **Limitation:** a *different* concurrent rotate run
+  could repoint the automation between the forward and the snapshot read; that
+  window is not closed here (the pre-forward resolver on the production path
+  has the same exposure). Session names are accepted by **exact title equality
+  only**, never by a `Feishu: 新会话 …` prefix — a freshly rotated stray chat's
+  session shares that prefix and is another concurrent run's file. Note the
+  shipped wiring always resolves a target pre-forward (`expected`), so this
+  discovery path is **latent**, not production-live; the production-live fix
+  here is the non-empty final body in `finish()`.
 - **`mirrored:true` is only promised when it can be kept**: before the
   forward the bridge resolves the expected session file
   (`resolveMirrorTarget` — the automation **config** names the chat the next
@@ -330,7 +351,9 @@ How it works (`src/run-mirror.ts`):
   `bridge.mirror_unavailable`, releases the card (today's behaviour: the
   agent may drive it via `/card/update` + `/card/final` again) and keeps
   watching the run outcome, finalizing from the run's output snapshot if the
-  card is still running when the run ends. A card is never left saying
+  card is still running when the run ends. The final body is never empty: a
+  tool-only run has no output snapshot, so the card falls back to a neutral
+  line naming the outcome. A card is never left saying
   正在回复… because of the mirror.
 - **Hard backstop**: ANY pre-created card still running `MIRROR_STALE_MS`
   (default 10 min) after its forward is finalized `done` with a short note
@@ -349,7 +372,12 @@ Log lines: `bridge.mirror_attached`, `bridge.mirror_final`,
 `bridge.mirror_expected` (the session file resolved before the forward),
 `bridge.card_stale_final` (the hard backstop fired),
 `bridge.mirror_chat_title_failed` (the chat-title lookup is best effort;
-run-title matching still works without it).
+run-title matching still works without it),
+`bridge.mirror_automation_chat_failed` (the pinned-chat lookup in the
+discovery fallback is best effort too, retried only while a read can still be
+ordered before the run),
+`bridge.mirror_pinned_chat_rejected` (a pinned-chat read completed at/after the
+run's creation, so its title is not accepted — the ordering guard).
 
 ### Attachments
 
@@ -598,7 +626,17 @@ run 收到 `rotate=true` 后按 prompt 的 rotate 分支（§4）执行两步：
 - **live run mirror 跟着轮换走**（§3）：pi 的会话文件以**会话标题**命名，轮换后
   新会话里的运行不再叫「Feishu: answer @mention run N」；mirror 同时接受运行
   所在会话的标题（`orca bot chats`），所以 `/new` 之后进度镜像照常工作
-  （rotate run 本身也在原会话里被镜像）。
+  （rotate run 本身也在原会话里被镜像）。webhook run 的 `chatSessionId` 可能
+  迟迟才赋值：发现期内 mirror **每个 tick** 都刷新 run 记录，拿不到时改用自动化
+  pinned 会话标题（`bot.chat`）——但有**顺序护栏**：快照只读一次，且只有在这次读取
+  完成于 run 的 `createdAt` **之前**时才接受（run 只能在存在之后才轮换自动化，所以
+  更早的读取不可能带上本 run 的中途轮换）；读取完成于 run 创建之时/之后（首次读取
+  偏晚、失败后重试、CLI 慢）一律拒绝（`bridge.mirror_pinned_chat_rejected`），宁可
+  不降级也不贴错。**局限**：另一个并发的 rotate run 仍可能在 forward 与快照读取之间
+  轮换自动化，这个窗口这里没有关闭（生产路径的 forward 前 resolver 同样存在）。只按
+  **精确标题**匹配，绝不按「Feishu: 新会话」前缀猜。注意生产接线总是 forward 前就
+  解析好目标（`expected`），所以这条 discovery 路径是**潜在**的、非生产生效；这里
+  生产生效的修复是 `finish()` 的非空卡片正文。
 
 ### 3.5 和 pi-feishu-bridge 的差距（都点名）
 
