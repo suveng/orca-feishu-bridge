@@ -3,87 +3,98 @@
  *
  * The `Feishu: answer @mention` automation runs in ONE chat (`--runs-in
  * chat:<id>`), so every Feishu message continues the same growing context.
- * `/new` is the owner's way to start over from Feishu, in three CLI steps:
+ * `/new` is the owner's way to start over from Feishu.
+ *
+ * The bridge itself CANNOT create an Orca chat: it runs as a LaunchAgent with
+ * no Orca caller identity (no terminal, no ORCA_AGENT_SESSION_ID), and
+ * `orca orchestration send` refuses it ("Could not determine the calling
+ * terminal"; a borrowed terminal handle is fenced as a different caller).
+ * So the rotation is executed by the automation RUN, which has its own Orca
+ * identity. The bridge only:
+ *
+ *   1. intercepts `/new` (owner-gated, never forwarded as ordinary text),
+ *   2. forwards a synthetic mention payload with `rotate: true` through the
+ *      SAME path as a normal mention — emoji ack, bridge-created streaming
+ *      card and webhook forward all still happen, and the original message id
+ *      rides along so the card threads under the /new message.
+ *
+ * The run then follows the prompt's rotate branch (README §4):
  *
  *   1. `orca orchestration send --to bot:<name> --chat new --type handoff
- *      --subject "Feishu: 新会话 <ISO timestamp>"` — creates the fresh chat
- *      (Orca titles a `--chat new` chat from the subject).
+ *      --subject "Feishu: 新会话 <ISO8601>"` — creates the fresh chat (Orca
+ *      titles a `--chat new` chat from the subject).
  *   2. `orca bot chats --bot <name> --json` — find the new chat's id by that
- *      exact subject, so a concurrently created chat cannot be mistaken for it.
- *   3. `orca automations edit <ORCA_MENTION_AUTOMATION_ID> --runs-in
- *      chat:<new id>` — point the automation at it.
+ *      exact subject (never "the newest"), then `orca automations edit
+ *      <ORCA_MENTION_AUTOMATION_ID> --runs-in chat:<new id>`.
+ *
+ * and reports the new chat id in the card — or, if a step fails, which step
+ * failed and that the old session is still in use.
  *
  * Safety rules, on purpose:
  *  - Owner-gated like the mutating /sched and /model buttons: rotating the
  *    shared session affects everyone in the Feishu chat.
- *  - Any failing step aborts the rest and is answered in Feishu with the step
- *    that failed; the automation keeps pointing at the old chat, so a broken
- *    /new never leaves mentions unrouted.
- *  - Nothing is ever deleted: an automation whose chat is closed fails its
- *    runs ("results to the chat it runs in"), so the old chat stays untouched.
+ *  - The bridge never edits the automation itself: until the run's edit
+ *    succeeds, mentions keep running in the old chat, so a broken /new never
+ *    leaves mentions unrouted.
+ *  - Nothing is ever deleted: the old chat stays untouched, only unpointed.
  *
- * No Feishu code here: the runner and the reply actions are injected, which is
- * what makes the whole flow testable with a stub CLI.
+ * No Feishu code here and no CLI code here: the forwarder and the reply action
+ * are injected, which is what makes the whole flow testable with fakes.
  */
-import { callOrca, editAutomation, type OrcaRunner } from "./orca-cli.ts";
+import type { MentionPayload } from "./payload.ts";
 import { isOwner, NOT_OWNER_TEXT } from "./sched-panel.ts";
 import type { SlashEvent } from "./slash-commands.ts";
 
 export const NEW_COMMAND = "new";
 
-/** The handoff body: one line, says where the chat came from. */
-export const NEW_CHAT_BODY = "Started from Feishu /new: a fresh conversation, previous context is not carried over.";
-
-/** Exactly what a successful /new answers; also asserted by the tests. */
-export const NEW_CHAT_OK_TEXT = "✅ 已开新会话，之前的上下文不再带入。";
-
-export type NewChatReplyActions = {
+export type NewChatActions = {
   replyText: (messageId: string, text: string) => Promise<string | undefined>;
+  /**
+   * The normal mention forwarding path (emoji ack + pre-created card +
+   * webhook). feishu.ts binds it to the same onMention callback a real
+   * @mention goes through; absent only in callers that never wired /new.
+   */
+  forwardMention?: (payload: MentionPayload) => Promise<void>;
 };
 
 export type NewChatDeps = {
-  /** `orca` CLI runner (the real spawn one, or a stub in tests). */
-  run: OrcaRunner;
   /** OWNER_OPEN_ID: the only person allowed to rotate. Unset = nobody can. */
   ownerOpenId?: string;
-  /** ORCA_MENTION_AUTOMATION_ID: the automation whose chat gets rotated. */
+  /**
+   * ORCA_MENTION_AUTOMATION_ID: the automation to rotate. The bridge does not
+   * edit it — the id rides in the rotate text so the run knows which
+   * automation to repoint. Unset = /new refuses (nothing to name).
+   */
   mentionAutomationId?: string;
-  /** ORCA_BOT_NAME: the bot the bridge runs as (config default "gh"). */
+  /**
+   * ORCA_BOT_NAME: the bot the run creates the fresh chat as (config default
+   * "gh"). Also only referenced by the rotate text, never spawned here.
+   */
   botName: string;
   log: (event: string, data?: Record<string, unknown>) => void;
-  cliTimeoutMs?: number;
-  /** Injectable clock so tests can pin the subject's ISO timestamp. */
-  now?: () => Date;
 };
 
-/** One `orca bot chats` row, as far as this flow cares. */
-type RawBotChat = {
-  id?: unknown;
-  title?: unknown;
-  lastActivityAt?: unknown;
-  closed?: unknown;
-};
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/**
+ * The synthetic mention text the run receives. It names the rotate branch and
+ * carries the concrete config values, so one live prompt works for any
+ * ORCA_BOT_NAME / ORCA_MENTION_AUTOMATION_ID without re-pasting ids.
+ */
+export function buildRotateText(input: { botName: string; automationId: string }): string {
+  return [
+    "主人（owner）在飞书里发了 /new，要求开新会话：请把 @mention 自动化轮换到一个全新的 Orca 会话，旧上下文不再带入。",
+    "这不是普通提问，不要回答其他内容；按 prompt 的 rotate 分支执行，参数以本条为准：",
+    `ORCA_BOT_NAME=${input.botName}`,
+    `ORCA_MENTION_AUTOMATION_ID=${input.automationId}`,
+    "完成后把新会话 id 写进卡片；任何一步失败就在卡片里写明失败的步骤和原因，并说明 @mention 仍走原会话（自动化未改动）。",
+  ].join("\n");
 }
-
-/** The failing step, as the Feishu reply names it (logs use the English key). */
-const STEP_LABELS: Record<string, string> = {
-  create: "创建新会话",
-  discover: "读取新会话 id",
-  edit: "切换自动化到新会话",
-};
 
 /**
  * Build the handler the dispatch chain calls for `/new`.
  * Returns false for anything else, so the chain can try the next handler.
  */
 export function createNewChatPanel(deps: NewChatDeps) {
-  const cliOptions = deps.cliTimeoutMs ? { timeoutMs: deps.cliTimeoutMs } : {};
-  const now = deps.now ?? (() => new Date());
-
-  async function handleCommand(event: SlashEvent, actions: NewChatReplyActions): Promise<boolean> {
+  async function handleCommand(event: SlashEvent, actions: NewChatActions): Promise<boolean> {
     if (event.name !== NEW_COMMAND) return false;
 
     deps.log("bridge.new_chat_command", {
@@ -100,7 +111,7 @@ export function createNewChatPanel(deps: NewChatDeps) {
       deps.log("bridge.new_chat_denied", {
         operator: event.senderOpenId ?? null,
         ownerConfigured: Boolean(deps.ownerOpenId),
-        note: "only OWNER_OPEN_ID may rotate the shared conversation; nothing was sent to orca",
+        note: "only OWNER_OPEN_ID may rotate the shared conversation; nothing was forwarded",
       });
       await actions.replyText(event.messageId, NOT_OWNER_TEXT);
       return true;
@@ -116,75 +127,59 @@ export function createNewChatPanel(deps: NewChatDeps) {
       return true;
     }
 
-    const subject = `Feishu: 新会话 ${now().toISOString()}`;
-    let step = "create";
-    let newChatId: string | undefined;
-    try {
-      // 1. Create the fresh chat. `--chat new` needs --type handoff/question;
-      //    the subject becomes the chat title, which step 2 matches on.
-      await callOrca(deps.run, buildSendArgs(subject), cliOptions);
-
-      // 2. Read the id back. Match by the exact subject (not "the newest row")
-      //    so a chat created concurrently cannot be mistaken for ours; among
-      //    matches the most recently active one wins.
-      step = "discover";
-      const listed = await callOrca<{ chats?: RawBotChat[] }>(
-        deps.run,
-        ["bot", "chats", "--bot", deps.botName],
-        cliOptions,
-      );
-      const matches = (Array.isArray(listed.chats) ? listed.chats : []).filter(
-        (chat) => chat?.title === subject && typeof chat.id === "string" && chat.id.trim() && chat.closed !== true,
-      );
-      const newest = matches.sort(
-        (a, b) => (typeof b.lastActivityAt === "number" ? b.lastActivityAt : 0) - (typeof a.lastActivityAt === "number" ? a.lastActivityAt : 0),
-      )[0];
-      if (!newest) {
-        throw new Error(`orca bot chats 里没有标题为「${subject}」的会话，找不到新会话 id`);
-      }
-      newChatId = (newest.id as string).trim();
-
-      // 3. Point the automation at the new chat. This is the only mutation of
-      //    the automation, and the last step: until it succeeds, mentions keep
-      //    running in the old chat.
-      step = "edit";
-      await editAutomation(
-        deps.run,
-        { id: automationId, extraArgs: ["--runs-in", `chat:${newChatId}`] },
-        cliOptions,
-      );
-    } catch (error) {
-      const message = errorMessage(error);
-      deps.log("bridge.new_chat_failed", {
-        step,
-        automationId,
-        ...(newChatId ? { chatId: newChatId } : {}),
-        bot: deps.botName,
-        subject,
-        error: message,
-      });
+    if (!actions.forwardMention) {
+      deps.log("bridge.new_chat_failed", { step: "config", bot: deps.botName, error: "forwardMention action not wired" });
       await actions.replyText(
         event.messageId,
-        `❌ /new 失败（${STEP_LABELS[step] ?? step}）：${message}。@mention 仍走原会话，自动化未改动。`,
+        "❌ /new 无法转发：桥接没有接线转发通道。@mention 仍走原会话，自动化未改动。",
       );
       return true;
     }
 
-    deps.log("bridge.new_chat", { automationId, chatId: newChatId, bot: deps.botName, subject });
-    await actions.replyText(event.messageId, NEW_CHAT_OK_TEXT);
-    return true;
-  }
+    // The synthetic mention: same shape as a real one, plus rotate:true. The
+    // original message id is kept so the bridge-created card threads under the
+    // /new message; sender_name is the open id here and feishu.ts upgrades it
+    // to the resolved display name on the way out (same as a normal mention).
+    const payload: MentionPayload = {
+      chat_id: event.chatId,
+      message_id: event.messageId,
+      root_id: event.rootId ?? event.messageId,
+      sender_name: event.senderOpenId ?? "unknown",
+      sender_open_id: event.senderOpenId ?? "unknown",
+      chat_type: event.chatType,
+      text: buildRotateText({ botName: deps.botName, automationId }),
+      rotate: true,
+    };
 
-  /** Step 1's argv, split out so the subject interpolation stays in one place. */
-  function buildSendArgs(subject: string): string[] {
-    return [
-      "orchestration", "send",
-      "--to", `bot:${deps.botName}`,
-      "--chat", "new",
-      "--type", "handoff",
-      "--subject", subject,
-      "--body", NEW_CHAT_BODY,
-    ];
+    try {
+      await actions.forwardMention(payload);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      deps.log("bridge.new_chat_failed", {
+        step: "forward",
+        automationId,
+        bot: deps.botName,
+        messageId: event.messageId,
+        error: message,
+      });
+      await actions.replyText(
+        event.messageId,
+        `❌ /new 转发失败：${message}。@mention 仍走原会话，自动化未改动。`,
+      );
+      return true;
+    }
+
+    // No success reply here: the run does the rotation and answers in the
+    // streaming card (new chat id, or the failing step). The bridge's job is
+    // done once the rotate payload is on its way.
+    deps.log("bridge.new_chat_forwarded", {
+      automationId,
+      bot: deps.botName,
+      messageId: event.messageId,
+      chatId: event.chatId,
+      rootId: payload.root_id,
+    });
+    return true;
   }
 
   return {

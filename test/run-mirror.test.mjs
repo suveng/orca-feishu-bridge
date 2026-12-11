@@ -11,8 +11,10 @@
  * idle, external final) and the no-file fallback.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { CARD_MAX_BYTES } from "../src/card.ts";
 import { CardService } from "../src/card-kit.ts";
 import { loadConfig } from "../src/config.ts";
@@ -592,6 +594,28 @@ test("no mirrored key without the flag, and none when the pre-create failed", as
   });
   assert.equal("card_id" in captured, false);
   assert.equal("mirrored" in captured, false, "no card to mirror into: the run creates its own");
+});
+
+// ---------------------------------------------------------------------------
+// The prompt the run follows: README §4 and setup guidance carry the mirror rule
+// ---------------------------------------------------------------------------
+
+const README = readFileSync(fileURLToPath(new URL("../README.md", import.meta.url)), "utf8");
+
+test("README §4's prompt carries the mirrored rule and both pick flags", () => {
+  assert.match(README, /mirrored: true, the bridge is mirroring your run/);
+  assert.match(README, /do NOT POST \/card\/update or \/card\/final yourself/);
+  assert.match(README, /body\.mirrored,body\.rotate/, "the --on pick list hands both flags to the run");
+});
+
+test("setup's automation guidance prints body.mirrored and the mirror rule", async () => {
+  const { printAutomationCommand } = await import("../src/setup.ts");
+  const lines = [];
+  printAutomationCommand((line) => lines.push(line));
+  const text = lines.join("\n");
+  assert.match(text, /body\.mirrored/, "the printed --on pick list includes the mirror flag");
+  assert.match(text, /mirrored:true/, "the guidance names the mirror trigger");
+  assert.match(text, /NOT POST \/card\/update/, "the guidance says the run must not stream when mirrored");
 });
 
 // ---------------------------------------------------------------------------

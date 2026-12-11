@@ -155,11 +155,12 @@ async function main(): Promise<void> {
     log,
   });
 
-  // `/new`: rotate the chat the @mention automation reuses. Owner-gated like
-  // the mutating card buttons; on any failure the automation stays on the old
-  // chat so mentions keep being answered.
+  // `/new`: forward a synthetic rotate payload to the @mention automation
+  // through the normal mention path; the RUN creates the fresh chat and
+  // repoints the automation (the bridge has no Orca caller identity, so it
+  // must never run `orchestration send` itself). Owner-gated like the mutating
+  // card buttons; until the run's edit lands, mentions stay on the old chat.
   const newChatPanel = createNewChatPanel({
-    run: orcaRun,
     ...(config.ownerOpenId ? { ownerOpenId: config.ownerOpenId } : {}),
     ...(config.mentionAutomationId ? { mentionAutomationId: config.mentionAutomationId } : {}),
     botName: config.botName,
