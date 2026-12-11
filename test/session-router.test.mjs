@@ -383,6 +383,7 @@ test("stopAll stands every active stream down (bridge shutdown)", async () => {
 /** A runner whose `agent wait` only reports done after `readsDone` reads. */
 function gatedRunner(reads, readsDone, events = []) {
   let readIndex = 0;
+  let waitCalls = 0;
   const calls = [];
   const env = (result) => ({
     code: result.__error ? 1 : 0,
@@ -398,21 +399,23 @@ function gatedRunner(reads, readsDone, events = []) {
       return env({ status: "accepted", receipt: { requestId: "req-1" } });
     }
     if (cmd === "agent wait") {
+      waitCalls += 1;
+      if (waitCalls > 500) throw new Error("waiter spun >500 chunks — not standing down");
       return env(readIndex >= readsDone ? { status: "done", outcome: "success" } : { status: "timed_out", stage: "running" });
     }
     throw new Error(`unexpected command: ${args.join(" ")}`);
   };
-  return { run, calls };
+  return { run, calls, waitCalls: () => waitCalls };
 }
 
-function streamSetup({ reads, readsDone, bindings: preset }) {
+function streamSetup({ reads, readsDone, bindings: preset, routerOverrides = {} }) {
   const path = join(mkdtempSync(join(tmpdir(), "bridge-router-review-")), ".bridge-state.json");
   const sent = new SentMessageStore({ path, flushDelayMs: 0 });
   const bindings = new SessionBindingStore(sent);
   if (preset) for (const [key, value] of Object.entries(preset)) bindings.bind(key, value);
   const events = [];
   const cards = new CardService({ api: fakeApi(events), log: () => {} });
-  const { run, calls } = gatedRunner(reads, readsDone, events);
+  const { run, calls, waitCalls } = gatedRunner(reads, readsDone, events);
   const settled = [];
   const logs = [];
   const router = createSessionRouter({
@@ -426,8 +429,9 @@ function streamSetup({ reads, readsDone, bindings: preset }) {
     settle: (messageId, outcome) => settled.push({ messageId, outcome }),
     log: (event, data) => logs.push({ event, ...data }),
     sleep: async () => {},
+    ...routerOverrides,
   });
-  return { router, events, calls, settled, logs };
+  return { router, events, calls, settled, logs, waitCalls };
 }
 
 test("baseline read failing twice: NOTHING is sent and the card fails honestly (review R3)", async () => {
@@ -476,7 +480,8 @@ test("mid-window compaction realigns WITHOUT replaying history; the turn recover
   await router.route(payload());
   const realign = logs.find((e) => e.event === "bridge.session_realigned");
   assert.ok(realign, "the compaction realigned");
-  assert.equal(realign.accepted, 2, "only the turn tail after the last baseline match is accepted");
+  assert.equal(realign.anchor, "echo", "the sent echo is the boundary");
+  assert.equal(realign.accepted, 1, "only the entries strictly after the echo are accepted");
   const contents = events.filter((e) => e.type === "content").map((e) => e.content);
   for (const content of contents) {
     assert.ok(!content.includes("OLD ANSWER"), "pre-turn history is never replayed");
@@ -529,4 +534,219 @@ test("a lone tool running → completed refreshes the card hint mid-turn (review
   const finals = events.filter((e) => e.type === "final");
   assert.equal(finals[0].status, "green");
   assert.match(finals[0].text, /answer/);
+});
+// ---------------------------------------------------------------------------
+// Review v2: echo anchoring — tool-name collisions, zero-match compaction,
+// rewritten history, echo slid out, and the prompt unalignable ending (R6).
+// Baselines AND turn tails carry tool entries on purpose: content keys collide
+// (tool|name), which is exactly what broke the baseline-key boundary.
+// ---------------------------------------------------------------------------
+
+test("R4b: >100 burst with tool names colliding baseline↔turn keeps ALL turn text", async () => {
+  const baseline = [tool("bash"), tool("read"), ...Array.from({ length: 98 }, (_, i) => msg("assistant", `history ${i}`))];
+  const turnWin = [
+    ECHO, tool("bash"), msg("assistant", "EARLY TURN TEXT"),
+    ...Array.from({ length: 94 }, (_, i) => msg("assistant", `turn text ${i}`)),
+    tool("bash"), tool("read"), msg("assistant", "final answer"),
+  ];
+  const { router, events, logs } = streamSetup({
+    reads: [{ entries: baseline, state: "done" }, { entries: turnWin, state: "done" }],
+    readsDone: 2,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "echo");
+  assert.equal(realign.accepted, 99, "everything after the echo, collisions irrelevant");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /EARLY TURN TEXT/, "early turn text is not dropped");
+  assert.match(finals[0].text, /final answer/);
+  assert.ok(!finals[0].text.includes("history"), "no baseline replay");
+});
+
+test("R4c: a healthy >100 burst ENDING on a colliding tool is not a false failure", async () => {
+  const baseline = [tool("bash"), ...Array.from({ length: 99 }, (_, i) => msg("assistant", `history ${i}`))];
+  const turnWin = [
+    ECHO, msg("assistant", "EARLY TURN TEXT"),
+    ...Array.from({ length: 97 }, (_, i) => msg("assistant", `turn text ${i}`)),
+    tool("bash"),
+  ];
+  const { router, events } = streamSetup({
+    reads: [{ entries: baseline, state: "done" }, { entries: turnWin, state: "done" }],
+    readsDone: 2,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "wait said done/success; a trailing tool|bash proves nothing");
+  assert.match(finals[0].text, /EARLY TURN TEXT/);
+});
+
+test("R4d: compaction recovery with a RUNNING-tool tail whose name is in baseline stays green", async () => {
+  const base = [...H5, tool("bash")];
+  const compacted = [msg("assistant", "[compacted summary]"), ...H5.slice(2), ECHO, msg("assistant", "EARLY TURN TEXT"), tool("bash", "running")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: base, state: "done" },
+      { entries: [...base, ECHO, msg("assistant", "EARLY TURN TEXT"), tool("bash", "running")], state: "working" },
+      { entries: compacted, state: "working" },
+      { entries: [...compacted, msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "echo");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "no false failure mid-turn");
+  assert.match(finals[0].text, /EARLY TURN TEXT/);
+  assert.match(finals[0].text, /fresh answer/);
+  for (const content of events.filter((e) => e.type === "content").map((e) => e.content)) {
+    assert.ok(!content.includes("OLD ANSWER") && !content.includes("[compacted summary]"));
+  }
+});
+
+test("R2c: FULL compaction (zero baseline keys match) never replays the summary — echo anchors", async () => {
+  const summaryEntry = msg("assistant", "[compacted summary of OLD ANSWERS]");
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: [summaryEntry, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: [summaryEntry, ECHO, msg("assistant", "partial"), msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "echo");
+  assert.equal(realign.accepted, 1, "only the entry after the echo, not the whole window");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /fresh answer/);
+  assert.ok(!finals[0].text.includes("[compacted summary"), "summary never reaches the DONE answer");
+  for (const content of events.filter((e) => e.type === "content").map((e) => e.content)) {
+    assert.ok(!content.includes("[compacted summary"));
+  }
+});
+
+test("R2d: the last baseline entry rewritten non-prefix is never replayed (echo anchors)", async () => {
+  const rewritten = [...H5.slice(0, 4), msg("assistant", "rewritten old answer three")];
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: [...rewritten, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: [...rewritten, ECHO, msg("assistant", "partial"), msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /fresh answer/);
+  for (const entry of [...events.filter((e) => e.type === "content").map((e) => e.content), finals[0].text]) {
+    assert.ok(!entry.includes("rewritten old answer three"), "rewritten history is not turn content");
+    assert.ok(!entry.includes("OLD ANSWER"));
+  }
+});
+
+test("echo slid out: the previous window's turn tail anchors the boundary (no loss, no replay)", async () => {
+  const turn1 = msg("assistant", "turn one");
+  const turn2 = msg("assistant", "turn two");
+  const rest = Array.from({ length: 98 }, (_, i) => msg("assistant", `turn text ${i}`));
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, turn1, turn2], state: "working" },
+      // The echo slid out AND turn two was rewritten non-prefix, so neither
+      // the overlap nor the tail-update pass aligns — but the known turn tail
+      // (turn one) still heads the window: it is the provable boundary.
+      { entries: [turn1, msg("assistant", "replacement text"), ...rest], state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "turn-tail");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turn one/, "already-rendered turn text survives the slide");
+  assert.match(finals[0].text, /replacement text/);
+  assert.match(finals[0].text, /turn text 97/);
+  assert.ok(!finals[0].text.includes("OLD ANSWER"));
+});
+
+test("echo slid out with NO continuation: the whole window is new since the last poll (burst)", async () => {
+  const burst = Array.from({ length: 100 }, (_, i) => msg("assistant", `burst ${i}`));
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: [...H5, tool("bash")], state: "done" },
+      { entries: [...H5, tool("bash"), ECHO, msg("assistant", "turn one")], state: "working" },
+      { entries: burst, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /turn one/);
+  assert.match(finals[0].text, /burst 99/);
+  assert.ok(!finals[0].text.includes("OLD ANSWER"));
+});
+
+test("a replaceTail reaching into history (longer than the turn) realigns instead of injecting it", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: [msg("user", "old q"), msg("assistant", "old answer")], state: "done" },
+      // The history's last entry grew (prefix rewrite) BEFORE the echo arrived:
+      // the diff's tail-update pass wants to replace 1 entry, the turn has 0.
+      { entries: [msg("user", "old q"), msg("assistant", "old answer grown"), ECHO, tool("bash")], state: "working" },
+      { entries: [msg("user", "old q"), msg("assistant", "old answer grown"), ECHO, tool("bash"), msg("assistant", "real answer")], state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /real answer/);
+  for (const entry of [...events.filter((e) => e.type === "content").map((e) => e.content), finals[0].text]) {
+    assert.ok(!entry.includes("old answer"), "history never enters the turn via splice clamping");
+  }
+});
+
+test("R6: unalignable stands the waiter down — the failed card lands promptly, not at the deadline", async () => {
+  const started = Date.now();
+  const { router, events, waitCalls } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, msg("assistant", "partial")], state: "working" },
+      // Turn tail compacted away while the agent is STILL working (wait never done).
+      { entries: [msg("assistant", "[compacted summary]"), ...H5], state: "working" },
+    ],
+    readsDone: 99,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+    routerOverrides: {
+      turnTimeoutMs: 60_000,
+      sleep: () => new Promise((resolve) => setTimeout(resolve, 5)),
+    },
+  });
+  await router.route(payload());
+  const elapsed = Date.now() - started;
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "red");
+  assert.match(finals[0].text, /重写/);
+  assert.ok(elapsed < 5_000, `failed final took ${elapsed}ms — it must not wait for the 60s deadline`);
+  assert.ok(waitCalls() < 100, `waiter spun ${waitCalls()} chunks after unalignable`);
 });

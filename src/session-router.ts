@@ -7,7 +7,10 @@
  *   emoji ack + "正在回复…" card (the same instant surfaces as the webhook path)
  *   → orca agent send <sessionId> <text>          (no caller identity needed)
  *   → poll orca agent read <sessionId> --limit 100 (no cursor: diffSessionEntries
- *     dedupes incrementally, only this turn's entries are rendered)
+ *     dedupes incrementally, only this turn's entries are rendered; when the
+ *     window no longer aligns, realignAccept anchors on the sent user echo /
+ *     positional history runs / the previous window — never on content-key
+ *     membership, which collides across history and turn)
  *   → orca agent wait <request-id>                (the turn's end is authoritative)
  *   → card final done/failed + reaction settle    (like the run mirror's end)
  *
@@ -227,11 +230,13 @@ export class SessionTurnStream {
   private lastState: string | undefined;
   /** Only this turn's entries — old history is never rendered. */
   private turnEntries: SessionEntry[] = [];
-  /** Content keys of the pre-send baseline: history that must never render. */
-  private baselineKeys = new Set<string>();
+  /** The pre-send window, kept as a SEQUENCE: positional proof, not key membership. */
+  private baseline: SessionEntry[] = [];
   private baselineEstablished = false;
   /** A rewritten window left nothing provably this turn's: end honestly. */
   private unalignable = false;
+  /** Stand the waiter down early (unalignable) without faking a shutdown. */
+  private endEarly = false;
 
   constructor(options: TurnStreamOptions) {
     this.options = options;
@@ -257,7 +262,7 @@ export class SessionTurnStream {
           const baseline = await readAgentSession(run, sessionId, { limit: MAX_READ_LIMIT });
           this.lastRead = baseline.entries;
           this.lastState = baseline.state;
-          this.baselineKeys = new Set(baseline.entries.map(entryKey));
+          this.baseline = baseline.entries;
           this.baselineEstablished = true;
           break;
         } catch (error) {
@@ -287,7 +292,7 @@ export class SessionTurnStream {
       // The wait loop runs beside the render loop; `done` (or a refusal) ends
       // the turn, `timed_out` just waits again until the deadline.
       const waiter = (async () => {
-        while (!this.stopped && this.now() < deadline) {
+        while (!this.stopped && !this.endEarly && this.now() < deadline) {
           try {
             const result = await waitAgentTurn(run, requestId, { timeoutSeconds: WAIT_CHUNK_SECONDS });
             if (result.status !== "timed_out") {
@@ -320,8 +325,10 @@ export class SessionTurnStream {
         return;
       }
 
-      // One last read so the final assistant text is in before the card freezes.
-      await this.pollOnce();
+      // One last read so the final assistant text is in before the card freezes
+      // (skipped when unalignable: the window was rewritten, reading it again
+      // cannot prove anything new).
+      if (!this.unalignable) await this.pollOnce();
       const { status, reason } = this.decideEnd(waitOutcome);
       await this.finish(status, reason);
     } finally {
@@ -338,20 +345,31 @@ export class SessionTurnStream {
       this.log("bridge.session_read_failed", { error: errorMessage(error) });
       return;
     }
-    const diff = diffSessionEntries(this.lastRead, read.entries);
+    const prevWindow = this.lastRead;
+    const diff = diffSessionEntries(prevWindow, read.entries);
     this.lastRead = read.entries;
     this.lastState = read.state;
 
-    if (diff.realigned) {
-      // The window was rewritten mid-history (compaction, a non-prefix edit).
-      // Never replay it wholesale: only entries AFTER the last one whose key
-      // is in the pre-send baseline can provably belong to this turn. With
-      // nothing provably fresh, keep what was rendered and end honestly.
-      const accepted = this.freshAfterBaseline(diff.fresh);
-      this.log("bridge.session_realigned", { entries: read.entries.length, accepted: accepted.length });
-      if (accepted.length === 0) {
+    // A replaceTail longer than the rendered turn means the "updated" entries
+    // reach into pre-turn history (splice would clamp and inject it): treat
+    // that as a realignment too.
+    if (diff.realigned || diff.replaceTail.length > this.turnEntries.length) {
+      // The window no longer aligns (compaction, a non-prefix rewrite, or a
+      // >100-entry burst). Anchor on what is PROVABLE, never on content-key
+      // membership (tool names and short texts collide across history/turn).
+      const { accepted, anchor } = this.realignAccept(read.entries, prevWindow);
+      this.log("bridge.session_realigned", { entries: read.entries.length, accepted: accepted.length, anchor });
+      if (anchor === "history" && accepted.length === 0) {
+        // Provable pre-turn history with no turn content after it: end honestly
+        // NOW (stand the waiter down too, R6) instead of rendering a rewrite.
         this.unalignable = true;
-      } else {
+        this.endEarly = true;
+      } else if (anchor === "turn-tail" || anchor === "burst") {
+        // Provably NEW since the last poll: append, keeping turn text that
+        // already slid out of the 100-entry window.
+        this.turnEntries.push(...accepted);
+      } else if (accepted.length > 0) {
+        // echo/history anchor: the window is authoritative for the turn tail.
         this.turnEntries = accepted;
       }
     } else {
@@ -367,13 +385,68 @@ export class SessionTurnStream {
     await this.pushRender();
   }
 
-  /** Entries after the last baseline-matching position (none = nothing provably fresh). */
-  private freshAfterBaseline(entries: SessionEntry[]): SessionEntry[] {
-    let lastBaseline = -1;
-    for (let i = 0; i < entries.length; i += 1) {
-      if (this.baselineKeys.has(entryKey(entries[i]!))) lastBaseline = i;
+  /**
+   * Realignment boundary, anchored on identity we actually know:
+   *
+   *  1. echo — the LAST occurrence of the exact user message we sent: entries
+   *     strictly after it are provably this turn's (history and any compaction
+   *     summary precede it; the turn's own colliding tool names follow it).
+   *  2. history — no echo in the window, but a contiguous POSITIONAL run of
+   *     baseline entries is (compaction rewrote the window): the boundary is
+   *     the end of the longest such run; nothing after it = unalignable.
+   *  3. turn-tail — the echo slid out of the window but the previous poll still
+   *     had it: align the new window's prefix against the known turn tail
+   *     positionally; the continuation is the boundary.
+   *  4. burst — nothing provably old anywhere: the whole window is new since
+   *     the last poll (>100 entries), accept all.
+   */
+  private realignAccept(next: SessionEntry[], prevWindow: SessionEntry[]): { accepted: SessionEntry[]; anchor: string } {
+    const echoIdx = this.lastEchoIndex(next);
+    if (echoIdx >= 0) return { accepted: next.slice(echoIdx + 1), anchor: "echo" };
+
+    const runEnd = this.longestBaselineRunEnd(next);
+    if (runEnd >= 0) return { accepted: next.slice(runEnd), anchor: "history" };
+
+    const prevEcho = this.lastEchoIndex(prevWindow);
+    if (prevEcho >= 0) {
+      const tail = prevWindow.slice(prevEcho + 1);
+      const k = prefixMatchLen(next, tail);
+      if (k > 0) return { accepted: next.slice(k), anchor: "turn-tail" };
     }
-    return entries.slice(lastBaseline + 1);
+    return { accepted: [...next], anchor: "burst" };
+  }
+
+  /** Last position of the exact user echo of the sent text (-1 when absent). */
+  private lastEchoIndex(entries: SessionEntry[]): number {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (entry.kind === "message" && entry.role === "user" && entry.text === this.options.text) return i;
+    }
+    return -1;
+  }
+
+  /**
+   * End position of the longest contiguous run in `next` that equals a
+   * contiguous baseline subsequence (≥2 entries: a lone tool-name collision
+   * proves nothing). Positional, so repeated tool NAMES never fake a boundary
+   * unless the whole sequence repeats — the documented identical-content limit.
+   */
+  private longestBaselineRunEnd(next: SessionEntry[]): number {
+    const baseKeys = this.baseline.map(entryKey);
+    const nextKeys = next.map(entryKey);
+    let bestEnd = -1;
+    let bestLen = 1;
+    for (let i = 0; i < nextKeys.length; i += 1) {
+      for (let j = 0; j < baseKeys.length; j += 1) {
+        let len = 0;
+        while (i + len < nextKeys.length && j + len < baseKeys.length && nextKeys[i + len] === baseKeys[j + len]) len += 1;
+        if (len >= 2 && (len > bestLen || (len === bestLen && i + len > bestEnd))) {
+          bestLen = len;
+          bestEnd = i + len;
+        }
+      }
+    }
+    return bestEnd;
   }
 
   private async pushRender(): Promise<void> {
@@ -471,4 +544,21 @@ export class SessionTurnStream {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Largest k with a's first k identity keys equal to b's first k (positional). */
+function prefixMatchLen(a: SessionEntry[], b: SessionEntry[]): number {
+  const ak = a.map(entryKey);
+  const bk = b.map(entryKey);
+  for (let k = Math.min(ak.length, bk.length); k > 0; k -= 1) {
+    let equal = true;
+    for (let i = 0; i < k; i += 1) {
+      if (ak[i] !== bk[i]) {
+        equal = false;
+        break;
+      }
+    }
+    if (equal) return k;
+  }
+  return 0;
 }
