@@ -1089,3 +1089,64 @@ test("A6b: compaction after a CLEAN burst — sticky turn-started prevents the p
   assert.match(finals[0].text, /turnB 0/);
   assert.match(finals[0].text, /fresh answer/);
 });
+
+// ---------------------------------------------------------------------------
+// Review v5: two narrow content-safety cases (both pre-existing). N1 — the
+// continuation proof must not be satisfied by a LONE colliding tool-name key.
+// N3 — the pre-turn branch needs the same empty-tail guard as the started
+// branch (and no summary-prefix allowance), so a healthy first-poll >100 burst
+// ending on a baseline-suffix pair is not falsely failed. Adapted from the
+// reviewer's /tmp/pr2-newcases-v5.mjs (each fails on 6a2f059, passes after).
+// ---------------------------------------------------------------------------
+
+test("N1: a lone tool-name collision is not continuation proof — new turn text is not truncated", async () => {
+  // Rendered turn tail ends with tool bash; the burst window has [bash,read] as
+  // a baseline SUFFIX behind NEW A/NEW B, then a leading bash that collides with
+  // the rendered bash. A single tool-key overlap must NOT fake a history boundary.
+  const turnWin = [msg("assistant", "NEW TEXT A"), msg("assistant", "NEW TEXT B"), tool("bash"), tool("read"), tool("bash"), ...Array.from({ length: 95 }, (_, i) => msg("assistant", `turn text ${i}`))];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: [...suffixBaseline(), ECHO, msg("assistant", "early turn"), tool("bash", "running")], state: "working" },
+      { entries: turnWin, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst", "a lone bash tool-key overlap is not positive continuation proof");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /NEW TEXT A/, "provably-new turn text is not silently dropped");
+  assert.match(finals[0].text, /NEW TEXT B/);
+  assert.match(finals[0].text, /turn text 0/);
+  assert.match(finals[0].text, /early turn/);
+});
+
+test("N3: a healthy first-poll >100 burst ending on a baseline-suffix pair is not falsely failed", async () => {
+  // Echo never seen, nothing rendered (pre-turn). The first window is a >100
+  // burst whose END is the colliding baseline-suffix pair; the pre-turn branch
+  // must not classify it as front history with an empty tail (false red).
+  const burstA = [...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnA ${i}`)), tool("bash"), tool("read")];
+  const burstB = [tool("bash"), tool("read"), ...Array.from({ length: 98 }, (_, i) => msg("assistant", `turnB ${i}`))];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: suffixBaseline(), state: "done" },
+      { entries: burstA, state: "working" },
+      { entries: burstB, state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.equal(realign.anchor, "burst", "the pre-turn empty-tail guard keeps the provably-fresh burst");
+  assert.equal(realign.accepted, 100);
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green", "wait said done/success; no false failure");
+  assert.match(finals[0].text, /turnA 0/);
+  assert.match(finals[0].text, /turnB 0/);
+  assert.match(finals[0].text, /turnB 97/);
+});

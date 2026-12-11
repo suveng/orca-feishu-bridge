@@ -469,21 +469,42 @@ export class SessionTurnStream {
     // Front-anchored history only — a colliding run at the window end of a
     // provably-fresh first-poll burst is turn content, not a history boundary.
     const front = this.frontHistoryRun(next);
-    if (front) return { accepted: next.slice(front.end), anchor: "history" };
+    if (front) {
+      const accepted = next.slice(front.end);
+      if (accepted.length === 0) {
+        // Mirror the started branch's empty-tail guard: only provably all
+        // history when nothing new precedes the run, or the run is the WHOLE
+        // baseline. Otherwise the non-baseline prefix could be turn content
+        // (a first-poll >100 burst ending on a colliding suffix pair): keep it.
+        if (front.start === 0 || front.end - front.start === this.baseline.length) {
+          return { accepted: [], anchor: "history" };
+        }
+      } else if (front.start === 0) {
+        // Pre-turn has no rendered turn tail to prove continuation, so only a
+        // run with NO summary-prefix allowance (front.start === 0) is history;
+        // new messages before a colliding suffix pair are kept, not truncated.
+        return { accepted, anchor: "history" };
+      }
+    }
     return { accepted: [...next], anchor: "burst" };
   }
 
   /**
    * Positive proof that `accepted` (the post-history-boundary tail) continues
    * THIS turn: it overlaps the rendered turnEntries tail, or the prevWindow
-   * post-echo tail, positionally. Absence of a baseline match is NOT proof.
+   * post-echo tail, positionally. Absence of a baseline match is NOT proof, and
+   * a LONE colliding tool-name key is NOT proof either (N1): the overlap must
+   * span ≥2 entries or include a non-tool entry (message/error/other).
    */
   private continuesTurn(accepted: SessionEntry[], prevWindow: SessionEntry[], prevEcho: number): boolean {
-    if (suffixPrefixOverlap(this.turnEntries, accepted) > 0) return true;
+    const k1 = suffixPrefixOverlap(this.turnEntries, accepted);
+    if (k1 > 0 && strongOverlap(this.turnEntries.slice(-k1))) return true;
     if (prevEcho >= 0) {
       const tail = prevWindow.slice(prevEcho + 1);
-      if (prefixMatchLen(accepted, tail) > 0) return true;
-      if (suffixPrefixOverlap(tail, accepted) > 0) return true;
+      const k2 = prefixMatchLen(accepted, tail);
+      if (k2 > 0 && strongOverlap(accepted.slice(0, k2))) return true;
+      const k3 = suffixPrefixOverlap(tail, accepted);
+      if (k3 > 0 && strongOverlap(tail.slice(-k3))) return true;
     }
     return false;
   }
@@ -662,4 +683,13 @@ function suffixPrefixOverlap(a: SessionEntry[], b: SessionEntry[]): number {
     if (equal) return k;
   }
   return 0;
+}
+
+/**
+ * An overlap is genuine continuation only if it spans ≥2 entries OR includes a
+ * non-tool entry. A single colliding tool-name key (e.g. one `bash`) proves
+ * nothing — tool names recur across history and turn (N1).
+ */
+function strongOverlap(entries: SessionEntry[]): boolean {
+  return entries.length >= 2 || entries.some((entry) => entry.kind !== "tool");
 }
