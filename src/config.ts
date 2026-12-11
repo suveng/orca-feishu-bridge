@@ -11,6 +11,7 @@ import {
   DEFAULT_MIRROR_IDLE_END_MS,
   DEFAULT_MIRROR_MAX_STEPS,
   DEFAULT_MIRROR_POLL_MS,
+  DEFAULT_MIRROR_STALE_MS,
 } from "./run-mirror.ts";
 
 export type FeishuDomain = "feishu" | "lark";
@@ -90,6 +91,11 @@ export type BridgeConfig = {
   mirrorIncludeThinking: boolean;
   /** MIRROR_IDLE_MS: session silent this long = run over (default 90000). */
   mirrorIdleMs: number;
+  /**
+   * MIRROR_STALE_MS: hard backstop — a pre-created card still running this
+   * long after its forward is finalized done with a note (default 600000).
+   */
+  mirrorStaleMs: number;
   /**
    * MIRROR_BOT_CWD: the Orca bot folder the webhook run executes in; its pi
    * session directory is derived from it. Default ~/.orca/bots/gh.
@@ -210,6 +216,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     mirrorMaxSteps: parseEnvInt(env.MIRROR_MAX_STEPS, "MIRROR_MAX_STEPS", DEFAULT_MIRROR_MAX_STEPS, 1, 100),
     mirrorIncludeThinking: parseEnvFlag(env.MIRROR_INCLUDE_THINKING, "MIRROR_INCLUDE_THINKING"),
     mirrorIdleMs: parseEnvInt(env.MIRROR_IDLE_MS, "MIRROR_IDLE_MS", DEFAULT_MIRROR_IDLE_END_MS, 5_000, 3_600_000),
+    mirrorStaleMs: parseEnvInt(env.MIRROR_STALE_MS, "MIRROR_STALE_MS", DEFAULT_MIRROR_STALE_MS, 10_000, 86_400_000),
     mirrorBotCwd: env.MIRROR_BOT_CWD?.trim() || join(homedir(), ".orca", "bots", "gh"),
   };
 }

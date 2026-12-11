@@ -4,11 +4,14 @@
  * pre-created. All fakes: in-memory session files, a fake clock, a fake card
  * API and a fake `automations runs` lookup — no real bot folder, no Orca, no
  * Feishu. Covers: picking the file by session_info.name (ignoring newer
- * unrelated files), resumed-session history, the /new rotated chat (session
- * named after the chat title, not a run title), rendering rules (tool steps +
- * assistant text; never thinking/system/user by default), step and size caps,
- * partial last line mid-write, ownership vs the API writer, run end (status,
- * idle, external final) and the no-file fallback.
+ * unrelated files), reused chats (a pre-existing file whose mtime predates
+ * the forward — creation/age is never an attach criterion), resumed-session
+ * history, the /new rotated chat (session named after the chat title, not a
+ * run title), pre-forward resolution (mirrored:true only when a file was
+ * resolved), rendering rules (tool steps + assistant text; never
+ * thinking/system/user by default), step and size caps, partial last line
+ * mid-write, ownership vs the API writer, run end (status, idle, external
+ * final), the no-file fallback and the stale-card hard backstop.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -22,10 +25,13 @@ import { forwardMentionWithCard } from "../src/forwarder.ts";
 import {
   compactToolHint,
   createOrcaChatTitleLookup,
+  DEFAULT_MIRROR_STALE_MS,
   renderMirrorBody,
+  resolveMirrorTarget,
   RunMirror,
   sessionInfoName,
   sessionsDirForCwd,
+  StaleCardBackstop,
 } from "../src/run-mirror.ts";
 
 const T0 = Date.parse("2026-12-11T08:00:00.000Z");
@@ -241,6 +247,164 @@ test("a failing chat-title lookup never blocks run-title matching", async () => 
   await r.mirror.tick();
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_attached"));
   assert.ok(r.logs.some((l) => l.event === "bridge.mirror_chat_title_failed"));
+});
+
+// ---------------------------------------------------------------------------
+// Reused chat: the session file pre-exists the forward (live bug, 2026-12-11)
+// ---------------------------------------------------------------------------
+
+test("reused chat: attaches to a pre-existing file whose mtime predates the forward, then follows its growth", async () => {
+  // The chat was first used 90 min ago; pi RESUMES the same file. At forward
+  // time the run is still cold-starting, so the file's mtime is OLD — creation
+  // time and mtime must never be attach criteria.
+  const chatTitle = "Feishu: 新会话 2026-12-11T07:57:38Z";
+  const created = T0 - 90 * 60_000;
+  const files = new Map([
+    [
+      "reused.jsonl",
+      {
+        content: sessionHead(chatTitle, created) + assistant([textBlock("OLD-ANSWER from the previous run")], created + 60_000),
+        mtimeMs: created + 60_000,
+      },
+    ],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: { chatTitleFor: async (id) => (id === RUN.chatSessionId ? chatTitle : undefined) },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached, "attached although no file was created after the forward");
+  assert.equal(attached.file, "reused.jsonl");
+  assert.equal(attached.sessionName, chatTitle);
+  // The run appends to the SAME file (no new file appears).
+  files.get("reused.jsonl").content += assistant([textBlock("NEW-ANSWER on the reused chat")], T0 + 3000);
+  files.get("reused.jsonl").mtimeMs = T0 + 4000;
+  await r.mirror.tick();
+  assert.match(r.lastContent(), /NEW-ANSWER on the reused chat/);
+  assert.doesNotMatch(r.lastContent(), /OLD-ANSWER/);
+});
+
+test("reused chat: a newer unrelated file with a different title never steals the attach", async () => {
+  const chatTitle = "Feishu: 新会话 X";
+  const files = new Map([
+    ["unrelated.jsonl", { content: sessionHead("Home"), mtimeMs: T0 + 9000 }],
+    ["reused.jsonl", { content: sessionHead(chatTitle, T0 - 3600_000), mtimeMs: T0 - 3600_000 }],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: { chatTitleFor: async (id) => (id === RUN.chatSessionId ? chatTitle : undefined) },
+  });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached);
+  assert.equal(attached.file, "reused.jsonl");
+});
+
+test("only unrelated files with different titles: no attach even with fresh mtimes", async () => {
+  const files = new Map([
+    ["home.jsonl", { content: sessionHead("Home"), mtimeMs: T0 + 9000 }],
+    ["other.jsonl", { content: sessionHead("Feishu: 新会话 SOMEONE-ELSE"), mtimeMs: T0 + 9500 }],
+  ]);
+  const r = await rig({
+    files,
+    mirrorOptions: { chatTitleFor: async (id) => (id === RUN.chatSessionId ? "Feishu: 新会话 MINE" : undefined) },
+  });
+  await r.mirror.tick();
+  assert.equal(r.logs.some((l) => l.event === "bridge.mirror_attached"), false);
+  assert.equal(r.mirror.active, true, "still discovering");
+  assert.equal(r.calls.filter((c) => c.op === "putContent").length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Pre-forward resolution: mirrored:true is only promised when a file exists
+// ---------------------------------------------------------------------------
+
+test("resolveMirrorTarget: finds the reused chat's OLD file via the chat title", async () => {
+  const chatTitle = "Feishu: 新会话 X";
+  const files = new Map([
+    ["reused.jsonl", { content: sessionHead(chatTitle, T0 - 3600_000), mtimeMs: T0 - 3600_000 }],
+  ]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [RUN],
+    chatTitleFor: async (id) => (id === RUN.chatSessionId ? chatTitle : undefined),
+    fs: fakeFs(files),
+  });
+  assert.ok(target, "an old file is a valid target: pi appends on resume");
+  assert.equal(target.filePath, "/sessions/reused.jsonl");
+  assert.equal(target.sessionName, chatTitle);
+  assert.equal(target.chatSessionId, RUN.chatSessionId);
+});
+
+test("resolveMirrorTarget: an older run title sharing the chat resolves without a chat-title lookup", async () => {
+  const run5 = { ...RUN, id: "run-5", title: "Feishu: answer @mention run 5", createdAt: T0 - 1000 };
+  const files = new Map([["resumed.jsonl", { content: sessionHead(RUN.title, T0 - 3600_000), mtimeMs: T0 - 3600_000 }]]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [run5, RUN],
+    fs: fakeFs(files),
+  });
+  assert.ok(target);
+  assert.equal(target.sessionName, RUN.title);
+});
+
+test("resolveMirrorTarget: undefined when nothing matches — no run, no chat, no file, or a failing lookup", async () => {
+  const chatTitleFor = async () => "Feishu: 新会话 MINE";
+  const unrelated = new Map([["other.jsonl", { content: sessionHead("Home"), mtimeMs: T0 + 9000 }]]);
+  const base = { sessionsDir: "/sessions", chatTitleFor, fs: fakeFs(unrelated) };
+  assert.equal(await resolveMirrorTarget({ ...base, runs: async () => [] }), undefined, "no run yet");
+  assert.equal(
+    await resolveMirrorTarget({ ...base, runs: async () => [{ ...RUN, chatSessionId: undefined }] }),
+    undefined,
+    "fresh-chat automation: the new run's file does not exist yet",
+  );
+  assert.equal(await resolveMirrorTarget({ ...base, runs: async () => [RUN] }), undefined, "no file with a matching title");
+  const logs = [];
+  assert.equal(
+    await resolveMirrorTarget({ ...base, runs: async () => { throw new Error("CLI down"); }, log: (e, d) => logs.push({ event: e, ...d }) }),
+    undefined,
+  );
+  assert.ok(logs.some((l) => l.event === "bridge.mirror_target_runs_failed"));
+  assert.equal(
+    await resolveMirrorTarget({ ...base, runs: async () => [RUN], fs: { list: async () => { throw new Error("ENOENT"); }, read: async () => Buffer.alloc(0) } }),
+    undefined,
+    "sessions directory not there",
+  );
+});
+
+test("reused chat after /new: the rotated title resolves AND the mirror attaches to the same old file", async () => {
+  // /new rotated the automation into a fresh chat; that chat has been reused
+  // since, so its session file pre-exists this forward under the NEW title.
+  const rotatedTitle = "Feishu: 新会话 2026-12-11T09:00:00Z";
+  const files = new Map([
+    [
+      "rotated.jsonl",
+      {
+        content: sessionHead(rotatedTitle, T0 - 600_000) + assistant([textBlock("OLD-ROTATED answer")], T0 - 500_000),
+        mtimeMs: T0 - 500_000,
+      },
+    ],
+  ]);
+  const chatTitleFor = async (id) => (id === RUN.chatSessionId ? rotatedTitle : undefined);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [RUN],
+    chatTitleFor,
+    fs: fakeFs(files),
+  });
+  assert.ok(target, "the rotated chat title resolves");
+  assert.equal(target.sessionName, rotatedTitle);
+  const r = await rig({ files, mirrorOptions: { chatTitleFor } });
+  await r.mirror.tick();
+  const attached = r.logs.find((l) => l.event === "bridge.mirror_attached");
+  assert.ok(attached);
+  assert.equal(attached.file, "rotated.jsonl");
+  files.get("rotated.jsonl").content += assistant([textBlock("ANSWER after rotation reuse")], T0 + 3000);
+  files.get("rotated.jsonl").mtimeMs = T0 + 4000;
+  await r.mirror.tick();
+  assert.match(r.lastContent(), /ANSWER after rotation reuse/);
+  assert.doesNotMatch(r.lastContent(), /OLD-ROTATED/);
 });
 
 test("createOrcaChatTitleLookup reads the title by chat id from bot chats", async () => {
@@ -596,6 +760,187 @@ test("no mirrored key without the flag, and none when the pre-create failed", as
   assert.equal("mirrored" in captured, false, "no card to mirror into: the run creates its own");
 });
 
+test("mirrored:true only when the resolver confirmed the session file; absent otherwise", async () => {
+  const base = { webhookUrl, secret: SECRET, payload, log: () => {}, createCard: async () => ({ cardId: "card-pre" }) };
+  await forwardMentionWithCard({ ...base, resolveMirrored: async () => true });
+  assert.equal(captured.card_id, "card-pre");
+  assert.equal(captured.mirrored, true, "session file resolved: the promise is safe");
+
+  await forwardMentionWithCard({ ...base, resolveMirrored: async () => false });
+  assert.equal(captured.card_id, "card-pre");
+  assert.equal("mirrored" in captured, false, "no resolved file: the run drives the card itself");
+});
+
+test("a rejecting resolver sends no mirrored flag, and overrides a stale static flag", async () => {
+  const base = { webhookUrl, secret: SECRET, payload, log: () => {}, createCard: async () => ({ cardId: "card-pre" }) };
+  await forwardMentionWithCard({
+    ...base,
+    resolveMirrored: async () => {
+      throw new Error("CLI down");
+    },
+  });
+  assert.equal("mirrored" in captured, false);
+
+  await forwardMentionWithCard({ ...base, mirrored: true, resolveMirrored: async () => false });
+  assert.equal("mirrored" in captured, false, "the resolver wins over the static flag");
+});
+
+test("the resolver is skipped when the pre-create failed: no card, no mirrored", async () => {
+  let resolverCalled = false;
+  await forwardMentionWithCard({
+    webhookUrl,
+    secret: SECRET,
+    payload,
+    log: () => {},
+    createCard: async () => {
+      throw new Error("cardkit down");
+    },
+    resolveMirrored: async () => {
+      resolverCalled = true;
+      return true;
+    },
+  });
+  assert.equal(resolverCalled, false);
+  assert.equal("card_id" in captured, false);
+  assert.equal("mirrored" in captured, false);
+});
+
+// ---------------------------------------------------------------------------
+// Hard backstop: a card can never sit at 正在回复… forever
+// ---------------------------------------------------------------------------
+
+/** CardService + StaleCardBackstop on fakes, no mirror (the orphan case). */
+async function backstopRig({ staleMs, stopMirror, api: apiOverride } = {}) {
+  const { calls, api } = fakeApi();
+  const cards = new CardService({ api: apiOverride ?? api, log: () => {} });
+  const state = await cards.create({ chatId: "oc_chat", replyToMessageId: "om_mention" });
+  const clock = { now: T0 };
+  const logs = [];
+  const finals = [];
+  const backstop = new StaleCardBackstop({
+    cardId: state.cardId,
+    forwardTimeMs: T0,
+    cards,
+    ...(staleMs !== undefined ? { staleMs } : {}),
+    now: () => clock.now,
+    log: (event, data) => logs.push({ event, ...data }),
+    onFinal: () => finals.push("done"),
+    ...(stopMirror ? { stopMirror } : {}),
+  });
+  return {
+    cards,
+    cardId: state.cardId,
+    calls,
+    backstop,
+    logs,
+    finals,
+    clock,
+    finalCards: () => calls.filter((c) => c.op === "putCard").map((c) => c.card),
+  };
+}
+
+test("stale backstop: a card still running MIRROR_STALE_MS after its forward ends done with the note", async () => {
+  const r = await backstopRig({ staleMs: 600_000 });
+  r.clock.now = T0 + 599_000;
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, true, "not stale yet");
+  assert.equal(r.finalCards().length, 0);
+  r.clock.now = T0 + 600_000;
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, false);
+  const finalCard = r.finalCards().at(-1);
+  assert.equal(finalCard.header.title.content, "回复");
+  assert.equal(finalCard.header.template, "green");
+  assert.match(finalCard.body.elements[0].content, /实时镜像未接入/);
+  assert.deepEqual(r.finals, ["done"]);
+  assert.ok(r.logs.some((l) => l.event === "bridge.card_stale_final"));
+  assert.equal(r.cards.get(r.cardId).status, "done");
+});
+
+test("stale backstop default window is 10 minutes", async () => {
+  assert.equal(DEFAULT_MIRROR_STALE_MS, 600_000);
+  const r = await backstopRig();
+  r.clock.now = T0 + 599_999;
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, true);
+  r.clock.now = T0 + 600_000;
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, false);
+  assert.equal(r.finalCards().length, 1);
+});
+
+test("stale backstop: a card finalized earlier ends the watch without a repaint", async () => {
+  const r = await backstopRig({ staleMs: 600_000 });
+  await r.cards.final(r.cardId, "the run answered", "done");
+  const before = r.finalCards().length;
+  r.clock.now = T0 + 700_000;
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, false);
+  assert.equal(r.finalCards().length, before, "no repaint of a finalized card");
+  assert.deepEqual(r.finals, []);
+});
+
+test("stale backstop keeps partial streamed content and appends the note", async () => {
+  const r = await backstopRig({ staleMs: 600_000 });
+  await r.cards.update(r.cardId, "partial answer before the stall");
+  r.clock.now = T0 + 600_000;
+  await r.backstop.tick();
+  const body = r.finalCards().at(-1).body.elements[0].content;
+  assert.match(body, /partial answer before the stall/);
+  assert.match(body, /实时镜像未接入/);
+});
+
+test("stale backstop stops the live mirror before finalizing, and retries a failed final", async () => {
+  let stopped = 0;
+  let failOnce = true;
+  const { api } = fakeApi();
+  const wrapped = {
+    ...api,
+    putCard: async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("cardkit blip");
+      }
+      return api.putCard(...args);
+    },
+  };
+  const r = await backstopRig({ staleMs: 600_000, stopMirror: () => stopped++, api: wrapped });
+  r.clock.now = T0 + 600_000;
+  await r.backstop.tick();
+  assert.equal(stopped, 1, "the mirror was stood down first");
+  assert.equal(r.backstop.active, true, "a failed final is retried");
+  assert.ok(r.logs.some((l) => l.event === "bridge.card_stale_final_failed"));
+  await r.backstop.tick();
+  assert.equal(r.backstop.active, false);
+  assert.equal(r.cards.get(r.cardId).status, "done");
+  assert.deepEqual(r.finals, ["done"]);
+});
+
+test("orphaned card (mirror gave up, the run was told not to finalize): the backstop ends it", async () => {
+  // The live bug: mirrored:true went out, the mirror never attached, the run
+  // never finalized — the card sat at 正在回复… until the owner looked at it.
+  const r = await rig({ files: new Map(), runs: [] });
+  r.advance(10_001);
+  await r.mirror.tick(); // -> fallback
+  r.advance(61_000);
+  await r.mirror.tick(); // -> run_unknown, mirror ended, card still running
+  assert.equal(r.mirror.active, false);
+  assert.equal(r.cards.get(r.cardId).status, "running");
+  const backstop = new StaleCardBackstop({
+    cardId: r.cardId,
+    forwardTimeMs: T0,
+    cards: r.cards,
+    staleMs: 600_000,
+    now: () => T0 + 600_000,
+    log: () => {},
+    stopMirror: () => r.mirror.stop(),
+  });
+  await backstop.tick();
+  assert.equal(r.cards.get(r.cardId).status, "done");
+  const finalCard = r.finalCards().at(-1);
+  assert.match(finalCard.body.elements[0].content, /实时镜像未接入/);
+});
+
 // ---------------------------------------------------------------------------
 // The prompt the run follows: README §4 and setup guidance carry the mirror rule
 // ---------------------------------------------------------------------------
@@ -629,13 +974,14 @@ const REQUIRED_ENV = {
   BRIDGE_SECRET: "secret",
 };
 
-test("mirror config defaults: on, 1500ms, 12 steps, thinking off, 90s idle, gh bot folder", () => {
+test("mirror config defaults: on, 1500ms, 12 steps, thinking off, 90s idle, 10min stale, gh bot folder", () => {
   const config = loadConfig(REQUIRED_ENV);
   assert.equal(config.mirrorEnabled, true);
   assert.equal(config.mirrorPollMs, 1500);
   assert.equal(config.mirrorMaxSteps, 12);
   assert.equal(config.mirrorIncludeThinking, false);
   assert.equal(config.mirrorIdleMs, 90_000);
+  assert.equal(config.mirrorStaleMs, 600_000);
   assert.match(config.mirrorBotCwd, /\.orca\/bots\/gh$/);
 });
 
@@ -647,6 +993,7 @@ test("mirror config overrides and validation", () => {
     MIRROR_MAX_STEPS: "5",
     MIRROR_INCLUDE_THINKING: "on",
     MIRROR_IDLE_MS: "30000",
+    MIRROR_STALE_MS: "1200000",
     MIRROR_BOT_CWD: "/tmp/bot",
   });
   assert.equal(config.mirrorEnabled, false);
@@ -654,10 +1001,12 @@ test("mirror config overrides and validation", () => {
   assert.equal(config.mirrorMaxSteps, 5);
   assert.equal(config.mirrorIncludeThinking, true);
   assert.equal(config.mirrorIdleMs, 30_000);
+  assert.equal(config.mirrorStaleMs, 1_200_000);
   assert.equal(config.mirrorBotCwd, "/tmp/bot");
   assert.throws(() => loadConfig({ ...REQUIRED_ENV, MIRROR_POLL_MS: "abc" }), /MIRROR_POLL_MS/);
   assert.throws(() => loadConfig({ ...REQUIRED_ENV, MIRROR_MAX_STEPS: "0" }), /MIRROR_MAX_STEPS/);
   assert.throws(() => loadConfig({ ...REQUIRED_ENV, MIRROR_RUN: "maybe" }), /MIRROR_RUN/);
+  assert.throws(() => loadConfig({ ...REQUIRED_ENV, MIRROR_STALE_MS: "9999" }), /MIRROR_STALE_MS/);
 });
 
 test("sessionsDirForCwd matches pi's directory naming", () => {

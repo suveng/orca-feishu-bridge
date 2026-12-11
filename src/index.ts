@@ -28,7 +28,15 @@ import { captureNotifyChatId } from "./notify-chat.ts";
 import { createNewChatPanel } from "./new-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
 import { ReactionService } from "./reactions.ts";
-import { createNodeMirrorFs, createOrcaChatTitleLookup, createOrcaRunsLookup, RunMirror, sessionsDirForCwd } from "./run-mirror.ts";
+import {
+  createNodeMirrorFs,
+  createOrcaChatTitleLookup,
+  createOrcaRunsLookup,
+  resolveMirrorTarget,
+  RunMirror,
+  sessionsDirForCwd,
+  StaleCardBackstop,
+} from "./run-mirror.ts";
 import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
 import { logMaxBytes, rotateLogIfNeeded, servicePaths } from "./service.ts";
@@ -205,6 +213,19 @@ async function main(): Promise<void> {
       // The "正在回复…" card lands now, not after the run's ~25s cold start;
       // its id rides in the webhook body so the run updates this same card.
       const forwardTimeMs = Date.now();
+      // Resolve the session file the mirror would attach to BEFORE the forward
+      // (runs in parallel with the card pre-create): mirrored:true is only
+      // promised when the file already exists — a reused chat's file may be
+      // old, but it must be there. Otherwise the run drives the card itself.
+      const mirrorTargetPromise = config.mirrorEnabled
+        ? resolveMirrorTarget({
+            sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
+            runs: runsLookup,
+            chatTitleFor,
+            fs: mirrorFs,
+            log,
+          })
+        : undefined;
       let mirroredCardId: string | undefined;
       await forwardMentionWithCard({
         webhookUrl: config.orcaWebhookUrl,
@@ -216,12 +237,21 @@ async function main(): Promise<void> {
           mirroredCardId = card.cardId;
           return card;
         },
-        mirrored: config.mirrorEnabled,
+        ...(mirrorTargetPromise ? { resolveMirrored: async () => Boolean(await mirrorTargetPromise) } : {}),
       });
-      // With a card in hand, mirror the run into it: the body carried
-      // mirrored:true, so the prompt tells the run not to stream itself.
-      if (config.mirrorEnabled && mirroredCardId) {
-        const mirror = new RunMirror({
+      const mirrorTarget = mirrorTargetPromise ? await mirrorTargetPromise : undefined;
+      // With a card in hand AND a resolved session file, mirror the run into
+      // it: the body carried mirrored:true, so the prompt tells the run not to
+      // stream itself. Without a resolved file no mirrored flag went out and
+      // the run drives the card — the mirror must not claim it.
+      let mirror: RunMirror | undefined;
+      if (config.mirrorEnabled && mirroredCardId && mirrorTarget) {
+        log("bridge.mirror_expected", {
+          cardId: mirroredCardId,
+          file: mirrorTarget.filePath,
+          sessionName: mirrorTarget.sessionName,
+        });
+        const activeMirror = new RunMirror({
           cardId: mirroredCardId,
           messageId: payload.message_id,
           forwardTimeMs,
@@ -237,11 +267,30 @@ async function main(): Promise<void> {
           idleEndMs: config.mirrorIdleMs,
           onFinal: (outcome) => void reactions.settle(payload.message_id, outcome),
         });
-        mirrors.add(mirror);
-        void mirror
+        mirror = activeMirror;
+        mirrors.add(activeMirror);
+        void activeMirror
           .start()
           .catch((error: unknown) => log("bridge.mirror_error", { cardId: mirroredCardId, error: errorMessage(error) }))
-          .finally(() => mirrors.delete(mirror));
+          .finally(() => mirrors.delete(activeMirror));
+      }
+      // Hard backstop: no pre-created card may sit at 正在回复… forever, even
+      // when the mirror never attached and the run never finalized.
+      if (mirroredCardId) {
+        const backstop = new StaleCardBackstop({
+          cardId: mirroredCardId,
+          forwardTimeMs,
+          cards: cardService,
+          staleMs: config.mirrorStaleMs,
+          log,
+          stopMirror: () => mirror?.stop(),
+          onFinal: () => void reactions.settle(payload.message_id, "done"),
+        });
+        backstops.add(backstop);
+        void backstop
+          .start()
+          .catch((error: unknown) => log("bridge.card_stale_error", { cardId: mirroredCardId, error: errorMessage(error) }))
+          .finally(() => backstops.delete(backstop));
       }
     },
     onCardAction: (event) => bridgeHandlers().onCardAction(event),
@@ -263,6 +312,7 @@ async function main(): Promise<void> {
   // into a fresh chat, the session file matches the chat title, not a run title.
   const chatTitleFor = createOrcaChatTitleLookup(mirrorRunner, config.botName);
   const mirrors = new Set<RunMirror>();
+  const backstops = new Set<StaleCardBackstop>();
 
   // Shared by the instant pre-create on mention and POST /card/create: the
   // card's message id counts as a bot message for REPLY_TRIGGER.
@@ -331,6 +381,7 @@ async function main(): Promise<void> {
     mirrorMaxSteps: config.mirrorMaxSteps,
     mirrorIncludeThinking: config.mirrorIncludeThinking,
     mirrorBotCwd: config.mirrorBotCwd,
+    mirrorStaleMs: config.mirrorStaleMs,
   });
 
   try {
@@ -346,6 +397,7 @@ async function main(): Promise<void> {
     stopping = true;
     log("bridge.stopping", { signal });
     for (const mirror of mirrors) mirror.stop();
+    for (const backstop of backstops) backstop.stop();
     await server.close();
     await feishu.stop();
     sentMessages.dispose();

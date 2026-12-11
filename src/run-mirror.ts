@@ -29,6 +29,21 @@
  * pi actually names a session after its CHAT's title, so after /new rotates
  * the automation into a fresh chat ("Feishu: 新会话 …") the run chat's title
  * (orca bot chats) is accepted as well — no run title equals it then.
+ * A reused chat's file was CREATED long before the forward and may sit idle
+ * through the run's cold start: file age (creation or mtime) is NEVER an
+ * attach criterion — the title match, scoped to the run's chat, picks the
+ * file; liveness is enforced afterwards by the run status + idle backstop.
+ *
+ * mirrored:true is only promised when the file is resolved BEFORE the forward
+ * (resolveMirrorTarget): the automation is pinned to a chat, so the latest
+ * run's chatSessionId names the chat the new run resumes, and its session
+ * file (named after the chat title) must already exist. Without a resolved
+ * file the webhook carries no mirrored flag and the run drives the card
+ * itself, exactly as before the mirror existed.
+ *
+ * Hard backstop (StaleCardBackstop): ANY pre-created card still running
+ * MIRROR_STALE_MS (default 10 min) after its forward is finalized done with a
+ * short note — a card can never sit at 正在回复… forever, whatever failed.
  *
  * Ownership: while the mirror is active it owns the card content —
  * CardService ignores /card/update from the API (the agent must not stream
@@ -58,6 +73,8 @@ export const DEFAULT_MIRROR_POLL_MS = 1_500;
 export const DEFAULT_MIRROR_DISCOVERY_TIMEOUT_MS = 10_000;
 /** Session file silent this long = the run is over (backstop; long tool calls write nothing). */
 export const DEFAULT_MIRROR_IDLE_END_MS = 90_000;
+/** A card still running this long after its forward is finalized by the stale backstop. */
+export const DEFAULT_MIRROR_STALE_MS = 600_000;
 /** Render at most this many tool steps (the newest ones). */
 export const DEFAULT_MIRROR_MAX_STEPS = 12;
 /** Refresh the run status every Nth tick (each refresh spawns the orca CLI). */
@@ -429,8 +446,13 @@ export class RunMirror {
     } catch {
       return; // directory not there (yet): try again next tick
     }
+    // A reused chat's session file was created long before this forward and
+    // pi appends to the SAME file on resume; it may even sit idle through the
+    // run's cold start. File age/creation/mtime is NEVER a rejection criterion
+    // — the title match (scoped to the run's chat) picks the file, newest
+    // mtime first so a live file wins over an abandoned namesake.
     const candidates = files
-      .filter((file) => file.name.endsWith(".jsonl") && file.mtimeMs >= this.options.forwardTimeMs - 2_000)
+      .filter((file) => file.name.endsWith(".jsonl"))
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const file of candidates) {
       const path = join(this.options.sessionsDir, file.name);
@@ -698,6 +720,179 @@ export class RunMirror {
 
   private log(event: string, data: Record<string, unknown> = {}): void {
     this.options.log(event, { cardId: this.options.cardId, messageId: this.options.messageId, ...data });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-forward resolution: may the bridge promise mirrored:true?
+// ---------------------------------------------------------------------------
+
+export type MirrorTarget = { filePath: string; sessionName: string; chatSessionId: string };
+
+/**
+ * Resolve the session file the mirror will attach to, BEFORE the forward.
+ * The automation is pinned to a chat, so the latest run's chatSessionId names
+ * the chat the new run resumes; pi's session file is named after that chat's
+ * title (or an older run title sharing the chat). The file may be arbitrarily
+ * old — a reused chat's file is created once and appended to on every resume,
+ * so age is never a rejection criterion, only the title match is.
+ * Returns undefined (never throws) when no file can be resolved: the caller
+ * must then send NO mirrored flag and let the run drive the card itself.
+ */
+export async function resolveMirrorTarget(options: {
+  sessionsDir: string;
+  runs: RunsLookup;
+  chatTitleFor?: ChatTitleLookup;
+  fs?: MirrorFs;
+  log?: (event: string, data?: Record<string, unknown>) => void;
+}): Promise<MirrorTarget | undefined> {
+  const fs = options.fs ?? createNodeMirrorFs();
+  const log = options.log ?? (() => {});
+  let runs: MirrorRun[];
+  try {
+    runs = await options.runs();
+  } catch (error) {
+    log("bridge.mirror_target_runs_failed", { error: errorMessage(error) });
+    return undefined;
+  }
+  const latest = [...runs].sort(
+    (a, b) => (b.createdAt ?? b.startedAt ?? 0) - (a.createdAt ?? a.startedAt ?? 0),
+  )[0];
+  const chatSessionId = latest?.chatSessionId;
+  // No run yet, or a fresh-chat automation (each run gets its own chat): the
+  // new run's session file does not exist yet, nothing to pre-resolve.
+  if (!latest || !chatSessionId) return undefined;
+  const titles = new Set(
+    runs.filter((run) => run.chatSessionId === chatSessionId).map((run) => run.title),
+  );
+  if (options.chatTitleFor) {
+    try {
+      const title = await options.chatTitleFor(chatSessionId);
+      if (title) titles.add(title);
+    } catch (error) {
+      log("bridge.mirror_chat_title_failed", { error: errorMessage(error) });
+    }
+  }
+  let files: MirrorFileStat[];
+  try {
+    files = await fs.list(options.sessionsDir);
+  } catch {
+    return undefined; // sessions directory not there (yet)
+  }
+  const candidates = files
+    .filter((file) => file.name.endsWith(".jsonl"))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const file of candidates) {
+    const path = join(options.sessionsDir, file.name);
+    let head: Buffer;
+    try {
+      head = await fs.read(path, 0, 16_384);
+    } catch {
+      continue;
+    }
+    const name = sessionInfoName(head);
+    if (name && titles.has(name)) return { filePath: path, sessionName: name, chatSessionId };
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Hard backstop: no card may sit at 正在回复… forever
+// ---------------------------------------------------------------------------
+
+/** The short note the stale backstop leaves on the card it finalizes. */
+export const STALE_CARD_NOTE = "实时镜像未接入，卡片已自动结束；完整回复请查看 Orca 会话。";
+
+export type StaleCardBackstopOptions = {
+  cardId: string;
+  forwardTimeMs: number;
+  cards: CardService;
+  /** Finalize the card when it is still running this long after the forward. */
+  staleMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  log: (event: string, data?: Record<string, unknown>) => void;
+  /** Stop the live mirror (if any) before the backstop repaints the card. */
+  stopMirror?: () => void;
+  /** Settle the mention's ack reaction after the backstop finalized. */
+  onFinal?: () => void;
+};
+
+/**
+ * Watches ONE pre-created card: if it is still running staleMs after its
+ * forward — the mirror never attached, the run never finalized, anything —
+ * it is finalized done with a short note saying the live mirror did not
+ * attach. A card finalized earlier (by the mirror, the run or the stop
+ * button) ends the watch without a repaint.
+ */
+export class StaleCardBackstop {
+  private readonly options: StaleCardBackstopOptions;
+  private readonly staleMs: number;
+  private readonly pollMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private done = false;
+
+  constructor(options: StaleCardBackstopOptions) {
+    this.options = options;
+    this.staleMs = options.staleMs ?? DEFAULT_MIRROR_STALE_MS;
+    this.pollMs = options.pollMs ?? 5_000;
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  }
+
+  get active(): boolean {
+    return !this.done;
+  }
+
+  /** Poll until the card is final or the backstop fired. Never throws. */
+  async start(): Promise<void> {
+    while (!this.done) {
+      try {
+        await this.tick();
+      } catch (error) {
+        this.options.log("bridge.card_stale_error", { cardId: this.options.cardId, error: errorMessage(error) });
+      }
+      if (this.done) break;
+      await this.sleep(this.pollMs);
+    }
+  }
+
+  stop(): void {
+    this.done = true;
+  }
+
+  /** One pass. Public so tests can drive it with a fake clock. */
+  async tick(): Promise<void> {
+    if (this.done) return;
+    let state;
+    try {
+      state = this.options.cards.get(this.options.cardId);
+    } catch {
+      this.done = true; // card gone (evicted / process state lost): nothing to watch
+      return;
+    }
+    if (state.status !== "running") {
+      this.done = true; // finalized by the mirror, the run or the stop button
+      return;
+    }
+    if (this.now() - this.options.forwardTimeMs < this.staleMs) return;
+    this.options.stopMirror?.();
+    const text = state.fullText.trim() ? `${state.fullText}\n\n---\n\n${STALE_CARD_NOTE}` : STALE_CARD_NOTE;
+    try {
+      await this.options.cards.final(this.options.cardId, text, "done");
+    } catch (error) {
+      // Retry next tick: the card must end final.
+      this.options.log("bridge.card_stale_final_failed", { cardId: this.options.cardId, error: errorMessage(error) });
+      return;
+    }
+    this.options.log("bridge.card_stale_final", {
+      cardId: this.options.cardId,
+      waitedMs: this.now() - this.options.forwardTimeMs,
+    });
+    this.options.onFinal?.();
+    this.done = true;
   }
 }
 

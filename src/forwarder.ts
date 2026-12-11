@@ -125,6 +125,13 @@ export async function forwardMentionWithCard(options: {
   retryDelaysMs?: readonly number[];
   /** Send mirrored:true alongside card_id (the bridge mirrors the run itself). */
   mirrored?: boolean;
+  /**
+   * Resolve whether the mirror can actually attach (the run's session file
+   * exists) AFTER the card pre-create, BEFORE the forward. Overrides the
+   * static `mirrored` flag; a rejection or false means NO mirrored key, so
+   * the run drives the card itself. Never delays or blocks the card itself.
+   */
+  resolveMirrored?: () => Promise<boolean>;
 }): Promise<void> {
   let cardId: string | undefined;
   try {
@@ -139,13 +146,23 @@ export async function forwardMentionWithCard(options: {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+  // mirrored:true is a promise that the bridge finalizes the card; only make
+  // it when the mirror's session file was actually resolved.
+  let mirrored = options.mirrored ?? false;
+  if (cardId && options.resolveMirrored) {
+    try {
+      mirrored = await options.resolveMirrored();
+    } catch {
+      mirrored = false;
+    }
+  }
   await forwardMention({
     webhookUrl: options.webhookUrl,
     secret: options.secret,
     payload: options.payload,
     log: options.log,
     ...(cardId ? { cardId } : {}),
-    ...(options.mirrored ? { mirrored: true } : {}),
+    ...(mirrored ? { mirrored: true } : {}),
     ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
   });
 }

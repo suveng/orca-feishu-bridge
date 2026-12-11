@@ -164,6 +164,7 @@ Reference only — setup maintains this file:
 | `MIRROR_MAX_STEPS` | **Optional.** Newest tool steps rendered on the card, default `12` (1–100) |
 | `MIRROR_INCLUDE_THINKING` | **Optional.** `on`/`off` (default `off`): also render the model's thinking blocks as progress lines |
 | `MIRROR_IDLE_MS` | **Optional.** Session file silent this long = run over, default `90000` (backstop; long tool calls write nothing) |
+| `MIRROR_STALE_MS` | **Optional.** Hard backstop: a pre-created card still running this long after its forward is finalized `done` with a note that the live mirror did not attach, default `600000` (10 min, 10000–86400000) |
 | `MIRROR_BOT_CWD` | **Optional.** The Orca bot folder the webhook run executes in; its pi session directory is derived from it. Default `~/.orca/bots/gh` |
 | `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory. The directory of this file is the instance dir for the connection lock and the LaunchAgent (§6) |
 | `BRIDGE_LOCKS_FILE` | **Optional.** Connection-lock file; default `~/.orca-feishu-bridge/locks.json`. Machine-global on purpose (§6.1) |
@@ -233,7 +234,7 @@ body field):
 | `chat_type` | yes | `group` or `p2p` |
 | `bridge_secret` | yes | The shared secret; the automation's `where=` matches it (header-based filters don't work: Orca excludes credential-like headers from webhook filter paths) |
 | `card_id` | only when the bridge pre-created the streaming card (the normal case) | Id of the 正在回复… card already posted in the thread; the run streams into it with `/card/update` + `/card/final` instead of calling `/card/create`. Absent when the pre-create failed — then the run creates its own card as before |
-| `mirrored` | only when `card_id` is present and `MIRROR_RUN` is on | The bridge mirrors the run into that card itself (tool steps + assistant text, live from the session file). The prompt (§4) tells the run: do NOT POST `/card/update` or `/card/final` yourself, just answer normally |
+| `mirrored` | only when `card_id` is present, `MIRROR_RUN` is on **and** the run's session file was resolved before the forward | The bridge mirrors the run into that card itself (tool steps + assistant text, live from the session file). The prompt (§4) tells the run: do NOT POST `/card/update` or `/card/final` yourself, just answer normally. When no session file could be resolved the flag is absent and the run drives the card as before |
 | `text` | yes | Message text with the bot's @mention removed; **empty** when the message is only an attachment |
 | `quote` | only when the message quotes/replies to something | Plain text of the parent message, capped at 8000 chars (interactive cards are flattened to their text) |
 | `attachments` | only when the message (or the quoted message) carries files | Images/files/zips already downloaded to disk |
@@ -292,7 +293,18 @@ How it works (`src/run-mirror.ts`):
   title (`orca bot chats`) is accepted too: after `/new` rotates the
   automation into a fresh chat (§3.4) the session is named
   `Feishu: 新会话 …` — no run title equals it, the chat title does.
-  A newer unrelated file (the bot's Home chat, another run) is ignored.
+  A reused chat's file was **created long before the forward** and pi appends
+  to the SAME file on resume, so file age (creation time or mtime) is never
+  an attach criterion — the title match, scoped to the run's chat, picks the
+  file (newest mtime first). A newer unrelated file (the bot's Home chat,
+  another run) is ignored.
+- **`mirrored:true` is only promised when it can be kept**: before the
+  forward the bridge resolves the expected session file
+  (`resolveMirrorTarget` — the latest run's `chatSessionId` names the chat
+  the automation is pinned to, its title names the session file). Only when
+  that file exists does the webhook carry `mirrored:true` and the mirror
+  claim the card; otherwise no flag goes out and the run drives the card
+  itself, exactly as before the mirror existed.
 - **Why tail the file at all** — the supported read paths were checked first:
   `orca search --scope conversation --since` is snippet search over an async
   index (can lag, excludes tool output, no incremental cursor); `orca bot
@@ -317,6 +329,11 @@ How it works (`src/run-mirror.ts`):
   watching the run outcome, finalizing from the run's output snapshot if the
   card is still running when the run ends. A card is never left saying
   正在回复… because of the mirror.
+- **Hard backstop**: ANY pre-created card still running `MIRROR_STALE_MS`
+  (default 10 min) after its forward is finalized `done` with a short note
+  saying the live mirror did not attach (`bridge.card_stale_final`) — even
+  if the mirror never attached, gave up, or the run never finalized. A card
+  finalized earlier ends the watch without a repaint.
 - **Limits**: at most `MIRROR_MAX_STEPS` (default 12) newest steps are shown
   (older ones collapse into `…(N earlier steps omitted)`), each argument hint
   is capped at 100 chars, and the text is fitted into the bytes the progress
@@ -326,6 +343,8 @@ How it works (`src/run-mirror.ts`):
 Log lines: `bridge.mirror_attached`, `bridge.mirror_final`,
 `bridge.mirror_unavailable`, `bridge.mirror_fallback_final`,
 `bridge.mirror_stopped`, `bridge.mirror_error`,
+`bridge.mirror_expected` (the session file resolved before the forward),
+`bridge.card_stale_final` (the hard backstop fired),
 `bridge.mirror_chat_title_failed` (the chat-title lookup is best effort;
 run-title matching still works without it).
 
