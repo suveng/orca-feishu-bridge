@@ -1,7 +1,10 @@
 /**
  * Orca side of the bridge: POST the mention payload to the automation's
- * webhook URL. The automation filters on the X-Bridge-Secret header and folds
- * same-thread calls with subject-from=body.root_id.
+ * webhook URL. The automation filters on body.bridge_secret and folds
+ * same-thread calls with subject-from=body.root_id. Orca excludes
+ * credential-like headers from webhook filter paths (and relays may strip
+ * them), so the secret must also travel in the JSON body; the
+ * X-Bridge-Secret header is kept for compatibility with older rules.
  */
 import type { MentionPayload } from "./feishu.ts";
 
@@ -13,13 +16,15 @@ export async function forwardMention(options: {
   payload: MentionPayload;
   log: (event: string, data?: Record<string, unknown>) => void;
 }): Promise<void> {
-  const body = JSON.stringify(options.payload);
+  // The secret rides in the body because Orca's `where=` cannot see
+  // credential-like headers such as x-bridge-secret.
+  const body = JSON.stringify({ ...options.payload, bridge_secret: options.secret });
   const res = await fetch(options.webhookUrl, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      // Orca's webhook rule matches on this header, so a stray caller cannot
-      // start the automation.
+      // Kept for automations still filtering on the header; new rules match
+      // body.bridge_secret instead.
       "x-bridge-secret": options.secret,
     },
     body,

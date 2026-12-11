@@ -181,8 +181,11 @@ means the env came from the process environment instead of a file — set
 
 ## 3. What the bridge sends to Orca
 
-On a group @mention (or any DM), the bridge POSTs JSON to `ORCA_WEBHOOK_URL`
-with the header `X-Bridge-Secret: $BRIDGE_SECRET`:
+On a group @mention (or any DM), the bridge POSTs JSON to `ORCA_WEBHOOK_URL`.
+The shared secret travels in the body as `bridge_secret` (and, for
+compatibility, in the header `X-Bridge-Secret: $BRIDGE_SECRET` — but Orca's
+webhook filters cannot see credential-like headers, so rules must match the
+body field):
 
 ```json
 {
@@ -192,6 +195,7 @@ with the header `X-Bridge-Secret: $BRIDGE_SECRET`:
   "sender_name": "Alice",
   "sender_open_id": "ou_xxx",
   "chat_type": "group",
+  "bridge_secret": "<BRIDGE_SECRET>",
   "text": "帮我看看这个报错",
   "quote": "（上一条被引用的消息，纯文本，最多 8000 字符）",
   "attachments": [
@@ -212,6 +216,7 @@ with the header `X-Bridge-Secret: $BRIDGE_SECRET`:
 | `root_id` | yes | Thread root; the automation's `subject-from=body.root_id` folds on it |
 | `sender_name` / `sender_open_id` | yes | Who wrote it (`sender_name` falls back to the open_id without `contact:user.base:readonly`) |
 | `chat_type` | yes | `group` or `p2p` |
+| `bridge_secret` | yes | The shared secret; the automation's `where=` matches it (header-based filters don't work: Orca excludes credential-like headers from webhook filter paths) |
 | `text` | yes | Message text with the bot's @mention removed; **empty** when the message is only an attachment |
 | `quote` | only when the message quotes/replies to something | Plain text of the parent message, capped at 8000 chars (interactive cards are flattened to their text) |
 | `attachments` | only when the message (or the quoted message) carries files | Images/files/zips already downloaded to disk |
@@ -451,8 +456,9 @@ pi 版的 `/sched`、`/model` 有自己的任务库和会话级模型；这里�
 The automation owns the webhook: `npm run setup` asks for its URL, so if it does
 not exist yet, create it during setup (the command is printed right before the
 URL prompt) or run `npm run setup` again afterwards. It only starts when the
-header matches the shared secret, and it folds same-thread calls by
-`body.root_id`. The secret is read from `.env`, so it never has to be pasted:
+body's `bridge_secret` matches the shared secret, and it folds same-thread
+calls by `body.root_id`. The secret is read from `.env`, so it never has to be
+pasted:
 
 ```sh
 set -a; . ./.env; set +a
@@ -460,7 +466,7 @@ set -a; . ./.env; set +a
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on "webhook.call where=\"headers.x-bridge-secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \
+  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \
   --prompt '<see the prompt template below>'
 ```
 
@@ -471,9 +477,14 @@ Notes:
 
 - Replace `<your-bot>` with the bot that should do the work (`orca bot list`).
   `--on` replaces `--trigger`; this automation has no schedule.
-- `where="headers.x-bridge-secret = $BRIDGE_SECRET"` is the auth filter (the
-  printed command reads the secret from `.env`). Keep the `--on` value in double
-  quotes inside the shell: it contains spaces.
+- `where="body.bridge_secret = $BRIDGE_SECRET"` is the auth filter (the
+  printed command reads the secret from `.env`). Do **not** filter on
+  `headers.x-bridge-secret`: Orca excludes credential-like headers from webhook
+  filter paths (the rule would report "the call has no headers.x-bridge-secret"
+  even though the bridge sends it), and the hooks.orca.dev relay may strip it
+  too. The bridge still sends the header for compatibility, but the body field
+  is the reliable path. Keep the `--on` value in double quotes inside the
+  shell: it contains spaces.
 - `subject-from=body.root_id` is what folds a thread into one run.
 - `pick=` keeps the prompt small; every entry is a full path (`body.chat_id`,
   not `chat_id` — Orca rejects bare keys as not-a-path). The full body is also

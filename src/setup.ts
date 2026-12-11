@@ -583,7 +583,7 @@ async function main(): Promise<void> {
     console.log("so the secret is never printed or pasted):");
     console.log("  set -a; . ./.env; set +a");
     console.log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
-    console.log('    --on "webhook.call where=\\"headers.x-bridge-secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \\');
+    console.log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \\');
     console.log("    --prompt '<paste the prompt from README §4>'");
     console.log("Then click Copy URL on the new automation card and paste it here.");
   };
