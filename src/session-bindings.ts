@@ -21,7 +21,7 @@
  * its own session; why not root_id alone: message ids are only unique within
  * the app, and the chat id makes a key readable in logs and in /where.
  */
-import { isValidSessionId } from "./orca-session.ts";
+import { isValidSessionId, ORCA_SESSION_ADDRESS_PREFIX } from "./orca-session.ts";
 import type { SentMessageStore } from "./sent-messages.ts";
 
 /** The top-level state-file key this store owns. */
@@ -123,10 +123,15 @@ export class SessionBindingStore {
   bind(key: string, binding: SessionBinding): boolean {
     if (!parseBindingKey(key)) throw new Error(`not a conversation key: ${key}`);
     if (!isValidSessionId(binding.sessionId)) throw new Error(`not an Orca session id: ${binding.sessionId}`);
+    // Normalize to the bare lowercase UUID: /session/bind accepts the prefixed
+    // form too, and boundSessionIds()/idempotency compare against bare chat ids.
+    const raw = binding.sessionId.trim();
+    const sessionId = (raw.startsWith(ORCA_SESSION_ADDRESS_PREFIX) ? raw.slice(ORCA_SESSION_ADDRESS_PREFIX.length) : raw).toLowerCase();
+    const normalized: SessionBinding = { ...binding, sessionId };
     const existing = this.get(key);
-    if (existing && existing.sessionId === binding.sessionId && existing.title === binding.title) return false;
+    if (existing && existing.sessionId === sessionId && existing.title === normalized.title) return false;
     const map = this.map();
-    map[key] = binding;
+    map[key] = normalized;
     this.store.setExtra(BINDINGS_STATE_KEY, map);
     return true;
   }

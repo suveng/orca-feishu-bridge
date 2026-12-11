@@ -26,7 +26,9 @@ import type { CardService } from "./card-kit.ts";
 import { buildUnboundCard } from "./chats-card.ts";
 import {
   diffSessionEntries,
+  entryKey,
   readAgentSession,
+  refreshToolStates,
   sendAgentMessage,
   waitAgentTurn,
   MAX_READ_LIMIT,
@@ -225,6 +227,11 @@ export class SessionTurnStream {
   private lastState: string | undefined;
   /** Only this turn's entries — old history is never rendered. */
   private turnEntries: SessionEntry[] = [];
+  /** Content keys of the pre-send baseline: history that must never render. */
+  private baselineKeys = new Set<string>();
+  private baselineEstablished = false;
+  /** A rewritten window left nothing provably this turn's: end honestly. */
+  private unalignable = false;
 
   constructor(options: TurnStreamOptions) {
     this.options = options;
@@ -242,16 +249,24 @@ export class SessionTurnStream {
     const { run, sessionId, cardId } = this.options;
     try {
       // Baseline BEFORE the send: everything already in the chat is history.
-      // One retry: without a baseline the first poll would render old history.
+      // One retry — and if neither read lands, do NOT send: without a baseline
+      // the first poll would treat the whole window as fresh and replay old
+      // answers into the card (and into the final "done" text).
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           const baseline = await readAgentSession(run, sessionId, { limit: MAX_READ_LIMIT });
           this.lastRead = baseline.entries;
           this.lastState = baseline.state;
+          this.baselineKeys = new Set(baseline.entries.map(entryKey));
+          this.baselineEstablished = true;
           break;
         } catch (error) {
           this.log("bridge.session_baseline_failed", { attempt, error: errorMessage(error) });
         }
+      }
+      if (!this.baselineEstablished) {
+        await this.finish("failed", "无法读取会话基线（agent read 两次失败），消息未发送；请稍后重试");
+        return;
       }
 
       let requestId: string;
@@ -296,7 +311,7 @@ export class SessionTurnStream {
           return; // stop button / external final wins
         }
         await this.pollOnce();
-        if (waitOutcome || this.now() >= deadline) break;
+        if (waitOutcome || this.unalignable || this.now() >= deadline) break;
         await this.sleep(this.options.pollMs);
       }
       await waiter;
@@ -328,8 +343,17 @@ export class SessionTurnStream {
     this.lastState = read.state;
 
     if (diff.realigned) {
-      this.log("bridge.session_realigned", { entries: read.entries.length });
-      this.turnEntries = [...diff.fresh];
+      // The window was rewritten mid-history (compaction, a non-prefix edit).
+      // Never replay it wholesale: only entries AFTER the last one whose key
+      // is in the pre-send baseline can provably belong to this turn. With
+      // nothing provably fresh, keep what was rendered and end honestly.
+      const accepted = this.freshAfterBaseline(diff.fresh);
+      this.log("bridge.session_realigned", { entries: read.entries.length, accepted: accepted.length });
+      if (accepted.length === 0) {
+        this.unalignable = true;
+      } else {
+        this.turnEntries = accepted;
+      }
     } else {
       if (diff.replaceTail.length > 0) {
         this.turnEntries.splice(-diff.replaceTail.length, diff.replaceTail.length, ...diff.replaceTail);
@@ -337,7 +361,19 @@ export class SessionTurnStream {
       this.turnEntries.push(...diff.fresh);
     }
     while (this.turnEntries.length > MAX_TURN_ENTRIES) this.turnEntries.shift();
+    // Identity keys ignore tool state, so a lone running → completed change
+    // yields no diff entries: refresh states from the newest window.
+    refreshToolStates(this.turnEntries, this.lastRead);
     await this.pushRender();
+  }
+
+  /** Entries after the last baseline-matching position (none = nothing provably fresh). */
+  private freshAfterBaseline(entries: SessionEntry[]): SessionEntry[] {
+    let lastBaseline = -1;
+    for (let i = 0; i < entries.length; i += 1) {
+      if (this.baselineKeys.has(entryKey(entries[i]!))) lastBaseline = i;
+    }
+    return entries.slice(lastBaseline + 1);
   }
 
   private async pushRender(): Promise<void> {
@@ -370,6 +406,9 @@ export class SessionTurnStream {
   }
 
   private decideEnd(wait: AgentWaitResult | undefined): { status: CardFinalStatus; reason?: string } {
+    if (this.unalignable) {
+      return { status: "failed", reason: "会话历史在回合中被重写（压缩/替换），无法证明哪些输出属于本回合；已停止渲染，请在 Orca 里查看该会话" };
+    }
     if (!wait) return { status: "failed", reason: "the turn ended without a wait result" };
     switch (wait.status) {
       case "done":

@@ -19,7 +19,10 @@
  * a message only {kind, role, text}. Incremental rendering therefore needs its
  * own dedupe: `diffSessionEntries` aligns the previous poll's tail against the
  * new list (content keys, longest overlap first) and reports what is fresh and
- * what was updated in place (a streaming message growing, a tool finishing).
+ * what was updated in place (a streaming message growing). Tool STATE is
+ * excluded from the identity keys (running → completed is the same step), so a
+ * lone state change yields no diff entries — `refreshToolStates` copies the
+ * newest states onto the rendered turn tail after each poll.
  */
 import { createHash } from "node:crypto";
 import { callOrca, OrcaCliError, type OrcaRunner } from "./orca-cli.ts";
@@ -202,8 +205,10 @@ function hash(text: string): string {
 
 /**
  * The identity of one entry for alignment. Tool STATE is deliberately excluded
- * (running → completed is the same step, updated in place); message text is
- * included, so a growing streaming text is handled by the tail-update pass.
+ * (running → completed is the same step, not a new one); the newest states are
+ * copied onto the rendered entries by refreshToolStates after each poll.
+ * Message text is included, so a growing streaming text is handled by the
+ * tail-update pass.
  */
 export function entryKey(entry: SessionEntry): string {
   switch (entry.kind) {
@@ -295,6 +300,40 @@ export function diffSessionEntries(prev: SessionEntry[], next: SessionEntry[]): 
   }
 
   return { fresh: [...next], replaceTail: [], realigned: true };
+}
+
+/**
+ * Refresh volatile tool states from the newest read window onto the rendered
+ * turn tail. Identity keys ignore state, so a lone running → completed change
+ * produces no diff entries; without this pass the card would keep saying
+ * 运行中 for a finished tool. Aligns the longest suffix of `turnEntries` whose
+ * identity keys equal the window's suffix and copies states across it; a
+ * non-matching tail is left untouched. Returns how many states changed.
+ */
+export function refreshToolStates(turnEntries: SessionEntry[], window: SessionEntry[]): number {
+  const turnKeys = turnEntries.map(entryKey);
+  const windowKeys = window.map(entryKey);
+  for (let k = Math.min(turnKeys.length, windowKeys.length); k > 0; k -= 1) {
+    let equal = true;
+    for (let i = 0; i < k; i += 1) {
+      if (turnKeys[turnKeys.length - k + i] !== windowKeys[windowKeys.length - k + i]) {
+        equal = false;
+        break;
+      }
+    }
+    if (!equal) continue;
+    let updated = 0;
+    for (let i = 0; i < k; i += 1) {
+      const rendered = turnEntries[turnEntries.length - k + i]!;
+      const fresh = window[window.length - k + i]!;
+      if (rendered.kind === "tool" && fresh.kind === "tool" && rendered.state !== fresh.state) {
+        rendered.state = fresh.state;
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------

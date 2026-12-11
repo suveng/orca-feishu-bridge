@@ -375,3 +375,158 @@ test("stopAll stands every active stream down (bridge shutdown)", async () => {
   await running;
   assert.equal(router.activeTurns, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Review regressions: baseline failure, realignment with history, tool states
+// ---------------------------------------------------------------------------
+
+/** A runner whose `agent wait` only reports done after `readsDone` reads. */
+function gatedRunner(reads, readsDone, events = []) {
+  let readIndex = 0;
+  const calls = [];
+  const env = (result) => ({
+    code: result.__error ? 1 : 0,
+    stdout: JSON.stringify(result.__error ? { id: "cli", ok: false, error: result.__error } : { id: "cli", ok: true, result }),
+    stderr: "",
+  });
+  const run = async (args) => {
+    calls.push(args);
+    const cmd = args.slice(0, 2).join(" ");
+    if (cmd === "agent read") return env(reads[Math.min(readIndex++, reads.length - 1)]);
+    if (cmd === "agent send") {
+      events.push({ type: "send", text: args[3] });
+      return env({ status: "accepted", receipt: { requestId: "req-1" } });
+    }
+    if (cmd === "agent wait") {
+      return env(readIndex >= readsDone ? { status: "done", outcome: "success" } : { status: "timed_out", stage: "running" });
+    }
+    throw new Error(`unexpected command: ${args.join(" ")}`);
+  };
+  return { run, calls };
+}
+
+function streamSetup({ reads, readsDone, bindings: preset }) {
+  const path = join(mkdtempSync(join(tmpdir(), "bridge-router-review-")), ".bridge-state.json");
+  const sent = new SentMessageStore({ path, flushDelayMs: 0 });
+  const bindings = new SessionBindingStore(sent);
+  if (preset) for (const [key, value] of Object.entries(preset)) bindings.bind(key, value);
+  const events = [];
+  const cards = new CardService({ api: fakeApi(events), log: () => {} });
+  const { run, calls } = gatedRunner(reads, readsDone, events);
+  const settled = [];
+  const logs = [];
+  const router = createSessionRouter({
+    run, bindings, cards,
+    createCard: async (input) => {
+      const state = await cards.create(input);
+      return { cardId: state.cardId, messageId: state.messageId };
+    },
+    replyCard: async () => "om_prompt",
+    replyText: async () => "om_text",
+    settle: (messageId, outcome) => settled.push({ messageId, outcome }),
+    log: (event, data) => logs.push({ event, ...data }),
+    sleep: async () => {},
+  });
+  return { router, events, calls, settled, logs };
+}
+
+test("baseline read failing twice: NOTHING is sent and the card fails honestly (review R3)", async () => {
+  const { router, events, calls, settled } = streamSetup({
+    reads: [
+      { __error: { code: "timeout", message: "read timed out" } },
+      { __error: { code: "timeout", message: "read timed out" } },
+      { entries: [...HISTORY, msg("user", "echo"), msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 99, // never reached: no send may happen
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  assert.ok(!calls.some((args) => args[0] === "agent" && args[1] === "send"), "no baseline → no send");
+  const contents = events.filter((e) => e.type === "content");
+  for (const pushed of contents) {
+    assert.ok(!pushed.content.includes("old answer"), "history is never streamed");
+  }
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "red");
+  assert.match(finals[0].text, /基线/);
+  assert.match(finals[0].text, /未发送/);
+  assert.ok(!finals[0].text.includes("old answer"), "history never reaches the final card");
+  assert.deepEqual(settled, [{ messageId: "om_in", outcome: "failed" }]);
+});
+
+const H5 = [
+  msg("user", "old q1"), msg("assistant", "OLD ANSWER 1"),
+  msg("user", "old q2"), msg("assistant", "OLD ANSWER 2"), msg("assistant", "OLD ANSWER 3"),
+];
+const ECHO = msg("user", "[飞书群聊] Tester（ou_owner）:\nhello");
+
+test("mid-window compaction realigns WITHOUT replaying history; the turn recovers (review R2)", async () => {
+  const compacted = [msg("assistant", "[compacted summary]"), ...H5.slice(2), ECHO, msg("assistant", "partial")];
+  const { router, events, logs } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, msg("assistant", "partial")], state: "working" },
+      { entries: compacted, state: "working" },
+      { entries: [...compacted, msg("assistant", "fresh answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const realign = logs.find((e) => e.event === "bridge.session_realigned");
+  assert.ok(realign, "the compaction realigned");
+  assert.equal(realign.accepted, 2, "only the turn tail after the last baseline match is accepted");
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  for (const content of contents) {
+    assert.ok(!content.includes("OLD ANSWER"), "pre-turn history is never replayed");
+    assert.ok(!content.includes("[compacted summary]"), "the compaction summary is pre-turn content too");
+  }
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /fresh answer/);
+  assert.ok(!finals[0].text.includes("OLD ANSWER"));
+});
+
+test("a rewritten window with NOTHING provably fresh ends failed, not done on replayed text (review R2)", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: H5, state: "done" },
+      { entries: [...H5, ECHO, msg("assistant", "partial")], state: "working" },
+      // The turn tail itself got compacted away: only history + a summary left.
+      { entries: [msg("assistant", "[compacted summary]"), ...H5], state: "done" },
+    ],
+    readsDone: 3,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "red", "wait said done, but nothing provably belongs to this turn");
+  assert.match(finals[0].text, /重写/);
+  assert.ok(!finals[0].text.includes("OLD ANSWER"));
+  for (const content of events.filter((e) => e.type === "content").map((e) => e.content)) {
+    assert.ok(!content.includes("OLD ANSWER"));
+  }
+});
+
+test("a lone tool running → completed refreshes the card hint mid-turn (review R1)", async () => {
+  const { router, events } = streamSetup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, ECHO, tool("bash", "running")], state: "working" },
+      { entries: [...HISTORY, ECHO, tool("bash", "completed")], state: "working" },
+      { entries: [...HISTORY, ECHO, tool("bash", "completed"), msg("assistant", "answer")], state: "done" },
+    ],
+    readsDone: 4,
+    bindings: { [KEY]: { sessionId: SID, boundAt: 1 } },
+  });
+  await router.route(payload());
+  const contents = events.filter((e) => e.type === "content").map((e) => e.content);
+  assert.ok(contents.some((c) => c.includes("运行中")), "the running state was rendered");
+  assert.ok(!contents.at(-1).includes("运行中"), "the finished tool no longer says 运行中");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals[0].status, "green");
+  assert.match(finals[0].text, /answer/);
+});

@@ -96,10 +96,27 @@ test("paging: 5 per page, newest first, pager buttons carry the target page", ()
   assert.match(markdowns(clamped).join("\n"), /第 3\/3 页/);
 });
 
-test("an empty list still renders the card (with the create hint)", () => {
+test("an empty list still renders the card, with a working 新建一条 button", () => {
   const card = buildChatsCard([], { key: KEY, now: NOW });
   assert.equal(card.header.title.content, "💬 Orca 会话（0）");
   assert.match(markdowns(card).join("\n"), /还没有会话/);
+  // The hint must not advertise a button that does not exist: a fresh bot
+  // creates its first session right here (owner-gated at click time).
+  const create = buttons(card).find((b) => b.value.action === `${CHATS_ACTION_PREFIX}new_session`);
+  assert.ok(create, "新建一条 is rendered on the empty card");
+  assert.equal(create.text.content, "新建一条");
+  assert.equal(create.value.key, KEY);
+});
+
+test("every chats card renders 新建一条 with the conversation key (open_chats destroys the unbound prompt)", () => {
+  for (const chats of [[chat("a")], Array.from({ length: 12 }, (_, i) => chat(`c${i}`))]) {
+    for (const page of [0, 2]) {
+      const card = buildChatsCard(chats, { key: KEY, page, now: NOW });
+      const create = buttons(card).find((b) => b.value.action === `${CHATS_ACTION_PREFIX}new_session`);
+      assert.ok(create, `新建一条 missing on page ${page} of ${chats.length} chats`);
+      assert.equal(create.value.key, KEY);
+    }
+  }
 });
 
 test("a note (bind result / refusal) is rendered above the list", () => {

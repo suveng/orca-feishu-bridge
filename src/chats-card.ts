@@ -121,11 +121,12 @@ export function buildChatsCard(chats: BotChat[], options: ChatsCardOptions): obj
     content: [
       `共 **${chats.length}** 条 Orca 会话（按最近活跃排序）${pages > 1 ? `，第 ${page + 1}/${pages} 页` : ""}。`,
       "点「接入这个话题」把本话题绑定到该会话（仅 owner）；绑定后本话题的消息直接发进那条会话。",
+      "「新建一条」为本话题新建并绑定一条全新会话（仅 owner，由 Orca 自动化运行创建）。",
     ].join("\n"),
   });
 
   if (chats.length === 0) {
-    elements.push({ tag: "markdown", content: "这个 bot 还没有会话。在 Orca 里跟 bot 说句话，或用下面的「新建一条」。" });
+    elements.push({ tag: "markdown", content: "这个 bot 还没有会话。点下面的「新建一条」创建第一条（仅 owner，由 Orca 自动化运行创建并绑定到本话题）。" });
   }
 
   slice.forEach((chat, index) => {
@@ -150,6 +151,10 @@ export function buildChatsCard(chats: BotChat[], options: ChatsCardOptions): obj
   if (page > 0) pager.push(button("上一页", { action: `${CHATS_ACTION_PREFIX}page`, key: options.key, page: page - 1 }));
   if (page < pages - 1) pager.push(button("下一页", { action: `${CHATS_ACTION_PREFIX}page`, key: options.key, page: page + 1 }));
   pager.push(button("刷新", { action: `${CHATS_ACTION_PREFIX}refresh`, key: options.key, page }, "primary"));
+  // 新建一条 lives here too, not only on the unbound prompt: open_chats
+  // repaints that prompt IN PLACE, so a fresh bot (zero chats) must still be
+  // able to create its first session from this card (owner-gated at click).
+  pager.push(button("新建一条", { action: `${CHATS_ACTION_PREFIX}new_session`, key: options.key }));
   elements.push(actionRow(pager));
 
   return {

@@ -13,6 +13,7 @@ import {
   listBotChats,
   normalizeEntry,
   readAgentSession,
+  refreshToolStates,
   sendAgentMessage,
   sessionAddress,
   waitAgentTurn,
@@ -208,6 +209,28 @@ test("diff: a tool finishing (running → completed) is the SAME step, not a new
   assert.deepEqual(diff.replaceTail, []);
   assert.notEqual(entryKey(tool("bash", "running")), entryKey(msg("assistant", "a")));
   assert.equal(entryKey(tool("bash", "running")), entryKey(tool("bash", "completed")));
+  // The state itself is refreshed separately (refreshToolStates below), so the
+  // card does not keep saying 运行中 for a finished tool.
+});
+
+test("refreshToolStates: a lone running → completed change updates the rendered step", () => {
+  const rendered = [msg("user", "q"), msg("assistant", "thinking"), tool("bash", "running")];
+  const window = [msg("user", "q"), msg("assistant", "thinking"), tool("bash", "completed")];
+  assert.deepEqual(diffSessionEntries(rendered, window).fresh, [], "the diff alone reports nothing");
+  assert.equal(refreshToolStates(rendered, window), 1);
+  assert.equal(rendered[2].state, "completed");
+});
+
+test("refreshToolStates: repeated tool names refresh positionally, non-matching tails are left alone", () => {
+  const rendered = [tool("bash", "running"), tool("read", "running"), tool("bash", "running")];
+  const window = [tool("bash", "completed"), tool("read", "completed"), tool("bash", "completed")];
+  assert.equal(refreshToolStates(rendered, window), 3);
+  assert.deepEqual(rendered.map((e) => e.state), ["completed", "completed", "completed"]);
+  // A rewritten (non-matching) tail: nothing is guessed.
+  const other = [tool("bash", "running")];
+  assert.equal(refreshToolStates(other, [msg("assistant", "unrelated")]), 0);
+  assert.equal(other[0].state, "running");
+  assert.equal(refreshToolStates([], window), 0);
 });
 
 test("diff: a streaming assistant text growing is an in-place tail update", () => {

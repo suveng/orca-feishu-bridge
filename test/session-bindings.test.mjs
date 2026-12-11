@@ -130,6 +130,18 @@ test("bind is idempotent; rebinding another session replaces; unbind removes", (
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8"))[BINDINGS_STATE_KEY], {});
 });
 
+test("bind normalizes a prefixed/uppercase session id to the bare lowercase UUID (review nit 5)", () => {
+  const path = tmpState();
+  const { bindings } = stores(path);
+  const key = "topic:oc_g:om_root";
+  assert.equal(bindings.bind(key, { sessionId: `orca_session_id:${SID.toUpperCase()}`, title: "T", boundAt: 1 }), true);
+  assert.equal(bindings.get(key).sessionId, SID, "stored bare, like bot chats ids");
+  assert.equal(bindings.bind(key, { sessionId: SID, title: "T", boundAt: 2 }), false, "prefixed and bare are the SAME session");
+  assert.deepEqual([...bindings.boundSessionIds()], [SID], "the /chats 已绑定 mark compares bare ids");
+  bindings.flush();
+  assert.equal(stores(path).bindings.get(key).sessionId, SID);
+});
+
 test("invalid keys, ids and corrupt entries are refused or dropped, never guessed", () => {
   const path = tmpState();
   const { bindings } = stores(path);
