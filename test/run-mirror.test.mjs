@@ -1608,6 +1608,50 @@ test("readContextUsage: two files share the title → ambiguous, omitted (no gue
   assert.match(result.reason, /ambiguous/);
 });
 
+test("readContextUsage: THREE same-title files, one fresh → the fresh file wins (freshness before ambiguity)", async () => {
+  // The live "Home" shape: rotated chats leave namesake files. The fresh file
+  // is NOT the newest by mtime — freshness, not recency, must pick it.
+  const files = new Map([
+    ["stale-newest.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 999_000 }), mtimeMs: T0 + 9000 }],
+    ["no-usage.jsonl", { content: sessionHead("Home") + assistant([textBlock("hi")], T0 + 2000), mtimeMs: T0 + 5000 }],
+    [
+      "live.jsonl",
+      {
+        content:
+          sessionHead("Home") +
+          line({ type: "model_change", timestamp: iso(T0 + 100), modelId: "deepseek-v4-1-flash" }) +
+          usageEntry(T0 + 3000, { totalTokens: 253_600 }, "deepseek-v4-1-flash"),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.deepEqual(result, { ok: true, tokens: 253_600, model: "deepseek-v4-1-flash" });
+});
+
+test("readContextUsage: three same-title files ALL stale → omitted with the survivor count", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 1000 }), mtimeMs: T0 + 9000 }],
+    ["b.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 120_000, { totalTokens: 2000 }), mtimeMs: T0 + 5000 }],
+    ["c.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 180_000, { totalTokens: 3000 }), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /no fresh candidate among 3 same-title files/);
+  assert.match(result.reason, /older than the turn/);
+});
+
+test("readContextUsage: three same-title files, TWO fresh → still ambiguous, omitted", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 1000 }), mtimeMs: T0 + 9000 }],
+    ["b.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3000, { totalTokens: 2000 }), mtimeMs: T0 + 5000 }],
+    ["c.jsonl", { content: sessionHead("Home") + usageEntry(T0 + 3500, { totalTokens: 3000 }), mtimeMs: T0 + 4000 }],
+  ]);
+  const result = await readContextUsage({ sessionsDir: "/sessions", title: "Home", turnStartMs: T0, fs: fakeFs(files) });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /ambiguous: 2 fresh session files/);
+});
+
 test("readContextUsage: newest usage older than the turn → ok:false (stale, not reported)", async () => {
   const files = new Map([
     ["home.jsonl", { content: sessionHead("Home") + usageEntry(T0 - 60_000, { totalTokens: 500_000 }), mtimeMs: T0 + 4000 }],

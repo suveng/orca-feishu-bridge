@@ -1404,6 +1404,24 @@ test("ambiguous session match (two files share the title): 上下文 omitted, lo
   assert.match(unavailable[0].reason, /ambiguous/);
 });
 
+test("the live Home case: THREE same-title files, one fresh → the footer reports that file's usage", async () => {
+  // Rotated chats leave namesake "Home" files; only the live turn's file has
+  // fresh usage. Freshness must win over the ambiguity check (and over mtime).
+  const files = new Map([
+    ["stale-newest.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 - 60_000, { totalTokens: 999_000 }), mtimeMs: CTX_T0 + 9000 }],
+    ["stale-older.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 - 120_000, { totalTokens: 500_000 }), mtimeMs: CTX_T0 + 5000 }],
+    ["live.jsonl", {
+      content: ctxHead("Home") + ctxModelChange(CTX_T0 + 100, "deepseek-v4-1-flash") + ctxUsage(CTX_T0 + 3000, { totalTokens: 253_600 }, "deepseek-v4-1-flash"),
+      mtimeMs: CTX_T0 + 4000,
+    }],
+  ]);
+  const { router, events, logs } = ctxSetup({ files, bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } } });
+  await router.route(payload());
+  const footer = events.filter((e) => e.type === "final")[0].card.body.elements.at(-1).content;
+  assert.equal(footer, "<font color='grey'>用时 0.0s · 上下文 253.6k · Home · deepseek-v4-1-flash</font>");
+  assert.equal(logs.filter((l) => l.event === "bridge.context_usage_unavailable").length, 0);
+});
+
 test("newest usage older than the turn: 上下文 omitted, logged (never a stale number)", async () => {
   const files = new Map([
     ["home.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 - 60_000, { totalTokens: 500_000 }), mtimeMs: CTX_T0 + 4000 }],

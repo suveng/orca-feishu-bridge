@@ -377,14 +377,20 @@ export type ContextUsageResult =
 
 /** One tail read window: the newest assistant entry (with usage) sits at the end. */
 const CONTEXT_TAIL_BYTES = 512 * 1024;
+/** Discovery mode tail-reads at most this many same-title candidates (newest mtime first). */
+const CONTEXT_MAX_CANDIDATES = 8;
 
 /**
  * Read the context usage for ONE turn, once (the caller caches per turn).
- * Discovery mode (no filePath): the newest session file whose session_info.name
- * EQUALS the chat title; several matches or none → ok:false (ambiguous/absent).
- * Attached mode (filePath, the run mirror's resolved file): that file directly,
- * no second title discovery. Either way the file's LAST usage must not be older
- * than the turn being reported (2s grace, same as the mirror's history skip).
+ * Discovery mode (no filePath): session files whose session_info.name EQUALS
+ * the chat title, then FRESHNESS BEFORE AMBIGUITY — a rotated/reused chat can
+ * leave several same-title files, but only the live turn's file has usage at/
+ * after the turn start, so the fresh candidates are counted first (work capped
+ * at the 8 newest by mtime): one survivor wins, zero → the stale/absent reason,
+ * two or more → ambiguous. Attached mode (filePath, the run mirror's resolved
+ * file): that file directly, no second title discovery. Either way the file's
+ * LAST usage must not be older than the turn being reported (2s grace, same as
+ * the mirror's history skip).
  * Model: the last model_change entry in the tail, else the last assistant
  * message's model id; absent → undefined (the caller may fall back to a preset).
  */
@@ -403,36 +409,56 @@ export async function readContextUsage(options: {
   } catch (error) {
     return { ok: false, reason: `sessions directory unreadable: ${errorMessage(error)}` };
   }
-  let target: MirrorFileStat | undefined;
   if (options.filePath) {
-    target = files.find((file) => file.name === basename(options.filePath!));
+    const target = files.find((file) => file.name === basename(options.filePath!));
     if (!target) return { ok: false, reason: "the attached session file is gone" };
-  } else {
-    const title = options.title.trim();
-    if (!title) return { ok: false, reason: "no chat title to match" };
-    const matches: MirrorFileStat[] = [];
-    for (const file of [...files].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-      let head: Buffer;
-      try {
-        head = await fs.read(join(options.sessionsDir, file.name), 0, 16_384);
-      } catch {
-        continue;
-      }
-      if (sessionInfoName(head) === title) matches.push(file);
-    }
-    if (matches.length === 0) return { ok: false, reason: `no session file named "${title}"` };
-    if (matches.length > 1) return { ok: false, reason: `ambiguous: ${matches.length} session files share the title "${title}"` };
-    target = matches[0];
+    return readUsageTail(fs, options.sessionsDir, target, options.turnStartMs);
   }
-  if (!target) return { ok: false, reason: "no session file resolved" };
-  const start = Math.max(0, target.size - CONTEXT_TAIL_BYTES);
+  const title = options.title.trim();
+  if (!title) return { ok: false, reason: "no chat title to match" };
+  const matches: MirrorFileStat[] = [];
+  for (const file of [...files].sort((a, b) => b.mtimeMs - a.mtimeMs)) {
+    let head: Buffer;
+    try {
+      head = await fs.read(join(options.sessionsDir, file.name), 0, 16_384);
+    } catch {
+      continue;
+    }
+    if (sessionInfoName(head) === title) matches.push(file);
+  }
+  if (matches.length === 0) return { ok: false, reason: `no session file named "${title}"` };
+  // Freshness BEFORE ambiguity: namesake files from rotated chats are stale,
+  // the live turn's file is the one whose last usage is not older than the turn.
+  const fresh: ContextUsageResult[] = [];
+  let firstFailure: Extract<ContextUsageResult, { ok: false }> | undefined;
+  for (const file of matches.slice(0, CONTEXT_MAX_CANDIDATES)) {
+    const result = await readUsageTail(fs, options.sessionsDir, file, options.turnStartMs);
+    if (result.ok) fresh.push(result);
+    else firstFailure ??= result;
+  }
+  if (fresh.length === 1) return fresh[0]!;
+  if (fresh.length > 1) {
+    return { ok: false, reason: `ambiguous: ${fresh.length} fresh session files share the title "${title}"` };
+  }
+  // Zero fresh survivors: a lone match keeps its exact failure reason; several
+  // namesakes report the survivor count so the omit stays diagnosable.
+  if (matches.length === 1) return firstFailure!;
+  return {
+    ok: false,
+    reason: `no fresh candidate among ${matches.length} same-title files (${firstFailure?.reason ?? "usage unreadable"})`,
+  };
+}
+
+/** One cheap tail read of a candidate file + the usage/model parse. */
+async function readUsageTail(fs: MirrorFs, sessionsDir: string, file: MirrorFileStat, turnStartMs: number): Promise<ContextUsageResult> {
+  const start = Math.max(0, file.size - CONTEXT_TAIL_BYTES);
   let tail: Buffer;
   try {
-    tail = await fs.read(join(options.sessionsDir, target.name), start, CONTEXT_TAIL_BYTES);
+    tail = await fs.read(join(sessionsDir, file.name), start, CONTEXT_TAIL_BYTES);
   } catch (error) {
     return { ok: false, reason: `session tail unreadable: ${errorMessage(error)}` };
   }
-  return parseContextTail(tail, start > 0, options.turnStartMs);
+  return parseContextTail(tail, start > 0, turnStartMs);
 }
 
 /**
