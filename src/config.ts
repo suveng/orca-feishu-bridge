@@ -61,6 +61,12 @@ export type BridgeConfig = {
    * model/effort the `/model` card edits.
    */
   mentionAutomationId?: string;
+  /**
+   * ORCA_BOT_NAME: the Orca bot the bridge runs as. `/new` creates the fresh
+   * conversation with `orchestration send --to bot:<name> --chat new` and reads
+   * its id from `bot chats --bot <name>`. Default "gh".
+   */
+  botName: string;
   /** `orca` binary (ORCA_CLI) — the PATH of a GUI-launched bridge is short. */
   orcaCli: string;
   /** MODEL_PRESETS: the small fixed list `/model` offers. */
@@ -120,6 +126,11 @@ function parseEnvInt(value: string | undefined, key: string, fallback: number, m
   return parsed;
 }
 
+/** An Orca bot name is a directory under ~/.orca/bots: no spaces, no paths. */
+export function isValidBotName(value: string | undefined): boolean {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.trim());
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): BridgeConfig {
   const missing = REQUIRED.filter((key) => !env[key]?.trim());
   if (missing.length > 0) {
@@ -158,6 +169,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     );
   }
 
+  // A malformed bot name would make /new mail a bot that does not exist; an
+  // unset one means the default, not an error.
+  const rawBotName = env.ORCA_BOT_NAME?.trim();
+  if (rawBotName && !isValidBotName(rawBotName)) {
+    throw new Error(`ORCA_BOT_NAME must be an Orca bot name (letters/digits/._-), got "${env.ORCA_BOT_NAME}"`);
+  }
+
   // Group trigger policy: an unknown value is a config error, not a silent
   // fallback — silently answering every group message is a security problem.
   const rawPolicy = env.GROUP_POLICY?.trim().toLowerCase() || undefined;
@@ -181,6 +199,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     stateFile: defaultStateFilePath(env as NodeJS.ProcessEnv),
     ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
     ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
+    botName: rawBotName || "gh",
     orcaCli: env.ORCA_CLI?.trim() || "orca",
     modelPresets: parseModelPresets(env.MODEL_PRESETS),
     // Unset means the default ack emoji; an explicit empty value disables it.

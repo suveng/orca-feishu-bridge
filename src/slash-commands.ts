@@ -28,6 +28,8 @@ export type SlashEvent = {
   chatType: "group" | "p2p";
   /** Thread root of that message, when it has one. */
   rootId?: string;
+  /** Sender's Feishu open id (ou_…), for the owner gate on /new. */
+  senderOpenId?: string;
 };
 
 /** One panel entry; `command` has no leading slash. */
@@ -59,6 +61,11 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     command: "model",
     zh: "切换回答用的模型 / 思考强度（改 Orca 里的 @mention 自动化）",
     en: "Switch the answering model / reasoning effort on the Orca @mention automation",
+  },
+  {
+    command: "new",
+    zh: "开新会话：@mention 换到新的 Orca 会话，旧上下文不再带入（仅 owner）",
+    en: "Start a fresh Orca conversation for @mentions; previous context is dropped (owner only)",
   },
 ];
 

@@ -25,6 +25,7 @@ import {
   type ConnectionLockAcquired,
 } from "./locks.ts";
 import { captureNotifyChatId } from "./notify-chat.ts";
+import { createNewChatPanel } from "./new-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
 import { ReactionService } from "./reactions.ts";
 import { createNodeMirrorFs, createOrcaRunsLookup, RunMirror, sessionsDirForCwd } from "./run-mirror.ts";
@@ -143,8 +144,9 @@ async function main(): Promise<void> {
 
   // `/sched` and `/model`: the only commands that shell out to the orca CLI.
   // Orca owns those automations; this process only reads and asks for edits.
+  const orcaRun = createSpawnRunner(config.orcaCli);
   const schedPanel = createSchedPanel({
-    run: createSpawnRunner(config.orcaCli),
+    run: orcaRun,
     ...(config.ownerOpenId ? { ownerOpenId: config.ownerOpenId } : {}),
     ...(config.mentionAutomationId ? { mentionAutomationId: config.mentionAutomationId } : {}),
     presets: config.modelPresets,
@@ -153,13 +155,25 @@ async function main(): Promise<void> {
     log,
   });
 
-  // The dispatch order lives in handlers.ts: `/sched` + `/model` before
-  // `/help` + `/status` for text, sched/model buttons before the stop button for
-  // cards. It is created lazily so it can reach the Feishu client below.
+  // `/new`: rotate the chat the @mention automation reuses. Owner-gated like
+  // the mutating card buttons; on any failure the automation stays on the old
+  // chat so mentions keep being answered.
+  const newChatPanel = createNewChatPanel({
+    run: orcaRun,
+    ...(config.ownerOpenId ? { ownerOpenId: config.ownerOpenId } : {}),
+    ...(config.mentionAutomationId ? { mentionAutomationId: config.mentionAutomationId } : {}),
+    botName: config.botName,
+    log,
+  });
+
+  // The dispatch order lives in handlers.ts: `/sched` + `/model` before `/new`
+  // before `/help` + `/status` for text, sched/model buttons before the stop
+  // button for cards. It is created lazily so it can reach the Feishu client below.
   let handlers: ReturnType<typeof createBridgeHandlers> | undefined;
   const bridgeHandlers = (): ReturnType<typeof createBridgeHandlers> => {
     handlers ??= createBridgeHandlers({
       sched: schedPanel,
+      newChat: newChatPanel,
       slash: handleSlashCommand,
       // A DM is how the owner claims the notify chat; `/help` counts as a message.
       beforeSlash: (event) => {
@@ -302,6 +316,7 @@ async function main(): Promise<void> {
     replyTrigger: group.replyTrigger,
     stateFile: config.stateFile,    ownerConfigured: Boolean(config.ownerOpenId),
     mentionAutomationId: config.mentionAutomationId ?? null,
+    botName: config.botName,
     orcaCli: config.orcaCli,
     modelPresets: config.modelPresets.map((preset) => preset.id),
     reactEmoji: config.reactEmoji || null,
