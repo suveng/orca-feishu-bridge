@@ -40,6 +40,13 @@ export type CardKitApi = {
   putCard: (cardId: string, card: object, sequence: number, uuid: string) => Promise<{ code?: number; msg?: string }>;
 };
 
+/** PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content (unchanged across SDK versions). */
+type ElementContentPayload = {
+  path: { card_id: string; element_id: string };
+  data: { content: string; sequence: number; uuid: string };
+};
+type ElementContentFn = (payload: ElementContentPayload) => Promise<{ code?: number; msg?: string }>;
+
 type LooseClient = {
   cardkit: {
     v1: {
@@ -53,13 +60,11 @@ type LooseClient = {
           path: { card_id: string };
           data: { settings: string; sequence: number; uuid: string };
         }) => Promise<{ code?: number; msg?: string }>;
-        element: {
-          content: (payload: {
-            path: { card_id: string; element_id: string };
-            data: { content: string; sequence: number; uuid: string };
-          }) => Promise<{ code?: number; msg?: string }>;
-        };
+        /** Legacy SDKs (<=1.76) kept element content here; 1.77 removed it. */
+        element?: { content: ElementContentFn };
       };
+      /** SDK 1.77+ moved element content out of `card` into `cardElement`. */
+      cardElement?: { content: ElementContentFn };
     };
   };
   im: {
@@ -72,9 +77,27 @@ type LooseClient = {
   };
 };
 
+/**
+ * The element-content accessor moved between SDK versions: 1.77+ exposes
+ * `cardkit.v1.cardElement.content`, older SDKs `cardkit.v1.card.element.content`
+ * (the REST path itself is unchanged). Resolve it defensively so a missing
+ * accessor is a clear error naming both paths, never a bare TypeError.
+ */
+export function resolveElementContent(client: unknown): ElementContentFn {
+  const sdk = client as LooseClient;
+  const modern = sdk.cardkit?.v1?.cardElement;
+  if (modern && typeof modern.content === "function") return modern.content.bind(modern);
+  const legacy = sdk.cardkit?.v1?.card?.element;
+  if (legacy && typeof legacy.content === "function") return legacy.content.bind(legacy);
+  throw new Error(
+    "lark SDK exposes no CardKit element-content API: expected cardkit.v1.cardElement.content (SDK >=1.77) or cardkit.v1.card.element.content (legacy); check the installed @larksuiteoapi/node-sdk version",
+  );
+}
+
 /** CardKit calls through the lark SDK (token handling and domain come from it). */
 export function createSdkCardKitApi(client: unknown): CardKitApi {
   const sdk = client as LooseClient;
+  const elementContent = resolveElementContent(sdk);
   return {
     createCard: async (card) => {
       const res = await sdk.cardkit.v1.card.create({
@@ -91,7 +114,7 @@ export function createSdkCardKitApi(client: unknown): CardKitApi {
       return { message_id: res?.data?.message_id, code: res?.code, msg: res?.msg };
     },
     putContent: (cardId, elementId, content, sequence, uuid) =>
-      sdk.cardkit.v1.card.element.content({
+      elementContent({
         path: { card_id: cardId, element_id: elementId },
         data: { content, sequence, uuid },
       }),
