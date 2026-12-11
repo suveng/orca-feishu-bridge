@@ -28,6 +28,9 @@ export type SlashEvent = {
   chatType: "group" | "p2p";
   /** Thread root of that message, when it has one. */
   rootId?: string;
+  /** Reply parent when there is no root_id (normal-group replies); the
+   *  session-binding key folds it exactly like the mention payload does. */
+  parentId?: string;
   /** Sender's Feishu open id (ou_…), for the owner gate on /new. */
   senderOpenId?: string;
 };
@@ -66,6 +69,16 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     command: "new",
     zh: "开新会话：@mention 换到新的 Orca 会话，旧上下文不再带入（仅 owner）",
     en: "Start a fresh Orca conversation for @mentions; previous context is dropped (owner only)",
+  },
+  {
+    command: "chats",
+    zh: "Orca 会话列表：把本话题接入一条会话（ROUTING=session，绑定仅 owner）",
+    en: "List the bot's Orca chats and bind this topic to one (ROUTING=session; binding is owner only)",
+  },
+  {
+    command: "where",
+    zh: "本话题绑定的是哪条 Orca 会话（ROUTING=session）",
+    en: "Which Orca session this topic is bound to (ROUTING=session)",
   },
 ];
 

@@ -58,6 +58,8 @@ export function helpMarkdown(): string {
     "| `/sched` | 定时任务卡片：暂停/恢复、删除、把通知改到当前会话 |",
     "| `/model` | 切换回答用的模型 / 思考强度（改 Orca 里的 @mention 自动化） |",
     "| `/new` | 开新会话：@mention 换到新的 Orca 会话，旧上下文不再带入（仅 owner） |",
+    "| `/chats` | Orca 会话列表：把本话题接入一条会话（`ROUTING=session`，绑定仅 owner） |",
+    "| `/where` | 本话题绑定的是哪条 Orca 会话（`ROUTING=session`） |",
     "",
     "**定时任务**：新建任务不用命令，直接在聊天里说要它什么时候做什么，",
     "机器人会在 Orca 里建一个 `Feishu sched:` 自动化，跑完把结果发回这里。",

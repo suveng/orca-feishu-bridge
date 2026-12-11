@@ -598,7 +598,7 @@ export function printAutomationCommand(log: (line: string) => void = console.log
   log("so the secret is never printed or pasted):");
   log("  set -a; . ./.env; set +a");
   log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
-  log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.mirrored,body.rotate" \\');
+  log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id,body.mirrored,body.rotate,body.new_session,body.bind_key" \\');
   log("    --prompt '<paste the prompt from README §4>'");
   log("The prompt must use body.card_id: the bridge already posted the 正在回复… card when");
   log("the mention arrived, so the run streams into that id with /card/update and /card/final");
@@ -607,6 +607,9 @@ export function printAutomationCommand(log: (line: string) => void = console.log
   log("The prompt must also include the rotate branch (README §4): /new forwards a synthetic");
   log("mention with rotate=true, and the RUN creates the fresh chat and repoints the automation");
   log("(the bridge has no Orca caller identity and never runs `orchestration send` itself).");
+  log("For session routing (ROUTING=session, README §3.6) the prompt also needs the");
+  log("new_session branch: 新建一条 forwards new_session=true + bind_key, and the RUN creates");
+  log("the fresh chat and POSTs /session/bind (the @mention automation is NOT repointed).");
   log("And the live-run-mirror rule (README §3/§4): when the body carries mirrored:true the");
   log("bridge renders the run into the card itself, so the run must NOT POST /card/update or");
   log("/card/final — it just answers normally and the bridge finalizes the card.");

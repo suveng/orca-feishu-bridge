@@ -6,10 +6,11 @@
  *
  *   text   `/sched`, `/model` (Orca automations) → `/new` (forward rotate=true
  *          to the automation; the run rotates the shared conversation)
- *          → `/help`, `/status` (bridge)
+ *          → `/chats`, `/where` (session routing) → `/help`, `/status` (bridge)
  *          → anything else continues to Orca as ordinary text
  *   card   `/sched` + `/model` buttons (repaint, plus a text refusal for a
- *          non-owner) → the reply card's stop button → ignored
+ *          non-owner) → `/chats` buttons (bind/unbind/page/new-session)
+ *          → the reply card's stop button → ignored
  *
  * `index.ts` keeps the wiring (config, clients, log) and this file keeps the
  * order, so a test can drive it with fakes instead of a Feishu app.
@@ -46,6 +47,12 @@ export type BridgeHandlerDeps = {
   newChat?: {
     handleCommand: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
   };
+  /** `/chats` + `/where` (session routing; binding buttons owner-gated).
+   *  Optional: webhook-only callers never wire it. */
+  chats?: {
+    handleCommand: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
+    handleCardAction: (event: CardActionInput) => Promise<{ card?: object; text?: string } | undefined>;
+  };
   /** Runs before either slash handler, e.g. DM → notify-chat capture. */
   beforeSlash?: (event: SlashEvent) => void;
   /** The reply card's stop button. */
@@ -62,12 +69,14 @@ export function createBridgeHandlers(deps: BridgeHandlerDeps) {
       deps.beforeSlash?.(event);
       if (await deps.sched.handleCommand(event, actions)) return true;
       if (deps.newChat && await deps.newChat.handleCommand(event, actions)) return true;
+      if (deps.chats && await deps.chats.handleCommand(event, actions)) return true;
       return deps.slash(event, actions);
     },
 
     /** Returns the card to repaint in place, or undefined to leave it alone. */
     async onCardAction(event: CardActionInput): Promise<object | undefined> {
-      const outcome = await deps.sched.handleCardAction(event);
+      let outcome = await deps.sched.handleCardAction(event);
+      if (!outcome && deps.chats) outcome = await deps.chats.handleCardAction(event);
       if (!outcome) return await deps.stop(event.value, event.operatorOpenId).then((result) => result?.card);
 
       if (outcome.text && event.messageId) {

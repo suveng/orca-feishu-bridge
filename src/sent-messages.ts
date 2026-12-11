@@ -15,6 +15,12 @@
  * Writes are debounced and atomic (tmp + rename): a crash mid-write must not
  * leave a truncated file that fails to parse on the next start, and a reply
  * must never wait on disk.
+ *
+ * The file is shared: other features (session bindings, session-bindings.ts)
+ * keep their own top-level keys in it. This store loads every key it does not
+ * own and writes it back unchanged, so there is exactly ONE writer and two
+ * features can never clobber each other's state. Existing keys keep their
+ * shape; a file written by an older bridge loads exactly as before.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -54,6 +60,8 @@ export class SentMessageStore {
   private readonly log: SentMessageStoreOptions["log"];
   private readonly flushDelayMs: number;
   private readonly ids = new Set<string>();
+  /** Top-level keys owned by other features, preserved verbatim on flush. */
+  private extra: Record<string, unknown> = {};
   /** Insertion order, oldest first. */
   private order: string[] = [];
   private dirty = false;
@@ -89,6 +97,28 @@ export class SentMessageStore {
     return true;
   }
 
+  /** Another feature's top-level key (undefined when absent). */
+  getExtra(key: string): unknown {
+    return this.extra[key];
+  }
+
+  /** Store another feature's top-level key; persisted on the next flush. */
+  setExtra(key: string, value: unknown): void {
+    if (key === "version" || key === "sent_message_ids") {
+      throw new Error(`sent-messages owns the "${key}" key`);
+    }
+    this.extra[key] = value;
+    this.markDirty();
+  }
+
+  /** Drop another feature's top-level key; returns false when it was absent. */
+  deleteExtra(key: string): boolean {
+    if (!(key in this.extra)) return false;
+    delete this.extra[key];
+    this.markDirty();
+    return true;
+  }
+
   /** Is this message a reply/follow-up to something the bridge sent? */
   isReplyToBot(input: { parentId?: string; rootId?: string }): boolean {
     if (input.parentId && this.ids.has(input.parentId)) return true;
@@ -103,7 +133,7 @@ export class SentMessageStore {
       this.timer = undefined;
     }
     if (!this.dirty) return true;
-    const state: SentMessageStateFile = { version: 1, sent_message_ids: [...this.order] };
+    const state = { version: 1 as const, sent_message_ids: [...this.order], ...this.extra };
     const tmp = `${this.path}.tmp`;
     try {
       mkdirSync(dirname(this.path), { recursive: true });
@@ -148,7 +178,10 @@ export class SentMessageStore {
   private load(): void {
     if (!existsSync(this.path)) return;
     try {
-      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<SentMessageStateFile>;
+      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<SentMessageStateFile> & Record<string, unknown>;
+      for (const [key, value] of Object.entries(parsed ?? {})) {
+        if (key !== "version" && key !== "sent_message_ids") this.extra[key] = value;
+      }
       const ids = Array.isArray(parsed?.sent_message_ids) ? parsed.sent_message_ids : [];
       for (const id of ids) {
         if (typeof id === "string" && id && !this.ids.has(id)) {
