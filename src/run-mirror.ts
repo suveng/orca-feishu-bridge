@@ -55,6 +55,27 @@
  * mirror_unavailable log carries diagnostics (matched titles, jsonl file
  * count, newest 3 file names + parsed session names — never file bodies).
  *
+ * The discovery fallback keeps the run record fresh: a webhook run's
+ * chatSessionId is assigned LAZILY and can still be null on the first
+ * snapshot, so the run is re-fetched EVERY discovery tick and the accepted
+ * titles are rebuilt whenever its chatSessionId appears/changes. While it is
+ * absent, the automation's pinned chat title (automationChatFor, the same
+ * bot.chat source the resolver uses) is the deterministic fallback, under an
+ * ORDERING GUARD: the snapshot is read once, as early in discovery as
+ * possible, and its title is accepted ONLY when the read completed BEFORE
+ * the matched run's createdAt — a run can repoint the automation only after
+ * it exists, so such a read cannot carry this run's mid-run /new repoint.
+ * A read completing at/after the run's creation (late first read, retry
+ * after a failure, slow CLI) is rejected (bridge.mirror_pinned_chat_rejected):
+ * no fallback rather than a possibly-wrong attach. Limitation: a DIFFERENT
+ * concurrent rotate run could repoint the automation between the forward and
+ * the snapshot read; that window is not closed here (the pre-forward resolver
+ * on the production path has the same exposure). Session names are only ever
+ * accepted by EXACT title equality, never by a "Feishu: 新会话 …" prefix: a
+ * freshly rotated stray chat's session shares that prefix and is another
+ * concurrent run's file. Note the shipped wiring always resolves a target
+ * pre-forward (expected), so this discovery path is latent, not production-live.
+ *
  * Hard backstop (StaleCardBackstop): ANY pre-created card still running
  * MIRROR_STALE_MS (default 10 min) after its forward is finalized done with a
  * short note — a card can never sit at 正在回复… forever, whatever failed.
@@ -362,6 +383,14 @@ export type RunMirrorOptions = {
   expected?: { filePath: string; sessionName?: string };
   /** The run chat's title; accepted as a session name too (/new rotation). */
   chatTitleFor?: ChatTitleLookup;
+  /**
+   * The automation's pinned chat (bot.chat); its title is accepted as a
+   * session name in the discovery fallback while the run record has no
+   * chatSessionId yet (webhook runs get it assigned lazily), under the
+   * ordering guard in orderedPinnedChatTitle (read must complete before the
+   * run's createdAt). Discovery-only: never read in the mirroring phase.
+   */
+  automationChatFor?: AutomationChatLookup;
   log: (event: string, data?: Record<string, unknown>) => void;
   fs?: MirrorFs;
   now?: () => number;
@@ -399,6 +428,13 @@ export class RunMirror {
   private ticks = 0;
   private run?: MirrorRun;
   private titles = new Set<string>();
+  /** The chatSessionId the titles set was built for ("" = the run had none). */
+  private titlesChatKey?: string;
+  /** First successful pinned-chat snapshot, with the time the read COMPLETED. */
+  private automationChat?: AutomationChat;
+  private automationChatReadAtMs?: number;
+  private automationChatTried = false;
+  private pinnedRejectionLogged = false;
   private filePath?: string;
   private offset = 0;
   private pending: Buffer = Buffer.alloc(0);
@@ -507,7 +543,26 @@ export class RunMirror {
   // -- discovery ------------------------------------------------------------
 
   private async discover(): Promise<void> {
-    if (!this.run) await this.findRun();
+    if (!this.run) {
+      await this.findRun();
+    } else {
+      // A webhook run's chatSessionId can appear AFTER the first snapshot:
+      // refresh EVERY discovery tick (the window is ~10s; a statusEveryTicks
+      // throttle would miss ids assigned later than ~6s).
+      await this.refreshDiscoveryRun();
+    }
+    // Read the pinned-chat snapshot while it can still be ordered before the
+    // run: a run repoints the automation only after it exists, so a read that
+    // completes before the run's creation cannot carry this run's repoint.
+    // Skipped when the run already names its own chat, or when a read could no
+    // longer complete before the run's creation (ensureAutomationChatSnapshot).
+    const snapshotBefore = this.automationChatReadAtMs;
+    await this.ensureAutomationChatSnapshot();
+    if (this.run && !this.run.chatSessionId && this.automationChatReadAtMs !== snapshotBefore) {
+      // The snapshot arrived after findRun built the titles: reconsider them.
+      // No chatSessionId means the run-title grouping is empty, so [] is exact.
+      await this.buildTitles(this.run, []);
+    }
     if (!this.run) return;
 
     let files: MirrorFileStat[];
@@ -589,22 +644,111 @@ export class RunMirror {
     const run = matches[0];
     if (!run) return;
     this.run = run;
+    // Titles only matter to discovery; in mirroring/fallback (e.g. refreshRun
+    // finding the run late) building them would spawn lookups nobody reads.
+    if (this.phase === "discovering") await this.buildTitles(run, runs);
+  }
+
+  /**
+   * Read the automation's pinned chat ONCE, as early in discovery as possible.
+   * A retry after a failed read is only attempted while it can still complete
+   * before the matched run's creation — afterwards no read can be ordered
+   * before the run's mid-run repoint, so none is attempted. Never called in
+   * the mirroring phase: discover() is the only caller.
+   */
+  private async ensureAutomationChatSnapshot(): Promise<void> {
+    if (!this.options.automationChatFor || this.automationChatTried) return;
+    if (this.run?.chatSessionId) return; // the run's own chat is authoritative
+    if (this.run) {
+      const runStart = this.run.createdAt ?? this.run.startedAt;
+      if (runStart === undefined || this.now() >= runStart) return; // too late to order
+    }
+    this.automationChatTried = true;
+    try {
+      const chat = await this.options.automationChatFor();
+      this.automationChat = chat;
+      this.automationChatReadAtMs = this.now();
+    } catch (error) {
+      this.automationChatTried = false; // retry only while still orderable
+      this.log("bridge.mirror_automation_chat_failed", { error: errorMessage(error) });
+    }
+  }
+
+  /**
+   * The cached pinned-chat title, ONLY when the read completed before the run
+   * existed (createdAt, else startedAt): the run repoints the automation only
+   * while it runs, so an earlier read cannot carry this run's repoint. A read
+   * completing at/after that point may name the NEXT run's freshly rotated
+   * chat — it is rejected, not guessed around.
+   */
+  private orderedPinnedChatTitle(run: MirrorRun): string | undefined {
+    const title = this.automationChat?.title;
+    if (!title || this.automationChatReadAtMs === undefined) return undefined;
+    const runStart = run.createdAt ?? run.startedAt;
+    if (runStart !== undefined && this.automationChatReadAtMs < runStart) return title;
+    if (!this.pinnedRejectionLogged) {
+      this.pinnedRejectionLogged = true;
+      this.log("bridge.mirror_pinned_chat_rejected", {
+        title,
+        readAtMs: this.automationChatReadAtMs,
+        runCreatedAt: runStart ?? null,
+        note: "pinned-chat read completed at/after the run's creation: a mid-run /new repoint may have swapped it, so it is not accepted",
+      });
+    }
+    return undefined;
+  }
+
+  /** Refresh the matched run during discovery; rebuild titles when its chat changes. */
+  private async refreshDiscoveryRun(): Promise<void> {
+    let runs: MirrorRun[];
+    try {
+      runs = await this.options.runs();
+    } catch (error) {
+      this.log("bridge.mirror_runs_failed", { error: errorMessage(error) });
+      return;
+    }
+    const fresh = runs.find((run) => run.id === this.run!.id);
+    if (!fresh) return;
+    this.run = fresh;
+    const key = fresh.chatSessionId ?? "";
+    if (key !== this.titlesChatKey || !fresh.chatSessionId) {
+      await this.buildTitles(fresh, runs);
+    }
+  }
+
+  /**
+   * The session names accepted for this run, by EXACT equality only:
+   *  - every run title sharing the run's chatSessionId (resumed session files),
+   *  - the run's own title,
+   *  - the run chat's title (pi names sessions after the chat; /new rotation),
+   *  - while the run has NO chatSessionId: the pinned-chat snapshot's title,
+   *    but only under the ordering guard (orderedPinnedChatTitle) — a read
+   *    that completed before the run existed cannot carry this run's mid-run
+   *    /new repoint. Once the run's own chatSessionId is known it wins, and
+   *    the pinned-chat fallback drops out.
+   * Never a "Feishu: 新会话 …" prefix match: a stray rotated chat's session
+   * shares that prefix and belongs to another concurrent run. No CLI call is
+   * made here: the snapshot is read by ensureAutomationChatSnapshot.
+   */
+  private async buildTitles(run: MirrorRun, runs: MirrorRun[]): Promise<void> {
     this.titles = new Set(
       runs.filter((other) => run.chatSessionId && other.chatSessionId === run.chatSessionId).map((other) => other.title),
     );
     this.titles.add(run.title);
-    // /new rotates the automation into a fresh chat titled "Feishu: 新会话 …":
-    // pi names the session after the CHAT title, which then equals no run
-    // title. Accept the run chat's title too (best effort: without it the
-    // run-title matching above still works).
-    if (run.chatSessionId && this.options.chatTitleFor) {
-      try {
-        const title = await this.options.chatTitleFor(run.chatSessionId);
-        if (title) this.titles.add(title);
-      } catch (error) {
-        this.log("bridge.mirror_chat_title_failed", { error: errorMessage(error) });
+    this.titlesChatKey = run.chatSessionId ?? "";
+    if (run.chatSessionId) {
+      if (this.options.chatTitleFor) {
+        try {
+          const title = await this.options.chatTitleFor(run.chatSessionId);
+          if (title) this.titles.add(title);
+        } catch (error) {
+          this.log("bridge.mirror_chat_title_failed", { error: errorMessage(error) });
+        }
       }
+      return;
     }
+    const pinnedTitle = this.orderedPinnedChatTitle(run);
+    if (pinnedTitle) this.titles.add(pinnedTitle);
   }
 
   // -- tailing ---------------------------------------------------------------
@@ -744,13 +888,17 @@ export class RunMirror {
     const lastText = this.lastTurnTexts.join("\n\n") || this.texts.join("\n\n");
     let text: string;
     if (status === "failed") {
-      text = `**Run failed**: ${reason ?? "unknown error"}${lastText ? `\n\n---\n\n${lastText}` : ""}`;
+      text = `**Run failed**: ${nonBlank(reason) ?? "unknown error"}${nonBlank(lastText) ? `\n\n---\n\n${lastText}` : ""}`;
     } else {
-      text =
-        lastText ||
-        this.run?.output ||
-        renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps }) ||
-        "(the run ended without text)";
+      // Never an empty body: a tool-only run has no assistant text, and the
+      // output snapshot can be blank too — fall back to the progress render,
+      // then to a neutral line naming the outcome.
+      text = firstNonBlank(
+        lastText,
+        this.run?.output,
+        renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps }),
+        noTextLine(status),
+      );
     }
     try {
       await this.options.cards.final(this.options.cardId, text, status);
@@ -793,10 +941,15 @@ export class RunMirror {
       return;
     }
     const finalStatus: CardFinalStatus = status === "completed" ? "done" : status === "failed" || status === "error" ? "failed" : "stopped";
+    // Never an empty body, and never overwrite a good agent-streamed one: after
+    // mirror_unavailable released ownership the agent may have driven the card,
+    // so an existing non-blank fullText wins over the output snapshot (which is
+    // blank for a tool-only run, or whitespace).
+    const streamed = nonBlank(this.options.cards.get(this.options.cardId).fullText);
     const text =
       finalStatus === "failed"
-        ? `**Run failed**: ${this.run?.error ?? "the Orca run failed"}${this.run?.output ? `\n\n---\n\n${this.run.output}` : ""}`
-        : this.run?.output || "(the run ended without text)";
+        ? `**Run failed**: ${nonBlank(this.run?.error) ?? "the Orca run failed"}${streamed ? `\n\n---\n\n${streamed}` : nonBlank(this.run?.output) ? `\n\n---\n\n${this.run!.output}` : ""}`
+        : streamed ?? firstNonBlank(this.run?.output, noTextLine(finalStatus));
     try {
       await this.options.cards.final(this.options.cardId, text, finalStatus);
     } catch (error) {
@@ -1036,4 +1189,22 @@ export class StaleCardBackstop {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The value when it carries visible text, else undefined (whitespace is not text). */
+function nonBlank(value: string | undefined): string | undefined {
+  return value && value.trim() ? value : undefined;
+}
+
+/** The first candidate with visible text; "" when none has (callers pass a non-blank last). */
+function firstNonBlank(...candidates: (string | undefined)[]): string {
+  for (const candidate of candidates) {
+    if (nonBlank(candidate)) return candidate!;
+  }
+  return "";
+}
+
+/** Neutral final line when neither the transcript nor the output snapshot has text. */
+function noTextLine(status: CardFinalStatus): string {
+  return status === "stopped" ? "(the run was stopped without text output)" : "(the run ended without text)";
 }
