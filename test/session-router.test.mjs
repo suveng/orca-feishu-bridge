@@ -251,6 +251,39 @@ test("a bound turn sends into the session, streams only NEW entries, finalizes d
   assert.equal(bindings.get(KEY).sessionId, SID, "the binding is untouched by the turn");
 });
 
+test("identical mid-turn polls push once: an unchanged render never re-sends (no repaint loop)", async () => {
+  const ECHO = msg("user", "[飞书群聊] Tester（ou_owner）:\nhello");
+  const WORKING = [...HISTORY, ECHO, tool("bash", "running"), msg("assistant", "partial answer")];
+  const { router, events, calls } = setup({
+    // The last read repeats forever: every mid-turn poll sees the SAME window.
+    reads: [{ entries: HISTORY, state: "done" }, { entries: WORKING, state: "working" }],
+    waits: [
+      { status: "timed_out", stage: "running" },
+      { status: "timed_out", stage: "running" },
+      { status: "timed_out", stage: "running" },
+      { status: "done", outcome: "success" },
+    ],
+    bindings: { [KEY]: { sessionId: SID, title: "T", boundAt: 1 } },
+    // Real timer fairness so the render loop and the waiter interleave poll by
+    // poll (a noop sleep would busy-spin the microtask queue).
+    routerOverrides: { sleep: () => new Promise((resolve) => setTimeout(resolve, 0)) },
+  });
+  await router.route(payload());
+
+  const reads = calls.filter((a) => a[0] === "agent" && a[1] === "read");
+  assert.ok(reads.length >= 4, "the turn really polled the same unchanged window several times");
+  const contents = events.filter((e) => e.type === "content");
+  // Exactly one streaming push for the unchanged render, plus the final
+  // content flush (the answer-only body closeStreaming sends before freezing).
+  assert.equal(contents.length, 2, "identical polls never re-push the same body");
+  assert.equal(contents.filter((c) => c.content.includes("bash")).length, 1, "the step render was sent once");
+  assert.equal(contents[1].content, "partial answer", "the second push is the final flush, not a repaint");
+  assert.equal(contents[1].sequence, contents[0].sequence + 1, "the skipped polls consumed no sequence numbers");
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  assert.equal(finals[0].status, "green");
+});
+
 // ---------------------------------------------------------------------------
 // The FINAL card is style A: collapsed steps panel + one answer element
 // ---------------------------------------------------------------------------

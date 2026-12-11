@@ -1034,6 +1034,38 @@ test("renders tool steps + assistant text; never thinking, system, user or tool 
   assert.doesNotMatch(content, /this line is not json/);
 });
 
+test("an unchanged render across ticks pushes once; only growth pushes again", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" }), textBlock("partial answer")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  // Six polls with NOTHING new in the session file: the render is identical
+  // every tick, so exactly one putContent may reach Feishu (no repaint loop).
+  for (let i = 0; i < 6; i += 1) {
+    await r.mirror.tick();
+    r.advance(1500);
+  }
+  assert.equal(r.contents().length, 1, "identical frames are not re-sent");
+  assert.equal(r.cardLogs.filter((l) => l.event === "card.updated").length, 1, "no card.updated spam");
+  const firstSeq = r.calls.find((c) => c.op === "putContent").sequence;
+
+  // Real growth is a real change: it pushes again with a fresh sequence.
+  files.get("target.jsonl").content += assistant([textBlock("more answer")], T0 + 12_000);
+  files.get("target.jsonl").mtimeMs = T0 + 12_000;
+  await r.mirror.tick();
+  assert.equal(r.contents().length, 2, "a changed render still streams");
+  assert.match(r.lastContent(), /more answer/);
+  const seqs = r.calls.filter((c) => c.op === "putContent").map((c) => c.sequence);
+  assert.equal(seqs[1], firstSeq + 1, "the skipped ticks consumed no sequence numbers");
+  r.mirror.stop();
+});
+
 test("MIRROR_INCLUDE_THINKING renders thinking as a capped progress line", async () => {
   const files = new Map([
     [
