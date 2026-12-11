@@ -300,11 +300,14 @@ How it works (`src/run-mirror.ts`):
   another run) is ignored.
 - **`mirrored:true` is only promised when it can be kept**: before the
   forward the bridge resolves the expected session file
-  (`resolveMirrorTarget` — the latest run's `chatSessionId` names the chat
-  the automation is pinned to, its title names the session file). Only when
-  that file exists does the webhook carry `mirrored:true` and the mirror
-  claim the card; otherwise no flag goes out and the run drives the card
-  itself, exactly as before the mirror existed.
+  (`resolveMirrorTarget` — the automation **config** names the chat the next
+  run resumes: `automations list` → `bot.chat.sessionId`/`title`. Right after
+  `/new` the latest run still belongs to the OLD chat, so run history is only
+  a fallback for older Orca without `bot.chat`; a renamed chat still matches
+  via any run title of the pinned session id. The chat's title names the
+  session file). Only when that file exists does the webhook carry
+  `mirrored:true` and the mirror claim the card; otherwise no flag goes out
+  and the run drives the card itself, exactly as before the mirror existed.
 - **Why tail the file at all** — the supported read paths were checked first:
   `orca search --scope conversation --since` is snippet search over an async
   index (can lag, excludes tool output, no incremental cursor); `orca bot

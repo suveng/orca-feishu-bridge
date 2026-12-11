@@ -8,7 +8,8 @@
  * the forward — creation/age is never an attach criterion), resumed-session
  * history, the /new rotated chat (session named after the chat title, not a
  * run title), pre-forward resolution (mirrored:true only when a file was
- * resolved), rendering rules (tool steps + assistant text; never
+ * resolved; the automation config's bot.chat is authoritative — right after
+ * /new the latest run still belongs to the old chat), rendering rules (tool steps + assistant text; never
  * thinking/system/user by default), step and size caps, partial last line
  * mid-write, ownership vs the API writer, run end (status, idle, external
  * final), the no-file fallback and the stale-card hard backstop.
@@ -24,6 +25,7 @@ import { loadConfig } from "../src/config.ts";
 import { forwardMentionWithCard } from "../src/forwarder.ts";
 import {
   compactToolHint,
+  createOrcaAutomationChatLookup,
   createOrcaChatTitleLookup,
   DEFAULT_MIRROR_STALE_MS,
   renderMirrorBody,
@@ -433,6 +435,164 @@ test("createOrcaChatTitleLookup reads the title by chat id from bot chats", asyn
   assert.equal(await lookup("chat-3"), undefined, "empty title is no title");
   assert.equal(await lookup("chat-unknown"), undefined);
   assert.deepEqual(calls[0], ["bot", "chats", "--bot", "gh", "--json"]);
+});
+
+// ---------------------------------------------------------------------------
+// Automation-chat authority: bot.chat wins over a stale latest run (/new)
+// ---------------------------------------------------------------------------
+
+test("resolveMirrorTarget: bot.chat wins over a stale latest run — the exact /new scenario", async () => {
+  // /new repointed the automation to chat B; the latest run (run 6) still
+  // belongs to the OLD chat A. Only B's session file may be chosen, even
+  // though A's file is newer and matches the latest run's title.
+  const newChatTitle = "Feishu: 新会话 2026-12-11T09:34:41.000Z";
+  const staleRun = { ...RUN, id: "run-6", chatSessionId: "chat-A", createdAt: T0 + 5000 };
+  const files = new Map([
+    ["old-chat.jsonl", { content: sessionHead(staleRun.title, T0 - 7200_000), mtimeMs: T0 + 9000 }],
+    ["new-chat.jsonl", { content: sessionHead(newChatTitle, T0 - 600_000), mtimeMs: T0 - 600_000 }],
+  ]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [staleRun],
+    automationChatFor: async () => ({ sessionId: "chat-B", title: newChatTitle }),
+    fs: fakeFs(files),
+  });
+  assert.ok(target, "the pinned chat's file resolves even with zero runs in it yet");
+  assert.equal(target.filePath, "/sessions/new-chat.jsonl");
+  assert.equal(target.sessionName, newChatTitle);
+  assert.equal(target.chatSessionId, "chat-B");
+});
+
+test("resolveMirrorTarget: pinned chat also collects run titles of ITS session id, not the latest run's", async () => {
+  // The pinned chat B has older runs; the latest run overall is in chat A.
+  const runB = { ...RUN, id: "run-3", chatSessionId: "chat-B", title: "Feishu: answer @mention run 3", createdAt: T0 - 2000 };
+  const staleRunA = { ...RUN, id: "run-6", chatSessionId: "chat-A", createdAt: T0 + 5000 };
+  const files = new Map([
+    ["b.jsonl", { content: sessionHead(runB.title, T0 - 3600_000), mtimeMs: T0 - 3600_000 }],
+    ["a.jsonl", { content: sessionHead(staleRunA.title, T0 - 3600_000), mtimeMs: T0 + 9000 }],
+  ]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [staleRunA, runB],
+    automationChatFor: async () => ({ sessionId: "chat-B", title: "Feishu: 新会话 B" }),
+    fs: fakeFs(files),
+  });
+  assert.ok(target);
+  assert.equal(target.filePath, "/sessions/b.jsonl", "B's old run title matches; A's newer file must not win");
+  assert.equal(target.chatSessionId, "chat-B");
+});
+
+test("resolveMirrorTarget: missing bot.chat falls back to the latest run", async () => {
+  const files = new Map([["reused.jsonl", { content: sessionHead(RUN.title, T0 - 3600_000), mtimeMs: T0 - 3600_000 }]]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [RUN],
+    automationChatFor: async () => undefined, // older Orca: no bot.chat in the config
+    fs: fakeFs(files),
+  });
+  assert.ok(target, "latest-run fallback keeps working without bot.chat");
+  assert.equal(target.filePath, "/sessions/reused.jsonl");
+  assert.equal(target.chatSessionId, RUN.chatSessionId);
+});
+
+test("resolveMirrorTarget: missing bot.chat + fresh-chat-per-run automation returns undefined", async () => {
+  const files = new Map([["other.jsonl", { content: sessionHead(RUN.title), mtimeMs: T0 + 9000 }]]);
+  assert.equal(
+    await resolveMirrorTarget({
+      sessionsDir: "/sessions",
+      runs: async () => [{ ...RUN, chatSessionId: undefined }],
+      automationChatFor: async () => undefined,
+      fs: fakeFs(files),
+    }),
+    undefined,
+    "each run gets its own chat: the new run's file does not exist yet",
+  );
+});
+
+test("resolveMirrorTarget: a renamed chat still matches — automation title OR any run title of that session id", async () => {
+  const oldName = "Feishu: 新会话 OLD-NAME";
+  const newName = "Renamed by the owner";
+  // Case 1: the config carries the NEW title, the session file keeps the OLD
+  // name — an older run of the PINNED session id still names it.
+  const runB = { ...RUN, id: "run-2", chatSessionId: "chat-B", title: oldName, createdAt: T0 - 2000 };
+  const filesOld = new Map([["b.jsonl", { content: sessionHead(oldName, T0 - 3600_000), mtimeMs: T0 - 3600_000 }]]);
+  const viaRunTitle = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [runB],
+    automationChatFor: async () => ({ sessionId: "chat-B", title: newName }),
+    fs: fakeFs(filesOld),
+  });
+  assert.ok(viaRunTitle, "the pinned session's old run title matches the renamed chat's file");
+  assert.equal(viaRunTitle.sessionName, oldName);
+  assert.equal(viaRunTitle.chatSessionId, "chat-B");
+  // Case 2: the config title is stale (the OLD name) and no run of chat B
+  // carries it — the automation chat title alone still matches the file.
+  const runB2 = { ...runB, title: "Feishu: answer @mention run 9" };
+  const viaAutomationTitle = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [runB2],
+    automationChatFor: async () => ({ sessionId: "chat-B", title: oldName }),
+    fs: fakeFs(filesOld),
+  });
+  assert.ok(viaAutomationTitle, "the automation chat title matches even when no run title does");
+  assert.equal(viaAutomationTitle.sessionName, oldName);
+  // Case 3: the live chat title (bot chats) is still accepted for the pinned id.
+  const viaChatTitle = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [runB2],
+    automationChatFor: async () => ({ sessionId: "chat-B" }),
+    chatTitleFor: async (id) => (id === "chat-B" ? oldName : undefined),
+    fs: fakeFs(filesOld),
+  });
+  assert.ok(viaChatTitle, "chatTitleFor is consulted for the PINNED session id");
+  assert.equal(viaChatTitle.sessionName, oldName);
+});
+
+test("resolveMirrorTarget: a failing automation lookup promises nothing (never a stale-chat mirror)", async () => {
+  const logs = [];
+  const files = new Map([["old.jsonl", { content: sessionHead(RUN.title), mtimeMs: T0 + 9000 }]]);
+  const target = await resolveMirrorTarget({
+    sessionsDir: "/sessions",
+    runs: async () => [RUN],
+    automationChatFor: async () => { throw new Error("CLI down"); },
+    fs: fakeFs(files),
+    log: (e, d) => logs.push({ event: e, ...d }),
+  });
+  assert.equal(target, undefined, "without the config the pinned chat cannot be verified");
+  assert.ok(logs.some((l) => l.event === "bridge.mirror_target_automation_failed"));
+});
+
+test("createOrcaAutomationChatLookup reads bot.chat of the configured automation from automations list", async () => {
+  const calls = [];
+  const runner = async (args) => {
+    calls.push(args);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        id: "x",
+        ok: true,
+        result: {
+          automations: [
+            { id: "auto-other", bot: { runsIn: "chat:chat-Z", chat: { sessionId: "chat-Z", title: "Other" } } },
+            { id: "auto-mention", bot: { runsIn: "chat:chat-B", chat: { sessionId: "chat-B", title: "Feishu: 新会话 B" } } },
+            { id: "auto-fresh", bot: { runsIn: "new-chat" } },
+            { id: "auto-empty", bot: { chat: { sessionId: "", title: "x" } } },
+          ],
+        },
+      }),
+      stderr: "",
+    };
+  };
+  assert.deepEqual(await createOrcaAutomationChatLookup(runner, "auto-mention")(), {
+    sessionId: "chat-B",
+    title: "Feishu: 新会话 B",
+  });
+  assert.deepEqual(calls[0], ["automations", "list", "--json"]);
+  assert.equal(await createOrcaAutomationChatLookup(runner, "auto-fresh")(), undefined, "no bot.chat: fresh chat per run");
+  assert.equal(await createOrcaAutomationChatLookup(runner, "auto-empty")(), undefined, "empty sessionId is no pinned chat");
+  assert.equal(await createOrcaAutomationChatLookup(runner, "auto-unknown")(), undefined, "id not in the list");
+  const failing = async () => ({ code: 1, stdout: JSON.stringify({ id: "x", ok: false, error: { message: "boom" } }), stderr: "" });
+  await assert.rejects(() => createOrcaAutomationChatLookup(failing, "auto-mention")(), /boom/);
 });
 
 // ---------------------------------------------------------------------------

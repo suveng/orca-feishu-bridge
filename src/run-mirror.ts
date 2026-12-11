@@ -35,11 +35,13 @@
  * file; liveness is enforced afterwards by the run status + idle backstop.
  *
  * mirrored:true is only promised when the file is resolved BEFORE the forward
- * (resolveMirrorTarget): the automation is pinned to a chat, so the latest
- * run's chatSessionId names the chat the new run resumes, and its session
- * file (named after the chat title) must already exist. Without a resolved
- * file the webhook carries no mirrored flag and the run drives the card
- * itself, exactly as before the mirror existed.
+ * (resolveMirrorTarget): the automation CONFIG names the chat the new run
+ * resumes (`automations list` → bot.chat.sessionId/title) — right after /new
+ * the latest run still belongs to the OLD chat, so the config, not the run
+ * history, is authoritative. The pinned chat's session file (named after the
+ * chat title or an older run title of that chat) must already exist. Without
+ * a resolved file the webhook carries no mirrored flag and the run drives the
+ * card itself, exactly as before the mirror existed.
  *
  * Hard backstop (StaleCardBackstop): ANY pre-created card still running
  * MIRROR_STALE_MS (default 10 min) after its forward is finalized done with a
@@ -218,6 +220,38 @@ export function createOrcaChatTitleLookup(run: OrcaRunner, botName: string): Cha
     const chats = Array.isArray(result.chats) ? result.chats : [];
     const chat = chats.find((item) => str(item.id) === chatSessionId);
     return str(chat?.title);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Automation chat seam (orca automations list; fake in tests)
+// ---------------------------------------------------------------------------
+
+/** The chat an automation is pinned to, from its CONFIG (bot.chat). */
+export type AutomationChat = { sessionId: string; title?: string };
+
+/** undefined when the automation has no pinned chat (fresh chat per run, or older Orca). */
+export type AutomationChatLookup = () => Promise<AutomationChat | undefined>;
+
+/**
+ * The pinned chat via `orca automations list --json` → the automation's
+ * `bot.chat = { sessionId, title }`. This is authoritative for where the NEXT
+ * run goes: right after /new repoints the automation (`--runs-in chat:<id>`)
+ * the latest run still carries the OLD chatSessionId, so run history must not
+ * be used to pre-resolve the mirror target. A fresh-chat-per-run automation
+ * (no bot.chat) yields undefined — there is nothing to pre-resolve then.
+ */
+export function createOrcaAutomationChatLookup(run: OrcaRunner, automationId: string): AutomationChatLookup {
+  return async () => {
+    const result = await callOrca<{
+      automations?: { id?: unknown; bot?: { runsIn?: unknown; chat?: { sessionId?: unknown; title?: unknown } } }[];
+    }>(run, ["automations", "list"]);
+    const items = Array.isArray(result.automations) ? result.automations : [];
+    const automation = items.find((item) => str(item.id) === automationId);
+    const sessionId = str(automation?.bot?.chat?.sessionId);
+    if (!sessionId) return undefined;
+    const title = str(automation?.bot?.chat?.title);
+    return { sessionId, ...(title ? { title } : {}) };
   };
 }
 
@@ -731,23 +765,42 @@ export type MirrorTarget = { filePath: string; sessionName: string; chatSessionI
 
 /**
  * Resolve the session file the mirror will attach to, BEFORE the forward.
- * The automation is pinned to a chat, so the latest run's chatSessionId names
- * the chat the new run resumes; pi's session file is named after that chat's
- * title (or an older run title sharing the chat). The file may be arbitrarily
- * old — a reused chat's file is created once and appended to on every resume,
- * so age is never a rejection criterion, only the title match is.
+ * The automation CONFIG is authoritative: `bot.chat.sessionId` (automations
+ * list) names the chat the new run resumes. The latest run is only a fallback
+ * for older Orca without bot.chat — right after /new the latest run still
+ * belongs to the OLD chat and must not win. pi's session file is named after
+ * the chat's title (or an older run title sharing the chat), so a renamed chat
+ * still matches via either the automation chat title or any run title of that
+ * session id. The file may be arbitrarily old — a reused chat's file is
+ * created once and appended to on every resume, so age is never a rejection
+ * criterion, only the title match is.
  * Returns undefined (never throws) when no file can be resolved: the caller
  * must then send NO mirrored flag and let the run drive the card itself.
  */
 export async function resolveMirrorTarget(options: {
   sessionsDir: string;
   runs: RunsLookup;
+  /** The automation's pinned chat (bot.chat); authoritative over run history. */
+  automationChatFor?: AutomationChatLookup;
   chatTitleFor?: ChatTitleLookup;
   fs?: MirrorFs;
   log?: (event: string, data?: Record<string, unknown>) => void;
 }): Promise<MirrorTarget | undefined> {
   const fs = options.fs ?? createNodeMirrorFs();
   const log = options.log ?? (() => {});
+  // The pinned chat from the automation config FIRST: after /new the latest
+  // run still carries the old chat, so run history would resolve the WRONG
+  // file. If the config cannot be read, promise nothing (a stale-chat mirror
+  // is worse than no mirror); only an ABSENT bot.chat falls back to the runs.
+  let pinned: AutomationChat | undefined;
+  if (options.automationChatFor) {
+    try {
+      pinned = await options.automationChatFor();
+    } catch (error) {
+      log("bridge.mirror_target_automation_failed", { error: errorMessage(error) });
+      return undefined;
+    }
+  }
   let runs: MirrorRun[];
   try {
     runs = await options.runs();
@@ -755,16 +808,29 @@ export async function resolveMirrorTarget(options: {
     log("bridge.mirror_target_runs_failed", { error: errorMessage(error) });
     return undefined;
   }
-  const latest = [...runs].sort(
-    (a, b) => (b.createdAt ?? b.startedAt ?? 0) - (a.createdAt ?? a.startedAt ?? 0),
-  )[0];
-  const chatSessionId = latest?.chatSessionId;
-  // No run yet, or a fresh-chat automation (each run gets its own chat): the
-  // new run's session file does not exist yet, nothing to pre-resolve.
-  if (!latest || !chatSessionId) return undefined;
-  const titles = new Set(
-    runs.filter((run) => run.chatSessionId === chatSessionId).map((run) => run.title),
-  );
+  let chatSessionId: string | undefined;
+  const titles = new Set<string>();
+  if (pinned) {
+    chatSessionId = pinned.sessionId;
+    if (pinned.title) titles.add(pinned.title);
+    // A renamed chat: the session file keeps an older name — every run title
+    // of the PINNED session id is accepted (not the latest run's chat).
+    for (const run of runs) {
+      if (run.chatSessionId === chatSessionId) titles.add(run.title);
+    }
+  } else {
+    // No bot.chat (older Orca): fall back to the latest run's chat.
+    const latest = [...runs].sort(
+      (a, b) => (b.createdAt ?? b.startedAt ?? 0) - (a.createdAt ?? a.startedAt ?? 0),
+    )[0];
+    chatSessionId = latest?.chatSessionId;
+    // No run yet, or a fresh-chat automation (each run gets its own chat): the
+    // new run's session file does not exist yet, nothing to pre-resolve.
+    if (!latest || !chatSessionId) return undefined;
+    for (const run of runs) {
+      if (run.chatSessionId === chatSessionId) titles.add(run.title);
+    }
+  }
   if (options.chatTitleFor) {
     try {
       const title = await options.chatTitleFor(chatSessionId);

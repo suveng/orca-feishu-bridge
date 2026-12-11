@@ -30,6 +30,7 @@ import { createSpawnRunner } from "./orca-cli.ts";
 import { ReactionService } from "./reactions.ts";
 import {
   createNodeMirrorFs,
+  createOrcaAutomationChatLookup,
   createOrcaChatTitleLookup,
   createOrcaRunsLookup,
   resolveMirrorTarget,
@@ -221,6 +222,7 @@ async function main(): Promise<void> {
         ? resolveMirrorTarget({
             sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
             runs: runsLookup,
+            ...(automationChatFor ? { automationChatFor } : {}),
             chatTitleFor,
             fs: mirrorFs,
             log,
@@ -308,6 +310,12 @@ async function main(): Promise<void> {
   const mirrorFs = createNodeMirrorFs();
   const mirrorRunner = createSpawnRunner(config.orcaCli);
   const runsLookup = createOrcaRunsLookup(mirrorRunner, config.mentionAutomationId);
+  // The automation CONFIG names the chat the next run resumes (bot.chat): right
+  // after /new the latest run still belongs to the OLD chat, so the config —
+  // not run history — is authoritative for the pre-forward mirror target.
+  const automationChatFor = config.mentionAutomationId
+    ? createOrcaAutomationChatLookup(mirrorRunner, config.mentionAutomationId)
+    : undefined;
   // pi names sessions after the chat title: after /new rotates the automation
   // into a fresh chat, the session file matches the chat title, not a run title.
   const chatTitleFor = createOrcaChatTitleLookup(mirrorRunner, config.botName);
