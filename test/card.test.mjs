@@ -15,6 +15,7 @@ import {
   CARD_MAX_BYTES,
   fitCardBody,
   formatElapsedMs,
+  formatTokenCount,
   parseStopActionValue,
   sanitizeCardMarkdown,
   STOP_ACTION,
@@ -169,6 +170,7 @@ test("buildFinalCard done: green status header, collapsed 9-step panel, one answ
     answer: ANSWER_MD,
     model: "Qwen4 Max (DevPilot)",
     sessionTitle: "Home",
+    contextTokens: 253_600,
   });
   assert.equal(card.schema, "2.0");
   assert.deepEqual(card.config, { wide_screen_mode: true, update_multi: true });
@@ -196,7 +198,7 @@ test("buildFinalCard done: green status header, collapsed 9-step panel, one answ
   assert.equal(card.body.elements.at(-2).tag, "hr");
   assert.equal(footer.tag, "markdown");
   assert.equal(footer.text_size, "notation");
-  assert.equal(footer.content, "<font color='grey'>用时 12.4s · 模型 Qwen4 Max (DevPilot) · 会话 Home</font>");
+  assert.equal(footer.content, "<font color='grey'>用时 12.4s · 上下文 253.6k · Home · Qwen4 Max (DevPilot)</font>");
 
   assert.ok(!card.body.elements.some((e) => e.tag === "button"), "no stop button on a final card");
   assert.ok(!JSON.stringify(card).includes('"note"'), "the 1.0 note tag is rejected by schema 2.0 (200861)");
@@ -294,7 +296,7 @@ test("buildFinalCard footer carries only obtained fields; no fields, no footer/h
   const elapsedOnly = buildFinalCard({ status: "done", elapsedMs: 2_000, answer: "a" });
   assert.equal(elapsedOnly.body.elements.at(-1).content, "<font color='grey'>用时 2.0s</font>");
   const modelOnly = buildFinalCard({ status: "done", model: "qwen-4-max", answer: "a" });
-  assert.equal(modelOnly.body.elements.at(-1).content, "<font color='grey'>模型 qwen-4-max</font>");
+  assert.equal(modelOnly.body.elements.at(-1).content, "<font color='grey'>qwen-4-max</font>");
   const bare = buildFinalCard({ status: "done", answer: "a" });
   assert.deepEqual(bare.body.elements.map((e) => e.tag), ["markdown"], "no placeholder footer, no hr");
   assert.equal(bare.header.title.content, "完成", "no bot/elapsed/steps parts when absent");
@@ -323,4 +325,64 @@ test("formatElapsedMs: seconds under a minute, minutes above", () => {
   assert.equal(formatElapsedMs(59_900), "59.9s");
   assert.equal(formatElapsedMs(65_000), "1m05s");
   assert.equal(formatElapsedMs(125_000), "2m05s");
+});
+
+test("formatTokenCount: 812 / 253.6k / 1.2M, one decimal above 1000", () => {
+  assert.equal(formatTokenCount(812), "812");
+  assert.equal(formatTokenCount(0), "0");
+  assert.equal(formatTokenCount(999), "999");
+  assert.equal(formatTokenCount(1000), "1.0k");
+  assert.equal(formatTokenCount(253_600), "253.6k");
+  assert.equal(formatTokenCount(253_649), "253.6k");
+  assert.equal(formatTokenCount(999_949), "999.9k");
+  assert.equal(formatTokenCount(999_950), "1.0M", "a k value rounding to 1000.0 becomes 1.0M");
+  assert.equal(formatTokenCount(1_200_000), "1.2M");
+  assert.equal(formatTokenCount(1_234_567), "1.2M");
+});
+
+test("buildFinalCard footer: 用时 + 上下文 + bare title + bare model, one line", () => {
+  const card = buildFinalCard({
+    status: "done",
+    elapsedMs: 12_400,
+    contextTokens: 253_600,
+    sessionTitle: "Home",
+    model: "deepseek-v4-1-flash",
+    answer: "a",
+  });
+  const footer = card.body.elements.at(-1);
+  assert.equal(footer.content, "<font color='grey'>用时 12.4s · 上下文 253.6k · Home · deepseek-v4-1-flash</font>");
+  assert.ok(!footer.content.includes("\n"), "the footer stays ONE line");
+});
+
+test("buildFinalCard footer: missing context/title/model items are dropped, never placeholders", () => {
+  const noContext = buildFinalCard({ status: "done", elapsedMs: 1_000, sessionTitle: "Home", model: "m", answer: "a" });
+  assert.equal(noContext.body.elements.at(-1).content, "<font color='grey'>用时 1.0s · Home · m</font>");
+  const contextOnly = buildFinalCard({ status: "done", contextTokens: 812, answer: "a" });
+  assert.equal(contextOnly.body.elements.at(-1).content, "<font color='grey'>上下文 812</font>");
+  const megaContext = buildFinalCard({ status: "done", contextTokens: 1_200_000, answer: "a" });
+  assert.equal(megaContext.body.elements.at(-1).content, "<font color='grey'>上下文 1.2M</font>");
+  const whitespaceTitle = buildFinalCard({ status: "done", sessionTitle: "  Home\n  sweet  home ", answer: "a" });
+  assert.equal(whitespaceTitle.body.elements.at(-1).content, "<font color='grey'>Home sweet home</font>");
+});
+
+test("buildFinalCard budget: a very long session title cannot push the card over", () => {
+  const longTitle = "长标题".repeat(6000); // ~54KB raw, far past the whole card budget
+  const answer = "A".repeat(CARD_MAX_BYTES);
+  const card = buildFinalCard({
+    status: "done",
+    botName: "gh",
+    elapsedMs: 12_400,
+    contextTokens: 253_600,
+    sessionTitle: longTitle,
+    model: "deepseek-v4-1-flash",
+    steps: [{ name: "bash", hint: "ls" }],
+    answer,
+  });
+  const bytes = Buffer.byteLength(JSON.stringify(card), "utf8");
+  assert.ok(bytes <= CARD_MAX_BYTES, `final card ${bytes}B > ${CARD_MAX_BYTES}B`);
+  const footer = card.body.elements.at(-1).content;
+  assert.ok(footer.includes("上下文 253.6k"), "the usage item survives");
+  assert.ok(footer.includes("…"), "the title is capped, not dropped silently");
+  assert.ok(!footer.includes("\n"), "still one line");
+  assert.ok(answerOf(card).startsWith("A"), "the answer is fitted, the card still renders");
 });

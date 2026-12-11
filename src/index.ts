@@ -405,6 +405,10 @@ async function main(): Promise<void> {
       settle: (messageId, outcome) => void reactions.settle(messageId, outcome),
       log,
       botName: config.botName,
+      // The footer's 上下文/model items: the bound chat's pi session file lives
+      // in the same bot sessions dir the run mirror uses.
+      sessionsDir: sessionsDirForCwd(config.mirrorBotCwd),
+      modelFallback: config.modelPresets.find((preset) => preset.model)?.model,
       pollMs: config.sessionPollMs,
       turnTimeoutMs: config.sessionTurnTimeoutMs,
       maxSteps: config.mirrorMaxSteps,

@@ -280,7 +280,7 @@ test("the final card keeps the steps in a COLLAPSED panel above the answer", asy
   assert.equal(footer.text_size, "notation");
   assert.match(footer.content, /<font color='grey'>/);
   assert.match(footer.content, /用时 /);
-  assert.match(footer.content, /会话 T/);
+  assert.match(footer.content, / · T<\/font>/, "the bound title is bare, no prefix");
   assert.equal(card.body.elements.at(-2).tag, "hr");
 });
 
@@ -463,7 +463,7 @@ test("the stop button mid-turn repaints style A with the turn's live steps and a
   assert.equal(panel.expanded, false);
   assert.match(panel.elements[0].content, /🔧 bash/);
   assert.equal(finals[0].text, "new answer");
-  assert.match(finals[0].card.body.elements.at(-1).content, /会话 T/);
+  assert.match(finals[0].card.body.elements.at(-1).content, / · T<\/font>/);
   assert.equal(router.activeTurns, 0);
 });
 
@@ -1313,4 +1313,146 @@ test("N3: a healthy first-poll >100 burst ending on a baseline-suffix pair is no
   assert.match(finals[0].text, /turnA 0/);
   assert.match(finals[0].text, /turnB 0/);
   assert.match(finals[0].text, /turnB 97/);
+});
+
+// ---------------------------------------------------------------------------
+// The footer's CURRENT CONTEXT: 上下文 tokens + bare title + model, read once
+// from the bound chat's pi session file at finalize (no usage in agent read).
+// ---------------------------------------------------------------------------
+
+const CTX_T0 = Date.parse("2026-12-11T08:00:00.000Z");
+const ctxIso = (ms) => new Date(ms).toISOString();
+const ctxLine = (obj) => JSON.stringify(obj) + "\n";
+const ctxHead = (name) =>
+  ctxLine({ type: "session", version: 3, id: "s", timestamp: ctxIso(CTX_T0), cwd: "/bot" }) +
+  ctxLine({ type: "session_info", timestamp: ctxIso(CTX_T0 + 10), name });
+const ctxUsage = (ts, usage, model) =>
+  ctxLine({ type: "message", timestamp: ctxIso(ts), message: { role: "assistant", ...(model ? { model } : {}), usage, content: [{ type: "text", text: "x" }] } });
+const ctxModelChange = (ts, modelId) => ctxLine({ type: "model_change", timestamp: ctxIso(ts), provider: "devpilot", modelId });
+
+function ctxFs(files) {
+  return {
+    list: async () => [...files.entries()].map(([name, f]) => ({ name, mtimeMs: f.mtimeMs, size: Buffer.byteLength(f.content) })),
+    read: async (path, start, length) => {
+      const f = files.get(path.split("/").pop());
+      if (!f) throw new Error(`ENOENT: ${path}`);
+      return Buffer.from(f.content).subarray(start, start + length);
+    },
+  };
+}
+
+const ctxReads = [
+  { entries: HISTORY, state: "done" },
+  { entries: [...HISTORY, TURN_ECHO, msg("assistant", "new answer")], state: "done" },
+];
+
+function ctxSetup({ files, bindings, routerOverrides = {} }) {
+  return setup({
+    reads: ctxReads,
+    waits: DONE_WAITS,
+    bindings,
+    routerOverrides: { sessionsDir: "/sessions", now: () => CTX_T0, ...routerOverrides, ...(files ? { fs: ctxFs(files) } : {}) },
+  });
+}
+
+test("footer reports the current context: 上下文 + bare title + model from the session file", async () => {
+  const files = new Map([
+    ["home.jsonl", {
+      content:
+        ctxHead("Home") +
+        ctxModelChange(CTX_T0 + 100, "deepseek-v4-1-flash") +
+        ctxUsage(CTX_T0 + 3000, { input: 938, output: 938, cacheRead: 251_724, cacheWrite: 0, totalTokens: 253_600 }, "deepseek-v4-1-flash"),
+      mtimeMs: CTX_T0 + 4000,
+    }],
+  ]);
+  const { router, events, logs } = ctxSetup({ files, bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } } });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  const footer = finals[0].card.body.elements.at(-1);
+  assert.equal(footer.text_size, "notation");
+  assert.equal(footer.content, "<font color='grey'>用时 0.0s · 上下文 253.6k · Home · deepseek-v4-1-flash</font>");
+  assert.equal(logs.filter((l) => l.event === "bridge.context_usage_unavailable").length, 0);
+});
+
+test("no resolvable session file: no 上下文 item, no crash, one unavailable log", async () => {
+  const files = new Map([["other.jsonl", { content: ctxHead("Another chat"), mtimeMs: CTX_T0 + 4000 }]]);
+  const { router, events, logs } = ctxSetup({ files, bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } } });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1, "the turn still finalizes");
+  assert.equal(finals[0].status, "green");
+  const footer = finals[0].card.body.elements.at(-1).content;
+  assert.doesNotMatch(footer, /上下文/);
+  assert.match(footer, / · Home<\/font>/, "the title survives; no model guess without a file");
+  const unavailable = logs.filter((l) => l.event === "bridge.context_usage_unavailable");
+  assert.equal(unavailable.length, 1);
+  assert.match(unavailable[0].reason, /no session file named/);
+});
+
+test("ambiguous session match (two files share the title): 上下文 omitted, logged", async () => {
+  const files = new Map([
+    ["a.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 + 3000, { totalTokens: 1000 }), mtimeMs: CTX_T0 + 4000 }],
+    ["b.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 + 3500, { totalTokens: 2000 }), mtimeMs: CTX_T0 + 5000 }],
+  ]);
+  const { router, events, logs } = ctxSetup({ files, bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } } });
+  await router.route(payload());
+  const footer = events.filter((e) => e.type === "final")[0].card.body.elements.at(-1).content;
+  assert.doesNotMatch(footer, /上下文/);
+  const unavailable = logs.filter((l) => l.event === "bridge.context_usage_unavailable");
+  assert.equal(unavailable.length, 1);
+  assert.match(unavailable[0].reason, /ambiguous/);
+});
+
+test("newest usage older than the turn: 上下文 omitted, logged (never a stale number)", async () => {
+  const files = new Map([
+    ["home.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 - 60_000, { totalTokens: 500_000 }), mtimeMs: CTX_T0 + 4000 }],
+  ]);
+  const { router, events, logs } = ctxSetup({ files, bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } } });
+  await router.route(payload());
+  const footer = events.filter((e) => e.type === "final")[0].card.body.elements.at(-1).content;
+  assert.doesNotMatch(footer, /上下文/);
+  const unavailable = logs.filter((l) => l.event === "bridge.context_usage_unavailable");
+  assert.equal(unavailable.length, 1);
+  assert.match(unavailable[0].reason, /older than the turn/);
+});
+
+test("model fallback: a resolved file without model_change uses the configured preset model", async () => {
+  const files = new Map([
+    ["home.jsonl", { content: ctxHead("Home") + ctxUsage(CTX_T0 + 3000, { totalTokens: 812 }), mtimeMs: CTX_T0 + 4000 }],
+  ]);
+  const { router, events } = ctxSetup({
+    files,
+    bindings: { [KEY]: { sessionId: SID, title: "Home", boundAt: 1 } },
+    routerOverrides: { modelFallback: "preset-model" },
+  });
+  await router.route(payload());
+  const footer = events.filter((e) => e.type === "final")[0].card.body.elements.at(-1).content;
+  assert.equal(footer, "<font color='grey'>用时 0.0s · 上下文 812 · Home · preset-model</font>");
+});
+
+test("a very long bound title + a huge answer still respect the card byte budget", async () => {
+  // 1500 chars: fits the 16KB session_info head window, far past the footer cap.
+  const longTitle = "长标题".repeat(500);
+  const longAnswer = "A".repeat(40_000);
+  const files = new Map([
+    ["home.jsonl", { content: ctxHead(longTitle) + ctxUsage(CTX_T0 + 3000, { totalTokens: 1_200_000 }), mtimeMs: CTX_T0 + 4000 }],
+  ]);
+  const { router, events } = setup({
+    reads: [
+      { entries: HISTORY, state: "done" },
+      { entries: [...HISTORY, TURN_ECHO, msg("assistant", longAnswer)], state: "done" },
+    ],
+    waits: DONE_WAITS,
+    bindings: { [KEY]: { sessionId: SID, title: longTitle, boundAt: 1 } },
+    routerOverrides: { sessionsDir: "/sessions", fs: ctxFs(files), now: () => CTX_T0 },
+  });
+  await router.route(payload());
+  const finals = events.filter((e) => e.type === "final");
+  assert.equal(finals.length, 1);
+  const bytes = Buffer.byteLength(JSON.stringify(finals[0].card), "utf8");
+  assert.ok(bytes <= CARD_MAX_BYTES, `final card ${bytes}B > ${CARD_MAX_BYTES}B`);
+  const footer = finals[0].card.body.elements.at(-1).content;
+  assert.match(footer, /上下文 1\.2M/, "the usage item survives the long title");
+  assert.ok(!footer.includes("\n"), "the footer stays one line");
 });

@@ -40,7 +40,7 @@ import {
 } from "./orca-session.ts";
 import { OrcaCliError, type OrcaRunner } from "./orca-cli.ts";
 import type { MentionPayload } from "./payload.ts";
-import { renderMirrorBody, type MirrorStep } from "./run-mirror.ts";
+import { renderMirrorBody, readContextUsage, type ContextUsageResult, type MirrorFs, type MirrorStep } from "./run-mirror.ts";
 import { bindingKeyFor, type SessionBindingStore } from "./session-bindings.ts";
 
 /** Default poll interval: one read + render pass every 1.5s (same as mirror). */
@@ -102,6 +102,19 @@ export type SessionRouterDeps = {
   log: (event: string, data?: Record<string, unknown>) => void;
   /** The Orca bot name for the final card's header/footer (config.botName). */
   botName?: string;
+  /**
+   * The bot's pi sessions directory (sessionsDirForCwd(config.mirrorBotCwd)).
+   * Enables the footer's 上下文 item: the bound chat's session file is read
+   * ONCE at finalize. Unset → no lookup, the item is omitted.
+   */
+  sessionsDir?: string;
+  /**
+   * Fallback model id when the resolved session file carries no model_change
+   * (the first MODEL_PRESETS entry with a model, when configured).
+   */
+  modelFallback?: string;
+  /** Filesystem seam for the session-file tail read (fake in tests). */
+  fs?: MirrorFs;
   pollMs?: number;
   turnTimeoutMs?: number;
   maxSteps?: number;
@@ -149,6 +162,9 @@ export function createSessionRouter(deps: SessionRouterDeps) {
       turnTimeoutMs: deps.turnTimeoutMs ?? DEFAULT_SESSION_TURN_TIMEOUT_MS,
       maxSteps: deps.maxSteps ?? DEFAULT_SESSION_MAX_STEPS,
       ...(deps.botName ? { botName: deps.botName } : {}),
+      ...(deps.sessionsDir ? { sessionsDir: deps.sessionsDir } : {}),
+      ...(deps.modelFallback ? { modelFallback: deps.modelFallback } : {}),
+      ...(deps.fs ? { fs: deps.fs } : {}),
       ...(sessionTitle ? { sessionTitle } : {}),
       ...(deps.now ? { now: deps.now } : {}),
       ...(deps.sleep ? { sleep: deps.sleep } : {}),
@@ -223,6 +239,12 @@ type TurnStreamOptions = {
   botName?: string;
   /** The bound chat's title — the final card's footer (no placeholder when absent). */
   sessionTitle?: string;
+  /** The bot's pi sessions directory; enables the footer's 上下文 item. */
+  sessionsDir?: string;
+  /** Fallback model id when the session file carries no model_change. */
+  modelFallback?: string;
+  /** Filesystem seam for the session-file tail read (fake in tests). */
+  fs?: MirrorFs;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   onFinal?: (outcome: "done" | "failed") => void;
@@ -253,6 +275,8 @@ export class SessionTurnStream {
    * history branch — prevWindow may itself be an echo-less burst window.
    */
   private turnStarted = false;
+  /** The finalize-time context usage read, cached per turn (one tail read). */
+  private contextUsage?: ContextUsageResult;
 
   constructor(options: TurnStreamOptions) {
     this.options = options;
@@ -635,6 +659,8 @@ export class SessionTurnStream {
   private async finish(status: CardFinalStatus, reason?: string): Promise<void> {
     if (!this.cardRunning()) return;
     const { steps, texts } = this.renderParts();
+    const usage = await this.resolveContextUsage();
+    const model = usage?.ok ? usage.model ?? this.options.modelFallback : undefined;
     const answer = texts.join("\n\n");
     // Style A: the steps move into the collapsed panel, the answer stays one
     // markdown element. Failed keeps the reason prefix AND whatever answer
@@ -652,6 +678,8 @@ export class SessionTurnStream {
         answer: composed,
         ...(reason ? { reason } : {}),
         ...(this.options.botName ? { botName: this.options.botName } : {}),
+        ...(model ? { model } : {}),
+        ...(usage?.ok ? { contextTokens: usage.tokens } : {}),
         ...(this.options.sessionTitle ? { sessionTitle: this.options.sessionTitle } : {}),
       });
     } catch (error) {
@@ -660,6 +688,28 @@ export class SessionTurnStream {
     }
     this.log("bridge.session_turn_final", { status, textChars: composed.length, entries: this.turnEntries.length, ...(reason ? { reason } : {}) });
     if (status === "done" || status === "failed") this.options.onFinal?.(status);
+  }
+
+  /**
+   * The CURRENT context usage from the bound chat's pi session file, read ONCE
+   * at finalize (cached per turn). Needs the sessions dir AND the bound title;
+   * without either the 上下文 item is simply omitted. An unobtainable usage
+   * logs one bridge.context_usage_unavailable line with the reason.
+   */
+  private async resolveContextUsage(): Promise<ContextUsageResult | undefined> {
+    if (!this.options.sessionsDir || !this.options.sessionTitle?.trim()) return undefined;
+    if (!this.contextUsage) {
+      this.contextUsage = await readContextUsage({
+        sessionsDir: this.options.sessionsDir,
+        title: this.options.sessionTitle,
+        turnStartMs: this.turnStartMs ?? this.now(),
+        ...(this.options.fs ? { fs: this.options.fs } : {}),
+      });
+      if (!this.contextUsage.ok) {
+        this.log("bridge.context_usage_unavailable", { reason: this.contextUsage.reason });
+      }
+    }
+    return this.contextUsage;
   }
 
   private cardRunning(): boolean {
