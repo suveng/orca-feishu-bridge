@@ -4,7 +4,8 @@
  * Two dispatch chains, both ordered by specificity, and both worth testing on
  * their own because getting the order wrong is silent:
  *
- *   text   `/sched`, `/model` (Orca automations) → `/help`, `/status` (bridge)
+ *   text   `/sched`, `/model` (Orca automations) → `/new` (rotate the shared
+ *          conversation) → `/help`, `/status` (bridge)
  *          → anything else continues to Orca as ordinary text
  *   card   `/sched` + `/model` buttons (repaint, plus a text refusal for a
  *          non-owner) → the reply card's stop button → ignored
@@ -36,6 +37,11 @@ export type BridgeHandlerDeps = {
   };
   /** `/help` + `/status` (bridge-internal only). */
   slash: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
+  /** `/new` (rotates the @mention automation's chat; owner-gated). Optional
+   *  so a caller that only wires the other panels still type-checks. */
+  newChat?: {
+    handleCommand: (event: SlashEvent, actions: HandlerActions) => Promise<boolean>;
+  };
   /** Runs before either slash handler, e.g. DM → notify-chat capture. */
   beforeSlash?: (event: SlashEvent) => void;
   /** The reply card's stop button. */
@@ -51,6 +57,7 @@ export function createBridgeHandlers(deps: BridgeHandlerDeps) {
     async onSlashCommand(event: SlashEvent, actions: HandlerActions): Promise<boolean> {
       deps.beforeSlash?.(event);
       if (await deps.sched.handleCommand(event, actions)) return true;
+      if (deps.newChat && await deps.newChat.handleCommand(event, actions)) return true;
       return deps.slash(event, actions);
     },
 

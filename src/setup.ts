@@ -25,7 +25,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isGroupPolicy, parseGroupKeywords, type GroupPolicy } from "./group-policy.ts";
 import { isValidAutomationId, isValidChatId, isValidOpenId } from "./sched-prompt.ts";
-import { parseEnvFlag } from "./config.ts";
+import { isValidBotName, parseEnvFlag } from "./config.ts";
 import { readEnvValue, upsertEnv } from "./env-file.ts";
 
 // Kept exported from here because setup is where people look for it.
@@ -182,6 +182,8 @@ export type SetupArgs = {
   ownerOpenId?: string;
   /** ORCA_MENTION_AUTOMATION_ID: the automation /model edits. */
   mentionAutomationId?: string;
+  /** ORCA_BOT_NAME: the bot the bridge runs as; /new creates chats as it. */
+  botName?: string;
   /** REACT_EMOJI: instant ack emoji on a mention; "" disables reactions. */
   reactEmoji?: string;
   /** Create a new app even when .env already has usable credentials. */
@@ -224,6 +226,9 @@ export function parseArgs(argv: string[]): SetupArgs {
       case "--mention-automation-id":
         args.mentionAutomationId = value();
         break;
+      case "--bot-name":
+        args.botName = value();
+        break;
       case "--react-emoji":
         args.reactEmoji = value();
         break;
@@ -261,6 +266,8 @@ export const USAGE = `Usage: npm run setup -- [options]
   --mention-automation-id <uuid>
                         the "Feishu: answer @mention" automation the /model
                         card edits (a full id from orca automations list --json)
+  --bot-name <name>     the Orca bot the bridge runs as (default gh); /new
+                        creates the fresh conversation as this bot
   --react-emoji <s>     instant ack reaction on a mention (default Get; DONE/CRY
                         mark the outcome). Pass "" to disable reactions
   --rescan              create another app even if .env already has credentials
@@ -306,6 +313,8 @@ export type SetupResult = {
   ownerOpenId?: string;
   /** ORCA_MENTION_AUTOMATION_ID as it stands after this run. */
   mentionAutomationId?: string;
+  /** ORCA_BOT_NAME as it stands after this run (default "gh"). */
+  botName: string;
   /** REACT_EMOJI as it stands after this run ("" = reactions disabled). */
   reactEmoji: string;
   updatedKeys: string[];
@@ -476,6 +485,23 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     }
   }
 
+  // 4e. ORCA_BOT_NAME: only an explicit flag writes it; unset means the default
+  //     "gh" (the bot this bridge runs as). /new mails bot:<name> --chat new.
+  const existingBotName = read("ORCA_BOT_NAME")?.trim();
+  let botName = existingBotName || "gh";
+  if (!isValidBotName(botName)) {
+    notify(`ORCA_BOT_NAME in .env is not a bot name; treating it as "gh" (pass --bot-name to fix it).`);
+    botName = "gh";
+  }
+  if (args.botName !== undefined) {
+    const trimmed = args.botName.trim();
+    if (!isValidBotName(trimmed)) {
+      throw new Error(`--bot-name must be an Orca bot name (letters/digits/._-), got "${args.botName}"`);
+    }
+    botName = trimmed;
+    set("ORCA_BOT_NAME", botName);
+  }
+
   if (!existed && !seededFromExample && updatedKeys.length === 0) {
     throw new Error("nothing to write: no app credentials and no values given");
   }
@@ -554,6 +580,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     replyTrigger,
     ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
     ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
+    botName,
     reactEmoji,
     updatedKeys,
   };
@@ -660,6 +687,7 @@ async function main(): Promise<void> {
   } else {
     console.log("  /model needs ORCA_MENTION_AUTOMATION_ID: npm run setup -- --mention-automation-id <uuid>");
   }
+  console.log(`/new rotates that automation's conversation as bot ${result.botName} (ORCA_BOT_NAME).`);
   console.log(
     result.reactEmoji
       ? `Emoji ack: ${result.reactEmoji} on every mention, settled to DONE/CRY when the run ends.`
@@ -673,7 +701,7 @@ async function main(): Promise<void> {
   console.log("2. Events & Callbacks → Event Configuration: keep the long-connection mode and add");
   console.log("   the event im.message.receive_v1 and (for the card stop button) card.action.trigger.");
   console.log("   Features → Bot: enable the bot capability. After the first publish the bridge also");
-  console.log("   registers /help, /status, /sched and /model in the `/` dropdown (logged as feishu.slash_registered).");
+  console.log("   registers /help, /status, /sched, /model and /new in the `/` dropdown (logged as feishu.slash_registered).");
   if (result.webhookMissing) {
     console.log(`3. The automation URL is still missing: click Copy URL on the automation card and`);
     console.log(`   run: npm run setup -- --orca-webhook '<url>'`);

@@ -9,7 +9,8 @@ message), and `/help` + `/status` are registered in the Feishu slash panel (§3.
 Scheduled tasks are **Orca automations**: `/sched` lists the ones named
 `Feishu sched:` and pauses / deletes / retargets them through the `orca` CLI
 (§3.3), and `/model` switches the @mention automation's model or reasoning
-effort (§3.4). Both are owner-gated. One app id may hold only one long
+effort (§3.4). `/new` rotates the shared conversation the @mention automation
+reuses (§3.4). All writes are owner-gated. One app id may hold only one long
 connection per machine, enforced by a connection lock (§6.1), and a macOS
 LaunchAgent can start the bridge at login (§6.2). Every gap against
 pi-feishu-bridge is listed by name in §3.5 and §6.3.
@@ -87,6 +88,7 @@ fills what is missing. Flags for the non-interactive cases:
 | `--reply-trigger <on\|off>` | replying to a bot message continues without @ |
 | `--owner-open-id <ou_…>` | the only user allowed to use the mutating `/sched` and `/model` buttons (§3.3); `""` clears it |
 | `--mention-automation-id <uuid>` | the `Feishu: answer @mention` automation the `/model` card edits (§3.4) |
+| `--bot-name <name>` | the Orca bot the bridge runs as (default `gh`); `/new` creates the fresh conversation as this bot (§3.4) |
 | `--react-emoji <s>` | instant ack reaction on a mention (default `Get`); `""` disables reactions (§3) |
 | `--rescan` | create another app even though `.env` already has credentials |
 | `-h`, `--help` | usage |
@@ -150,8 +152,9 @@ Reference only — setup maintains this file:
 | `REACT_EMOJI` | **Optional.** Instant ack reaction on a mention (default `Get`, same as pi-feishu-bridge); settled to `DONE`/`CRY` when the run ends. Empty string disables reactions. `npm run setup -- --react-emoji <s>` |
 | `BRIDGE_STATE_FILE` | **Optional.** Where the outbound message ids are remembered for `REPLY_TRIGGER`; defaults to `.bridge-state.json` next to `.env` |
 | `BRIDGE_INBOX_DIR` | **Optional.** Where attachments are downloaded: `<dir>/<message_id>/<name>`. Defaults to `<repo>/inbox` (gitignored) |
-| `OWNER_OPEN_ID` | **Optional but needed for writes.** The only Feishu user (`ou_…`) allowed to press the mutating `/sched` and `/model` buttons. Unset = nobody can mutate; listing stays open. See §3.3 |
-| `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits. Without it `/model` is read-only. See §3.4 |
+| `OWNER_OPEN_ID` | **Optional but needed for writes.** The only Feishu user (`ou_…`) allowed to press the mutating `/sched` and `/model` buttons and to use `/new`. Unset = nobody can mutate; listing stays open. See §3.3 |
+| `ORCA_MENTION_AUTOMATION_ID` | **Optional.** The `Feishu: answer @mention` automation (full UUID) the `/model` card edits and `/new` rotates. Without it `/model` is read-only and `/new` refuses. See §3.4 |
+| `ORCA_BOT_NAME` | **Optional.** The Orca bot the bridge runs as (default `gh`); `/new` creates the fresh conversation with `orchestration send --to bot:<name> --chat new`. `npm run setup -- --bot-name <name>` |
 | `MODEL_PRESETS` | **Optional.** The fixed `/model` list: `低思考\|effort=low,高思考\|effort=high`. Defaults to low/medium/high |
 | `ORCA_CLI` | **Optional.** The `orca` binary the bridge spawns; defaults to `orca` from `PATH` |
 | `BRIDGE_ENV_FILE` | **Optional.** Path of the `.env` the bridge writes the captured chat id into; defaults to `./.env`, only needed when the env does not come from the working directory. The directory of this file is the instance dir for the connection lock and the LaunchAgent (§6) |
@@ -311,9 +314,9 @@ the run already working on that thread.
 All three are fixed at start: change `.env` (or re-run setup with the flags) and
 restart the bridge. `npm run setup -- --group-policy open --group-keywords "报警,告警" --reply-trigger on`.
 
-### 3.2 Slash-command panel: `/help`, `/status`, `/sched`, `/model`
+### 3.2 Slash-command panel: `/help`, `/status`, `/sched`, `/model`, `/new`
 
-After the first start the bridge registers four commands in the `/` dropdown
+After the first start the bridge registers five commands in the `/` dropdown
 (API `application/v7/app_slash_commands`, scope
 `application:app_slash_command:write` — the QR flow already requests it):
 
@@ -323,9 +326,10 @@ After the first start the bridge registers four commands in the `/` dropdown
 | `/status` | bridge health: Feishu long-connection state + reconnect count, notify chat configured (and which), inbox path, group policy / keywords / reply-trigger |
 | `/sched` | 定时任务 card: the automations named `Feishu sched:`, with pause/resume, delete and 改通知到这里 (§3.3) |
 | `/model` | 回答模型 / 思考强度 card: a fixed preset list that rewrites the @mention automation (§3.4) |
+| `/new` | 开新会话: rotates the chat the @mention automation reuses, previous context is dropped (§3.4, owner only) |
 
-`/sched` and `/model` shell out to the `orca` CLI; `/help` and `/status` are
-answered entirely inside the bridge and never reach Orca. `/status` reads the
+`/sched`, `/model` and `/new` shell out to the `orca` CLI; `/help` and `/status`
+are answered entirely inside the bridge and never reach Orca. `/status` reads the
 same snapshot `GET /health` serves, so the two cannot disagree.
 
 - The panel is discovery only: Feishu inserts the command text into the input
@@ -337,8 +341,8 @@ same snapshot `GET /health` serves, so the two cannot disagree.
   the background, so a reconnect does not hammer the API.
 - **Before the app is published** (or without the scope) the platform rejects the
   call; the bridge logs `feishu.slash_register_failed` with that hint and keeps
-  running — typing `/help`, `/status`, `/sched` or `/model` still works as a
-  plain message (only their card art needs the panel entry). Publish a
+  running — typing `/help`, `/status`, `/sched`, `/model` or `/new` still works
+  as a plain message (only their card art needs the panel entry). Publish a
   version in the console, then restart the bridge to register the panel.
 - Group policy still applies first: under `mention` a group `/help` needs the @
   (or `open`, or a keyword). An **unknown** `/command` is forwarded to Orca as
@@ -448,6 +452,32 @@ MODEL_PRESETS="低思考|effort=low,高思考|effort=high,Opus|model=claude-opus
   --help` 写明：`--model`/`--effort` 只改 bot 自动化自己的 agent；project
   自动化用 `--provider`）。@mention 自动化本来就是 bot 自动化，所以可用；换到
   project 自动化上会被 CLI 拒绝，卡片把 CLI 的原话显示出来，不吞。
+
+#### 新会话：`/new`（轮换 @mention 的共享会话）
+
+@mention 自动化以 `--runs-in chat:<id>` 复用**同一个** Orca 会话：每条飞书消息
+都续在同一个上下文里，越聊越长。`/new` 是从飞书侧重新开始的办法，桥接拦下它
+（绝不转发给 Orca），按顺序走三步 CLI：
+
+1. `orca orchestration send --to bot:<ORCA_BOT_NAME> --chat new --type handoff
+   --subject "Feishu: 新会话 <ISO 时间戳>"` —— 建新会话（`--chat new` 的标题
+   就是 subject）。
+2. `orca bot chats --bot <ORCA_BOT_NAME> --json` —— 按刚才的 subject **精确匹配**
+   出新会话 id（不是拿“最新一条”，并发建的别的会话不会被认错）。
+3. `orca automations edit <ORCA_MENTION_AUTOMATION_ID> --runs-in chat:<新 id>` ——
+   把自动化指过去，下一次 @ 起生效。
+
+- **仅 owner**（`OWNER_OPEN_ID`，和 /sched /model 的写按钮同一道门）：轮换的是
+  大家共用的会话，非 owner 只会收到拒绝，什么都不会发生。
+- 成功回一句「✅ 已开新会话，之前的上下文不再带入」，日志 `bridge.new_chat`
+  带 automationId/chatId。
+- **任何一步失败**（建会话、找 id、改自动化）都停在那一步，回复里写明失败的
+  步骤和原因（日志 `bridge.new_chat_failed`），自动化**仍指向原会话**——坏的
+  `/new` 绝不会让 @mention 没人接。
+- **不删任何东西**：自动化的结果发到它运行所在的会话，会话被关/被删会让运行
+  直接失败，所以旧会话原样保留，只是不再被指向。
+- 需要 `ORCA_MENTION_AUTOMATION_ID`（没配就拒绝并说明）；bot 名来自
+  `ORCA_BOT_NAME`（默认 `gh`，`npm run setup -- --bot-name <name>`）。
 
 ### 3.5 和 pi-feishu-bridge 的差距（都点名）
 
@@ -973,6 +1003,7 @@ Notes for the automation prompt:
 | A `/sched` button says `只有 suveng 能操作` | `OWNER_OPEN_ID` is unset or does not match the presser; copy `senderOpenId` from a `feishu.mention` line and `npm run setup -- --owner-open-id ou_…` |
 | `改通知到这里` says the prompt has no `FEISHU_NOTIFY_CHAT=` line | the automation was not created from the §3.3 template; add that one line and click again |
 | `/model` shows `没配 ORCA_MENTION_AUTOMATION_ID` | pass the automation's full UUID: `npm run setup -- --mention-automation-id <uuid>` |
+| `/new` answers `❌ /new 失败（…）` | the named step failed (create / discover / edit); the automation still points at the old chat, mentions keep working. Check `bridge.new_chat_failed` for the CLI's own error |
 | `bridge.sched_failed … invalid_argument` | Orca refused the flag (e.g. an effort level the agent does not support); the CLI's own sentence is what the card shows |
 | `bridge.lock_busy` then exit 2 | another bridge started from **this checkout** holds the app id: stop it (Ctrl-C, or `npm run service -- uninstall`) or give this one a different `FEISHU_APP_ID` (§6.1) |
 | `bridge.instance_foreign` then exit 2 | that `FEISHU_APP_ID` is already connected by **another checkout** (`ownerInstanceDir` in the log line): start the bridge there instead, or create a second Feishu app (§6.1) |
