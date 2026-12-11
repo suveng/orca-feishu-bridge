@@ -1,7 +1,10 @@
 /**
  * Run mirror (src/run-mirror.ts): after a forward, the bridge tails the run's
- * pi session JSONL and renders PROGRESS + INTERMEDIATE text into the card it
- * pre-created. All fakes: in-memory session files, a fake clock, a fake card
+ * pi session JSONL and renders the TOOL STEPS into the card it pre-created
+ * while the run is RUNNING — the answer appears once, in the final style-A
+ * card. A pure-text run (no steps) keeps streaming its growing text as the
+ * deliberate fallback (otherwise the card would sit at 「正在回复…」 with
+ * nothing to show). All fakes: in-memory session files, a fake clock, a fake card
  * API and a fake `automations runs` lookup — no real bot folder, no Orca, no
  * Feishu. Covers: picking the file by session_info.name (ignoring newer
  * unrelated files), reused chats (a pre-existing file whose mtime predates
@@ -9,8 +12,9 @@
  * history, the /new rotated chat (session named after the chat title, not a
  * run title), pre-forward resolution (mirrored:true only when a file was
  * resolved; the automation config's bot.chat is authoritative — right after
- * /new the latest run still belongs to the old chat), rendering rules (tool steps + assistant text; never
- * thinking/system/user by default), step and size caps, partial last line
+ * /new the latest run still belongs to the old chat), rendering rules (running
+ * frames: steps only, pure-text fallback; never thinking/system/user by
+ * default), step and size caps, partial last line
  * mid-write, ownership vs the API writer, run end (status, idle, external
  * final), the no-file fallback and the stale-card hard backstop. Also covers
  * the discovery fallback's rotate shape where the run record has NO
@@ -995,7 +999,7 @@ test("discovery: the pinned-chat snapshot is frozen — a later repoint cannot s
 // Rendering rules
 // ---------------------------------------------------------------------------
 
-test("renders tool steps + assistant text; never thinking, system, user or tool output", async () => {
+test("running frames show ONLY the tool steps; the answer lands in the final card; never thinking, system, user or tool output", async () => {
   const files = new Map([
     [
       "target.jsonl",
@@ -1027,15 +1031,25 @@ test("renders tool steps + assistant text; never thinking, system, user or tool 
   const content = r.lastContent();
   assert.ok(content, "something was pushed");
   assert.match(content, /🔧 bash: rg -n reaction src/);
-  assert.match(content, /intermediate answer/);
+  assert.doesNotMatch(content, /intermediate answer/, "the running frame carries no assistant text");
   assert.doesNotMatch(content, /MEMORY-SECRET/);
   assert.doesNotMatch(content, /WEBHOOK-PAYLOAD-SECRET/);
   assert.doesNotMatch(content, /SECRET-THOUGHT/);
   assert.doesNotMatch(content, /TOOL-OUTPUT-SECRET/);
   assert.doesNotMatch(content, /this line is not json/);
+  // The FINAL card keeps BOTH: the steps panel content and the answer.
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const card = r.finalCards().at(-1);
+  assert.match(panelOf(card).elements[0].content, /🔧 bash: rg -n reaction src/);
+  assert.equal(answerOf(card), "intermediate answer");
+  const json = JSON.stringify(card);
+  for (const secret of ["MEMORY-SECRET", "WEBHOOK-PAYLOAD-SECRET", "SECRET-THOUGHT", "TOOL-OUTPUT-SECRET"]) {
+    assert.ok(!json.includes(secret), `the final card never leaks ${secret}`);
+  }
 });
 
-test("an unchanged render across ticks pushes once; only growth pushes again", async () => {
+test("an unchanged render across ticks pushes once; text-only growth is invisible, a new step pushes again", async () => {
   const files = new Map([
     [
       "target.jsonl",
@@ -1056,12 +1070,20 @@ test("an unchanged render across ticks pushes once; only growth pushes again", a
   assert.equal(r.cardLogs.filter((l) => l.event === "card.updated").length, 1, "no card.updated spam");
   const firstSeq = r.calls.find((c) => c.op === "putContent").sequence;
 
-  // Real growth is a real change: it pushes again with a fresh sequence.
+  // Text-only growth: the running frame is steps-only, so the render is
+  // IDENTICAL and the dedupe suppresses it — the answer waits for the final.
   files.get("target.jsonl").content += assistant([textBlock("more answer")], T0 + 12_000);
   files.get("target.jsonl").mtimeMs = T0 + 12_000;
   await r.mirror.tick();
+  assert.equal(r.contents().length, 1, "text-only growth does not repaint a steps-only frame");
+
+  // A new tool step is real growth: it pushes again with a fresh sequence.
+  files.get("target.jsonl").content += assistant([toolCall("read", { path: "/b.ts" })], T0 + 15_000);
+  files.get("target.jsonl").mtimeMs = T0 + 15_000;
+  await r.mirror.tick();
   assert.equal(r.contents().length, 2, "a changed render still streams");
-  assert.match(r.lastContent(), /more answer/);
+  assert.match(r.lastContent(), /🔧 read: \/b\.ts/);
+  assert.doesNotMatch(r.lastContent(), /more answer/, "still no assistant text while running");
   const seqs = r.calls.filter((c) => c.op === "putContent").map((c) => c.sequence);
   assert.equal(seqs[1], firstSeq + 1, "the skipped ticks consumed no sequence numbers");
   r.mirror.stop();
@@ -1082,7 +1104,7 @@ test("MIRROR_INCLUDE_THINKING renders thinking as a capped progress line", async
   assert.match(r.lastContent(), /thinking: pondering the answer/);
 });
 
-test("caps the rendered steps at maxSteps (newest kept) and fits the card size", async () => {
+test("caps the rendered steps at maxSteps (newest kept); the running frame stays steps-only and small", async () => {
   const blocks = [];
   for (let i = 0; i < 20; i++) blocks.push(toolCall("bash", { command: `step-${i} --flag` }));
   blocks.push(textBlock("测".repeat(40_000))); // ~120KB of CJK: far over the 30KB card limit
@@ -1092,12 +1114,19 @@ test("caps the rendered steps at maxSteps (newest kept) and fits the card size",
   const r = await rig({ files }); // default maxSteps 12
   await r.mirror.tick();
   const content = r.lastContent();
-  assert.ok(content, "the oversized body was fitted and pushed, not skipped");
+  assert.ok(content, "the steps were pushed");
   assert.match(content, /8 earlier steps omitted/);
   assert.match(content, /step-19 --flag/);
   assert.doesNotMatch(content, /step-7 --flag/);
-  assert.match(content, /truncated: \d+ more characters/);
+  assert.doesNotMatch(content, /测/, "the running frame carries none of the long answer");
+  assert.doesNotMatch(content, /truncated/, "no text to fit, no truncation marker");
   assert.ok(Buffer.byteLength(content, "utf8") <= CARD_MAX_BYTES);
+  // The FINAL card still carries the (fitted) answer AND fits the byte limit.
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const card = r.finalCards().at(-1);
+  assert.match(answerOf(card), /测/);
+  assert.ok(Buffer.byteLength(JSON.stringify(card), "utf8") <= CARD_MAX_BYTES);
 });
 
 test("tolerates a partial last line mid-write and picks it up once complete", async () => {
@@ -1120,6 +1149,80 @@ test("tolerates a partial last line mid-write and picks it up once complete", as
   files.get("target.jsonl").mtimeMs = T0 + 6000;
   await r.mirror.tick();
   assert.match(r.lastContent(), /second turn/);
+});
+
+// ---------------------------------------------------------------------------
+// RUNNING frames: steps only; the answer appears once, in the final card
+// ---------------------------------------------------------------------------
+
+test("steps + growing text: every running frame is steps-only; the final card keeps steps + answer", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" }), textBlock("partial answer")], T0 + 3000),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  r.advance(1500);
+  // The answer grows…
+  files.get("target.jsonl").content += assistant([textBlock("more answer")], T0 + 5000);
+  files.get("target.jsonl").mtimeMs = T0 + 5000;
+  await r.mirror.tick();
+  r.advance(1500);
+  // …and a new step lands with yet more text.
+  files.get("target.jsonl").content += assistant([toolCall("read", { path: "/a.ts" }), textBlock("even more")], T0 + 7000);
+  files.get("target.jsonl").mtimeMs = T0 + 7000;
+  await r.mirror.tick();
+  const frames = r.contents();
+  assert.equal(frames.length, 2, "text-only growth does not repaint; the new step does");
+  for (const frame of frames) {
+    assert.match(frame, /🔧 bash: ls/, "every running frame carries the steps");
+    assert.doesNotMatch(frame, /partial answer|more answer|even more/, "no assistant text while running");
+  }
+  assert.match(frames.at(-1), /🔧 read: \/a\.ts/);
+  // The final style-A card keeps BOTH the steps panel content and the answer.
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const card = r.finalCards().at(-1);
+  assert.equal(panelOf(card).elements[0].content, "🔧 bash: ls\n🔧 read: /a.ts");
+  assert.equal(answerOf(card), "even more", "the last turn's text is the answer");
+});
+
+test("steps but no text: running frames show the steps (unchanged)", async () => {
+  const files = new Map([
+    ["target.jsonl", { content: sessionHead(RUN.title) + assistant([toolCall("bash", { command: "ls" })], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  assert.equal(r.lastContent(), "🔧 bash: ls");
+  r.advance(1500);
+  files.get("target.jsonl").content += assistant([toolCall("read", { path: "/a.ts" })], T0 + 5000);
+  files.get("target.jsonl").mtimeMs = T0 + 5000;
+  await r.mirror.tick();
+  assert.deepEqual(r.contents(), ["🔧 bash: ls", "🔧 bash: ls\n🔧 read: /a.ts"]);
+});
+
+test("text and no steps: running frames keep streaming the growing text (deliberate fallback)", async () => {
+  const files = new Map([
+    ["target.jsonl", { content: sessionHead(RUN.title) + assistant([textBlock("first")], T0 + 3000), mtimeMs: T0 + 4000 }],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  assert.equal(r.lastContent(), "first");
+  r.advance(1500);
+  files.get("target.jsonl").content += assistant([textBlock("second")], T0 + 5000);
+  files.get("target.jsonl").mtimeMs = T0 + 5000;
+  await r.mirror.tick();
+  // Without steps the card would sit at 「正在回复…」 with nothing to show,
+  // so the growing text keeps streaming — exactly today's behaviour.
+  assert.deepEqual(r.contents(), ["first", "first\n\nsecond"]);
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  assert.equal(answerOf(r.finalCards().at(-1)), "second");
 });
 
 // ---------------------------------------------------------------------------

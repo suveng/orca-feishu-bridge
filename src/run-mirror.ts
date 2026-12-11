@@ -328,6 +328,11 @@ export function compactToolHint(args: unknown): string {
  * Progress section (newest last, capped) + assistant text blocks as body
  * markdown. The text is fitted into the bytes the progress section leaves, so
  * the whole card stays under the CardKit limit even for a very long run.
+ * RUNNING-frame policy (both pushRender callers): once a turn has steps they
+ * pass texts:[] — the running card shows ONLY the steps and the answer appears
+ * once, in the final style-A card. A turn with NO steps passes its growing
+ * text (the deliberate fallback: otherwise the card would sit at 「正在回复…」
+ * with nothing to show).
  */
 export function renderMirrorBody(input: { steps: MirrorStep[]; texts: string[]; maxSteps: number }): string {
   const progress = renderStepLines(input.steps, input.maxSteps);
@@ -1007,7 +1012,16 @@ export class RunMirror {
 
   private async pushRender(): Promise<void> {
     if (!this.steps.length && !this.texts.length) return;
-    const body = renderMirrorBody({ steps: this.steps, texts: this.texts, maxSteps: this.maxSteps });
+    // RUNNING frames show ONLY the tool steps once the run has any: the
+    // answer appears once, in the final style-A card (steps panel + answer).
+    // Deliberate fallback: a pure-text run (no steps at all) keeps streaming
+    // the growing text — otherwise the card would sit at 「正在回复…」 with
+    // nothing to show until the run ends.
+    const body = renderMirrorBody({
+      steps: this.steps,
+      texts: this.steps.length > 0 ? [] : this.texts,
+      maxSteps: this.maxSteps,
+    });
     try {
       await this.options.cards.update(this.options.cardId, body, "mirror");
     } catch (error) {
