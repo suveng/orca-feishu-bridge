@@ -182,6 +182,8 @@ export type SetupArgs = {
   ownerOpenId?: string;
   /** ORCA_MENTION_AUTOMATION_ID: the automation /model edits. */
   mentionAutomationId?: string;
+  /** REACT_EMOJI: instant ack emoji on a mention; "" disables reactions. */
+  reactEmoji?: string;
   /** Create a new app even when .env already has usable credentials. */
   rescan: boolean;
   help: boolean;
@@ -222,6 +224,9 @@ export function parseArgs(argv: string[]): SetupArgs {
       case "--mention-automation-id":
         args.mentionAutomationId = value();
         break;
+      case "--react-emoji":
+        args.reactEmoji = value();
+        break;
       case "--rescan":
         args.rescan = true;
         break;
@@ -256,6 +261,8 @@ export const USAGE = `Usage: npm run setup -- [options]
   --mention-automation-id <uuid>
                         the "Feishu: answer @mention" automation the /model
                         card edits (a full id from orca automations list --json)
+  --react-emoji <s>     instant ack reaction on a mention (default Get; DONE/CRY
+                        mark the outcome). Pass "" to disable reactions
   --rescan              create another app even if .env already has credentials
   -h, --help            this text`;
 
@@ -299,6 +306,8 @@ export type SetupResult = {
   ownerOpenId?: string;
   /** ORCA_MENTION_AUTOMATION_ID as it stands after this run. */
   mentionAutomationId?: string;
+  /** REACT_EMOJI as it stands after this run ("" = reactions disabled). */
+  reactEmoji: string;
   updatedKeys: string[];
 };
 
@@ -439,6 +448,14 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     notify(`OWNER_OPEN_ID in .env is not an ou_… open id; treating it as unset (pass --owner-open-id to fix it).`);
   }
 
+  // 4d. REACT_EMOJI: only an explicit flag writes it; empty is legitimate (it
+  //     disables the instant ack reaction). Unset means the default "Get".
+  let reactEmoji = read("REACT_EMOJI")?.trim() ?? "Get";
+  if (args.reactEmoji !== undefined) {
+    reactEmoji = args.reactEmoji.trim();
+    set("REACT_EMOJI", reactEmoji);
+  }
+
   const existingMentionAutomation = read("ORCA_MENTION_AUTOMATION_ID");
   let mentionAutomationId: string | undefined = isValidAutomationId(existingMentionAutomation)
     ? existingMentionAutomation!.trim()
@@ -537,6 +554,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     replyTrigger,
     ...(ownerOpenId !== undefined ? { ownerOpenId } : {}),
     ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
+    reactEmoji,
     updatedKeys,
   };
 }
@@ -583,8 +601,12 @@ async function main(): Promise<void> {
     console.log("so the secret is never printed or pasted):");
     console.log("  set -a; . ./.env; set +a");
     console.log('  orca automations create --bot <your-bot> --name "Feishu: answer @mention" \\');
-    console.log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \\');
+    console.log('    --on "webhook.call where=\\"body.bridge_secret = $BRIDGE_SECRET\\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id" \\');
     console.log("    --prompt '<paste the prompt from README §4>'");
+    console.log("The prompt must use body.card_id: the bridge already posted the 正在回复… card when");
+    console.log("the mention arrived, so the run streams into that id with /card/update and /card/final");
+    console.log("instead of calling /card/create. If card_id is absent or /card/update answers 404");
+    console.log("(unknown card_id), fall back to /card/create (and to /reply if that fails too).");
     console.log("Then click Copy URL on the new automation card and paste it here.");
   };
 
@@ -638,6 +660,11 @@ async function main(): Promise<void> {
   } else {
     console.log("  /model needs ORCA_MENTION_AUTOMATION_ID: npm run setup -- --mention-automation-id <uuid>");
   }
+  console.log(
+    result.reactEmoji
+      ? `Emoji ack: ${result.reactEmoji} on every mention, settled to DONE/CRY when the run ends.`
+      : "Emoji ack: disabled (REACT_EMOJI is empty).",
+  );
 
   console.log("");
   console.log("Next steps");

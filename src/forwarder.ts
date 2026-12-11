@@ -11,6 +11,11 @@
  * attempts total). 4xx means the request itself is wrong (bad secret,
  * unknown automation) and is never retried. Each attempt keeps its own
  * 10s timeout.
+ *
+ * forwardMentionWithCard adds the instant "正在回复…" card: the bridge creates
+ * it the moment the mention arrives (the Orca run needs tens of seconds of
+ * cold start before it could create one itself) and its id rides in the body
+ * as card_id, so the run updates that card instead of creating a second one.
  */
 import type { MentionPayload } from "./feishu.ts";
 
@@ -37,11 +42,17 @@ export async function forwardMention(options: {
   log: (event: string, data?: Record<string, unknown>) => void;
   /** Test seam: backoff before each retry. Defaults to 1s, 3s. */
   retryDelaysMs?: readonly number[];
+  /** Pre-created streaming card; travels in the body as card_id when present. */
+  cardId?: string;
 }): Promise<void> {
   const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   // The secret rides in the body because Orca's `where=` cannot see
   // credential-like headers such as x-bridge-secret.
-  const body = JSON.stringify({ ...options.payload, bridge_secret: options.secret });
+  const body = JSON.stringify({
+    ...options.payload,
+    bridge_secret: options.secret,
+    ...(options.cardId ? { card_id: options.cardId } : {}),
+  });
 
   for (let attempt = 1; ; attempt++) {
     try {
@@ -66,6 +77,7 @@ export async function forwardMention(options: {
         status: res.status,
         response: text.slice(0, 200),
         attempt,
+        ...(options.cardId ? { cardId: options.cardId } : {}),
       });
       return;
     } catch (error) {
@@ -83,4 +95,47 @@ export async function forwardMention(options: {
       await sleep(delay);
     }
   }
+}
+
+/**
+ * Create the streaming card first, then forward the mention with its id. The
+ * card lands in the thread immediately; the Orca run (new chat session + agent
+ * start + first model turn) only reaches its first tool call ~25s later, and a
+ * card created by the run would show up that late.
+ *
+ * A failed pre-create never blocks or drops the mention: it is logged
+ * (bridge.card_precreate_failed) and the forward goes out without card_id —
+ * the run then falls back to POST /card/create exactly as before.
+ */
+export async function forwardMentionWithCard(options: {
+  webhookUrl: string;
+  secret: string;
+  payload: MentionPayload;
+  log: (event: string, data?: Record<string, unknown>) => void;
+  /** Creates the card entity + in-thread reply; CardService.create implements it. */
+  createCard: (input: { chatId: string; replyToMessageId: string }) => Promise<{ cardId: string; messageId?: string }>;
+  /** Test seam: passed through to forwardMention. */
+  retryDelaysMs?: readonly number[];
+}): Promise<void> {
+  let cardId: string | undefined;
+  try {
+    const card = await options.createCard({
+      chatId: options.payload.chat_id,
+      replyToMessageId: options.payload.message_id,
+    });
+    cardId = card.cardId;
+  } catch (error) {
+    options.log("bridge.card_precreate_failed", {
+      messageId: options.payload.message_id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  await forwardMention({
+    webhookUrl: options.webhookUrl,
+    secret: options.secret,
+    payload: options.payload,
+    log: options.log,
+    ...(cardId ? { cardId } : {}),
+    ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
+  });
 }

@@ -87,6 +87,7 @@ fills what is missing. Flags for the non-interactive cases:
 | `--reply-trigger <on\|off>` | replying to a bot message continues without @ |
 | `--owner-open-id <ou_…>` | the only user allowed to use the mutating `/sched` and `/model` buttons (§3.3); `""` clears it |
 | `--mention-automation-id <uuid>` | the `Feishu: answer @mention` automation the `/model` card edits (§3.4) |
+| `--react-emoji <s>` | instant ack reaction on a mention (default `Get`); `""` disables reactions (§3) |
 | `--rescan` | create another app even though `.env` already has credentials |
 | `-h`, `--help` | usage |
 
@@ -146,6 +147,7 @@ Reference only — setup maintains this file:
 | `GROUP_POLICY` | `mention` (default) or `open` — who may wake the automation in a group/thread; DMs always pass. See §3.1 |
 | `GROUP_KEYWORDS` | **Optional.** Comma/semicolon-separated words that trigger without @ under `mention` |
 | `REPLY_TRIGGER` | `on`/`off` (default `off`): replying to a bot message continues without @ |
+| `REACT_EMOJI` | **Optional.** Instant ack reaction on a mention (default `Get`, same as pi-feishu-bridge); settled to `DONE`/`CRY` when the run ends. Empty string disables reactions. `npm run setup -- --react-emoji <s>` |
 | `BRIDGE_STATE_FILE` | **Optional.** Where the outbound message ids are remembered for `REPLY_TRIGGER`; defaults to `.bridge-state.json` next to `.env` |
 | `BRIDGE_INBOX_DIR` | **Optional.** Where attachments are downloaded: `<dir>/<message_id>/<name>`. Defaults to `<repo>/inbox` (gitignored) |
 | `OWNER_OPEN_ID` | **Optional but needed for writes.** The only Feishu user (`ou_…`) allowed to press the mutating `/sched` and `/model` buttons. Unset = nobody can mutate; listing stays open. See §3.3 |
@@ -196,6 +198,7 @@ body field):
   "sender_open_id": "ou_xxx",
   "chat_type": "group",
   "bridge_secret": "<BRIDGE_SECRET>",
+  "card_id": "738...",
   "text": "帮我看看这个报错",
   "quote": "（上一条被引用的消息，纯文本，最多 8000 字符）",
   "attachments": [
@@ -217,6 +220,7 @@ body field):
 | `sender_name` / `sender_open_id` | yes | Who wrote it (`sender_name` falls back to the open_id without `contact:user.base:readonly`) |
 | `chat_type` | yes | `group` or `p2p` |
 | `bridge_secret` | yes | The shared secret; the automation's `where=` matches it (header-based filters don't work: Orca excludes credential-like headers from webhook filter paths) |
+| `card_id` | only when the bridge pre-created the streaming card (the normal case) | Id of the 正在回复… card already posted in the thread; the run streams into it with `/card/update` + `/card/final` instead of calling `/card/create`. Absent when the pre-create failed — then the run creates its own card as before |
 | `text` | yes | Message text with the bot's @mention removed; **empty** when the message is only an attachment |
 | `quote` | only when the message quotes/replies to something | Plain text of the parent message, capped at 8000 chars (interactive cards are flattened to their text) |
 | `attachments` | only when the message (or the quoted message) carries files | Images/files/zips already downloaded to disk |
@@ -224,6 +228,25 @@ body field):
 `root_id` is Feishu's thread root when the message is a thread reply, else the
 message id. Orca folds calls with the same `root_id` into one unfinished run, so
 a follow-up in the same thread joins the run already working on it.
+
+### The instant ack: emoji + card before the forward
+
+The Orca run needs a cold start (new chat session + agent start + first model
+turn + first tool call) — measured ~25s from the webhook to the run's first
+`/card/create`. The bridge hides that gap instead of removing it:
+
+1. **Emoji reaction** (~200ms, one API call): the moment a mention arrives the
+   bridge reacts to it with `REACT_EMOJI` (default `Get`). When the run ends,
+   `/card/final` with status `done` or a `/reply` removes that reaction and adds
+   `DONE`; status `failed` adds `CRY`. Best effort: a reaction failure is logged
+   (`feishu.reaction_failed`) and never blocks the mention or the answer.
+2. **Streaming card**: the bridge creates the 正在回复… card itself, in the same
+   thread, before forwarding (`card.created` now precedes `orca.forwarded`).
+   Its id travels in the webhook body as `card_id`, and the automation prompt
+   (§4) tells the run to stream into that card instead of creating a second
+   one. If the pre-create fails it is logged (`bridge.card_precreate_failed`)
+   and the mention is forwarded without `card_id` — the run falls back to
+   `/card/create` exactly as before. The mention is never blocked or dropped.
 
 ### Attachments
 
@@ -466,7 +489,7 @@ set -a; . ./.env; set +a
 orca automations create \
   --bot <your-bot> \
   --name "Feishu: answer @mention" \
-  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments" \
+  --on "webhook.call where=\"body.bridge_secret = $BRIDGE_SECRET\" subject-from=body.root_id pick=body.chat_id,body.message_id,body.root_id,body.sender_name,body.text,body.quote,body.attachments,body.card_id" \
   --prompt '<see the prompt template below>'
 ```
 
@@ -492,7 +515,9 @@ Notes:
   `body.quote` (only present when the message quotes another one) and
   `body.attachments` (only present when files came with it) are optional, so an
   automation that predates them still works — add them to `pick=` to hand the
-  agent the quoted text and the local file paths.
+  agent the quoted text and the local file paths. `body.card_id` is the
+  pre-created streaming card (§3): add it to `pick=` too, or the run never
+  sees the card the bridge already posted and creates a second one.
 - To rotate the secret, edit the automation's `--on` rule and `BRIDGE_SECRET`
   together.
 - `--results-to thread` is for Slack/GitHub/Linear threads and does **not** work
@@ -506,29 +531,35 @@ Notes:
 ```
 You were woken by a Feishu @mention, forwarded by the orca-feishu-bridge.
 The webhook body has chat_id, message_id, root_id, sender_name, text, and
-optionally quote (text of the message it replies to) and attachments
-([{kind: image|file|zip, path, name, bytes}], files already on this machine).
+optionally quote (text of the message it replies to), attachments
+([{kind: image|file|zip, path, name, bytes}], files already on this machine),
+and card_id (the streaming reply card the bridge already posted in the thread
+the moment the mention arrived).
 Read the text, the sender and the quote; the message is what you were asked, so
 do the work. For attachments, read the file at `path` (a zip stays zipped:
 `unzip -l` it first and extract only what you need).
 
-Show progress while you work. Right away, create a streaming reply card in the
-thread (one call, before you start reading files):
-
-  printf '%s' '{"chat_id":"<chat_id>","reply_to_message_id":"<message_id>"}' > /tmp/feishu-card.json
-  curl -sS -X POST http://127.0.0.1:<PORT>/card/create \
-    -H "Authorization: Bearer <BRIDGE_SECRET>" \
-    -H "Content-Type: application/json" --data-binary @/tmp/feishu-card.json
-  # -> {"ok":true,"card_id":"...","message_id":"..."}
-
-Then push your answer into that card as it grows (send the full text each time,
-not a delta; plain markdown, code blocks and tables render):
+Show progress while you work. The bridge already created the "正在回复…"
+streaming card and passed its id as card_id, so do NOT call /card/create when
+card_id is present — stream into that same card right away (before you start
+reading files). Send the full text each time, not a delta; plain markdown,
+code blocks and tables render:
 
   jq -n --arg card "<card_id>" --arg text "$PARTIAL_ANSWER" \
     '{card_id: $card, text: $text}' > /tmp/feishu-card-update.json
   curl -sS -X POST http://127.0.0.1:<PORT>/card/update \
     -H "Authorization: Bearer <BRIDGE_SECRET>" \
     -H "Content-Type: application/json" --data-binary @/tmp/feishu-card-update.json
+
+If card_id is absent, or /card/update answers 404 (unknown card_id — the bridge
+restarted and lost the card), create the card yourself once and use the
+returned card_id for every later call:
+
+  printf '%s' '{"chat_id":"<chat_id>","reply_to_message_id":"<message_id>"}' > /tmp/feishu-card.json
+  curl -sS -X POST http://127.0.0.1:<PORT>/card/create \
+    -H "Authorization: Bearer <BRIDGE_SECRET>" \
+    -H "Content-Type: application/json" --data-binary @/tmp/feishu-card.json
+  # -> {"ok":true,"card_id":"...","message_id":"..."}
 
 When you are done, finish the card exactly once, with the full answer:
 
@@ -539,8 +570,9 @@ When you are done, finish the card exactly once, with the full answer:
     -H "Content-Type: application/json" --data-binary @/tmp/feishu-card-final.json
 
 status is done | failed | stopped. Always finalize the card (a card left
-unfinished keeps saying 正在回复…). If card/create fails, fall back to a single
-POST /reply with the same body shape as before:
+unfinished keeps saying 正在回复…). If /card/final answers 404, fall back to
+/card/create and finalize the new card. If card creation fails too, fall back
+to a single POST /reply with the same body shape as before:
   {"chat_id": "<chat_id>", "reply_to_message_id": "<message_id>", "text": "your answer"}
 
 /reply renders markdown by itself: short answers go out as text, markdown-ish
@@ -715,7 +747,15 @@ All of them are bound to `127.0.0.1` and authenticated with
 
 A one-shot `/reply` is fine for short answers, but it leaves the user staring at
 silence while the agent works. The card trio is the streaming path, the same
-mechanism `pi-feishu-bridge` uses (Feishu **CardKit 2.0**):
+mechanism `pi-feishu-bridge` uses (Feishu **CardKit 2.0**).
+
+**The bridge pre-creates the card on the mention itself** (§3): the 正在回复…
+card lands in the thread immediately, its id travels to the run as `card_id`,
+and the run only needs `/card/update` + `/card/final`. `/card/create` remains
+for the fallback cases: no `card_id` in the event (pre-create failed), or a
+`404 unknown card_id` after a bridge restart. A pre-created card is
+indistinguishable from one created through the endpoint — same process map,
+same stop button, same `/card/update` / `/card/final`.
 
 ```sh
 # 1) "正在回复…" card, created before any work starts
@@ -752,8 +792,9 @@ curl -sS -X POST http://127.0.0.1:19800/card/final \
   CardKit limit — is truncated with an explicit `…(truncated: N more characters)`
   marker.
 - Cards live in this process's memory: a bridge restart makes the old card
-  un-updatable (`404 unknown card_id`), which is why the automation should treat
-  any `/card/*` failure as "fall back to `/reply`".
+  un-updatable (`404 unknown card_id`), which is why the automation should
+  treat that answer as "create a new card via `/card/create`" and any other
+  `/card/*` failure as "fall back to `/reply`".
 - Errors: `400` bad body, `401` bad secret, `404` unknown card, `502` Feishu
   refused the call.
 
@@ -875,14 +916,17 @@ Notes for the automation prompt:
    `notifyChatPending:true` on a fresh install), then `feishu.connected`.
 3. In a group with the bot, send `@<bot> 1+1 等于几` → bridge logs
    `bridge.notify_chat_captured` (first message: this group is now the notify
-   chat), `feishu.mention`, `orca.forwarded` (HTTP 200) → Orca run appears in the
+   chat), `feishu.mention`, `feishu.reaction_added` (the instant Get ack),
+   `card.created` (the 正在回复… card, already visible in the thread), then
+   `orca.forwarded` (HTTP 200, with `cardId`) → Orca run appears in the
    automation's run history.
 4. The run POSTs `/reply` → bridge logs `reply.received` then `feishu.replied`,
    and the answer shows up in the Feishu thread under your message. A markdown
    answer arrives formatted (rich text or a card), not as raw `**`.
-5. The streaming path: ask something slow → the thread first shows a 回复中 card
-   (`card.created`), body updates as the run calls `/card/update`, and the header
-   turns 回复 on `/card/final` (`card.final`).
+5. The streaming path: ask something slow → the thread shows the 回复中 card
+   immediately (`card.created` before `orca.forwarded`), body updates as the
+   run calls `/card/update` on the forwarded `card_id`, and the header turns
+   回复 on `/card/final` (`card.final`); the Get reaction becomes DONE.
 6. Reply to your own message with a quote → the forwarded payload carries
    `quote` (`feishu.quote_resolved`). Send a file or image → `inbox/<message_id>/`
    gets the file and the payload carries `attachments`
@@ -919,7 +963,9 @@ Notes for the automation prompt:
 | `502` on `/notify` | bot not in that chat, or the version with `im:message:send_as_bot` was never published |
 | `/health` says `feishu_connected:false` | long connection down (network, or another client stole the events); check `feishu_connection_state` |
 | Card stays on 回复中 | the run never called `/card/final`; the card cannot finish itself. Re-run with the prompt from README §4 |
-| `404 unknown card_id` | the bridge restarted (cards live in memory) or the card is older than 14 days; fall back to `/reply` |
+| `404 unknown card_id` | the bridge restarted (cards live in memory) or the card is older than 14 days; create a new card with `/card/create`, or fall back to `/reply` |
+| `bridge.card_precreate_failed` | the instant card could not be created (Feishu refused); the mention is still forwarded without `card_id` and the run creates its own card |
+| `feishu.reaction_failed` | the emoji ack/settle call failed (scope missing, message recalled, invalid emoji_type — Sad/NO answer 231001); best effort, the answer is unaffected |
 | `502` on `/card/*` | Feishu refused the CardKit call: card JSON broke a limit (logged as `card.*_failed`), or the app lacks the card capability |
 | 停止 does nothing | `card.action.trigger` was never added in Event Configuration, or the app version with it was not published |
 | `bridge.stop_requested` logs but the run goes on | expected: the bridge has no Orca run id (see the stop-button section) |

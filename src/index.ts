@@ -3,7 +3,7 @@
  * orca-feishu-bridge: Feishu @mention -> Orca webhook -> reply back in Feishu.
  *
  *   Feishu  --(WS long connection)-->  this process  --(POST webhook)-->  Orca run
- *   Orca run  --(POST /card/create)-->  this process  --> "正在回复…" CardKit card
+ *   mention arrives  -->  emoji ack + "正在回复…" CardKit card, before the forward
  *   Orca run  --(POST /card/update)-->  this process  --> streams the answer into it
  *   Orca run  --(POST /card/final)-->  this process  --> done / failed / stopped
  *   Orca run  --(POST /reply)-->  this process  --(im.message.reply)-->  Feishu thread
@@ -13,7 +13,7 @@ import { dirname } from "node:path";
 import { CardService } from "./card-kit.ts";
 import { loadConfig } from "./config.ts";
 import { errorMessage, FeishuBridge } from "./feishu.ts";
-import { forwardMention } from "./forwarder.ts";
+import { forwardMentionWithCard } from "./forwarder.ts";
 import { createBridgeHandlers } from "./handlers.ts";
 import { envFilePath, instanceDir } from "./instance.ts";
 import {
@@ -24,6 +24,7 @@ import {
 } from "./locks.ts";
 import { captureNotifyChatId } from "./notify-chat.ts";
 import { createSpawnRunner } from "./orca-cli.ts";
+import { ReactionService } from "./reactions.ts";
 import { createSchedPanel } from "./sched-panel.ts";
 import { SentMessageStore } from "./sent-messages.ts";
 import { logMaxBytes, rotateLogIfNeeded, servicePaths } from "./service.ts";
@@ -180,11 +181,17 @@ async function main(): Promise<void> {
     onMention: async (payload) => {
       rememberMention(payload.message_id, payload.root_id, payload.chat_id);
       captureNotifyChat(payload.chat_id, payload.chat_type);
-      await forwardMention({
+      // Fastest ack (~200ms, one API call): fire and forget, it must never
+      // delay the card or the forward, and it never throws.
+      void reactions.ack(payload.message_id);
+      // The "正在回复…" card lands now, not after the run's ~25s cold start;
+      // its id rides in the webhook body so the run updates this same card.
+      await forwardMentionWithCard({
         webhookUrl: config.orcaWebhookUrl,
         secret: config.bridgeSecret,
         payload,
         log,
+        createCard: createStreamingCard,
       });
     },
     onCardAction: (event) => bridgeHandlers().onCardAction(event),
@@ -196,6 +203,22 @@ async function main(): Promise<void> {
     rootIdFor: (replyToMessageId) => mentions.get(replyToMessageId)?.rootId,
   });
   const cardService = cards;
+
+  // Shared by the instant pre-create on mention and POST /card/create: the
+  // card's message id counts as a bot message for REPLY_TRIGGER.
+  const createStreamingCard = async (input: { chatId: string; replyToMessageId: string }) => {
+    const state = await cardService.create(input);
+    sentMessages.remember(state.messageId);
+    return { cardId: state.cardId, messageId: state.messageId };
+  };
+
+  // Instant emoji ack on the mention, settled to DONE/CRY when the run ends.
+  // REACT_EMOJI="" disables it (the service then no-ops).
+  const reactions = new ReactionService({
+    api: feishu.reactionApi(),
+    emoji: config.reactEmoji,
+    log,
+  });
 
   const server = await startReplyServer({
     port: config.port,
@@ -213,21 +236,17 @@ async function main(): Promise<void> {
       return feishu.sendText(chatId, text);
     },
     cards: {
-      create: async ({ chatId, replyToMessageId }) => {
-        const state = await cardService.create({ chatId, replyToMessageId });
-        // A reply to the streaming card must count as a reply to the bot.
-        sentMessages.remember(state.messageId);
-        return { cardId: state.cardId, messageId: state.messageId };
-      },
+      create: createStreamingCard,
       update: async (cardId, text) => {
         const updated = await cardService.update(cardId, text);
         return { chars: updated.card.fullText.length, pushed: updated.pushed };
       },
       final: async (cardId, text, status) => {
         const state = await cardService.final(cardId, text, status);
-        return { status: state.status };
+        return { status: state.status, replyToMessageId: state.replyToMessageId };
       },
     },
+    reactions: { settle: (messageId, outcome) => reactions.settle(messageId, outcome) },
     health: connectionHealth,
   });
 
@@ -245,6 +264,7 @@ async function main(): Promise<void> {
     mentionAutomationId: config.mentionAutomationId ?? null,
     orcaCli: config.orcaCli,
     modelPresets: config.modelPresets.map((preset) => preset.id),
+    reactEmoji: config.reactEmoji || null,
   });
 
   try {

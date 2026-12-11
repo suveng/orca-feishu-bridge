@@ -58,6 +58,11 @@ export type BridgeConfig = {
   orcaCli: string;
   /** MODEL_PRESETS: the small fixed list `/model` offers. */
   modelPresets: ModelPreset[];
+  /**
+   * REACT_EMOJI: the instant ack reaction on a mention (default "Get", same as
+   * pi-feishu-bridge). An empty string disables reactions entirely.
+   */
+  reactEmoji: string;
 };
 
 import { defaultInboxDir } from "./inbox.ts";
@@ -142,5 +147,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     ...(mentionAutomationId !== undefined ? { mentionAutomationId } : {}),
     orcaCli: env.ORCA_CLI?.trim() || "orca",
     modelPresets: parseModelPresets(env.MODEL_PRESETS),
+    // Unset means the default ack emoji; an explicit empty value disables it.
+    reactEmoji: env.REACT_EMOJI === undefined ? "Get" : env.REACT_EMOJI.trim(),
   };
 }

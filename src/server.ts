@@ -32,7 +32,8 @@ export type BridgeHealth = {
 export type CardApi = {
   create: (input: { chatId: string; replyToMessageId: string }) => Promise<{ cardId: string; messageId?: string }>;
   update: (cardId: string, text: string) => Promise<{ chars: number; pushed: boolean }>;
-  final: (cardId: string, text: string | undefined, status: CardFinalStatus) => Promise<{ status: string }>;
+  /** replyToMessageId lets the endpoint settle the mention's ack reaction. */
+  final: (cardId: string, text: string | undefined, status: CardFinalStatus) => Promise<{ status: string; replyToMessageId?: string }>;
 };
 
 export type ReplyServerOptions = {
@@ -44,6 +45,12 @@ export type ReplyServerOptions = {
   notify: (chatId: string, text: string) => Promise<string[]>;
   /** CardKit endpoints; omitted only in tests that do not exercise them. */
   cards?: CardApi;
+  /**
+   * Emoji-reaction lifecycle: the ack is added on the mention itself; here the
+   * run's end settles it (DONE on /reply and /card/final done, CRY on failed).
+   * Best effort: a settle failure never changes the endpoint's answer.
+   */
+  reactions?: { settle: (messageId: string, outcome: "done" | "failed") => Promise<void> };
   /**
    * Default chat for /notify bodies without chat_id. Read per request: the
    * bridge captures it from the first DM/@mention and starts using it without a
@@ -146,6 +153,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: ReplyS
 
   try {
     const messageId = await options.reply(parsed.chat_id, parsed.reply_to_message_id, parsed.text);
+    settleReaction(options, parsed.reply_to_message_id, "done");
     sendJson(res, 200, { ok: true, message_id: messageId ?? null });
   } catch (error) {
     options.log("reply.failed", { replyTo: parsed.reply_to_message_id, error: errorMessage(error) });
@@ -272,10 +280,22 @@ async function handleCardFinal(
 
   try {
     const finalized = await options.cards.final(parsed.card_id, parsed.text, parsed.status);
+    // stopped keeps the ack as it is: only done/failed mark an outcome.
+    if (finalized.replyToMessageId && (parsed.status === "done" || parsed.status === "failed")) {
+      settleReaction(options, finalized.replyToMessageId, parsed.status);
+    }
     sendJson(res, 200, { ok: true, card_id: parsed.card_id, status: finalized.status });
   } catch (error) {
     await sendCardError(res, error, options, "card.final_failed", parsed.card_id);
   }
+}
+
+/** Fire-and-forget: the reaction mark must never delay or fail the answer. */
+function settleReaction(options: ReplyServerOptions, messageId: string, outcome: "done" | "failed"): void {
+  if (!options.reactions) return;
+  void options.reactions.settle(messageId, outcome).catch((error) => {
+    options.log("feishu.reaction_failed", { messageId, phase: "settle", error: errorMessage(error) });
+  });
 }
 
 async function sendCardError(

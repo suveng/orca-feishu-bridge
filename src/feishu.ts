@@ -18,6 +18,7 @@ import { buildMarkdownCardParts, buildPostMessages, chooseMessageMode } from "./
 import { collectContext, errorMessage, type QuotedContext } from "./message-context.ts";
 import type { MentionPayload } from "./payload.ts";
 import { extractTextFromMsgType } from "./quoted.ts";
+import { createSdkReactionApi, type ReactionApi } from "./reactions.ts";
 import { autoSyncSlashCommands, parseSlashCommand, type SlashEvent } from "./slash-commands.ts";
 import type { SlashActions } from "./slash-panel.ts";
 
@@ -244,6 +245,11 @@ export class FeishuBridge {
   /** CardKit calls on top of this bridge's SDK client (same token, same domain). */
   cardKitApi(): CardKitApi {
     return createSdkCardKitApi(this.client);
+  }
+
+  /** Emoji-reaction calls on the same SDK client (instant ack + outcome mark). */
+  reactionApi(): ReactionApi {
+    return createSdkReactionApi(this.client);
   }
 
   /**
