@@ -17,6 +17,7 @@ import {
   formatElapsedMs,
   formatTokenCount,
   parseStopActionValue,
+  renderStepLines,
   sanitizeCardMarkdown,
   STOP_ACTION,
   titleForStatus,
@@ -253,15 +254,67 @@ test("buildFinalCard zero steps: no panel, no stray divider, footer still there"
   assert.equal(card.header.title.content, "gh · 完成 · 1.0s", "no step count without steps");
 });
 
-test("buildFinalCard caps the steps and counts the omission marker", () => {
+test("buildFinalCard caps the steps and counts the omission marker (merged run)", () => {
   const steps = Array.from({ length: 30 }, (_, i) => ({ name: "bash", hint: `step-${i}` }));
   const card = buildFinalCard({ status: "done", botName: "gh", elapsedMs: 1_000, steps, answer: "ok", maxSteps: 12 });
   const lines = panelOf(card).elements[0].content.split("\n");
-  assert.equal(lines.length, 13, "12 steps + the omission marker");
-  assert.equal(lines[0], "…(18 earlier steps omitted)");
-  assert.equal(lines[12], "🔧 bash: step-29");
+  assert.equal(lines.length, 2, "the 12 shown bash steps merge into ONE line + the omission marker");
+  assert.equal(lines[0], "…(18 earlier steps omitted)", "the marker counts REAL steps, not merged lines");
+  assert.equal(lines[1], "🔧 bash ×12: step-29", "the run keeps the last step's hint");
   assert.equal(panelOf(card).header.title.content, "执行过程 · 12 步");
   assert.equal(card.header.title.content, "gh · 完成 · 1.0s · 12 步", "the header counts RENDERED steps");
+});
+
+// ---------------------------------------------------------------------------
+// renderStepLines — consecutive same-tool runs collapse to ONE line
+// ---------------------------------------------------------------------------
+
+const step = (name, hint = "") => ({ name, hint });
+
+test("renderStepLines: [bash,bash,bash,read] renders two lines with bash ×3", () => {
+  const steps = [step("bash", "date"), step("bash", "ls"), step("bash", "npm test"), step("read", "src/card.ts")];
+  assert.equal(renderStepLines(steps, 12), "🔧 bash ×3: npm test\n🔧 read: src/card.ts");
+});
+
+test("renderStepLines: separate bash runs either side of a read do not merge", () => {
+  const steps = [step("bash", "a"), step("bash", "b"), step("read", "/x.ts"), step("bash", "c"), step("bash", "d")];
+  assert.equal(renderStepLines(steps, 12), "🔧 bash ×2: b\n🔧 read: /x.ts\n🔧 bash ×2: d");
+});
+
+test("renderStepLines: a single step is unchanged; an empty hint stays bare", () => {
+  assert.equal(renderStepLines([step("bash", "ls")], 12), "🔧 bash: ls");
+  assert.equal(renderStepLines([step("bash")], 12), "🔧 bash");
+  assert.equal(renderStepLines([], 12), "");
+});
+
+test("renderStepLines: a merged run keeps the LAST step's hint, never silently drops it", () => {
+  const steps = [step("bash", "first"), step("bash", "middle"), step("bash", "last")];
+  assert.equal(renderStepLines(steps, 12), "🔧 bash ×3: last");
+  // An empty last hint adds nothing: the merged line stays bare.
+  assert.equal(renderStepLines([step("bash", "first"), step("bash")], 12), "🔧 bash ×2");
+});
+
+test("renderStepLines: the cap slices REAL steps before merging; the marker counts real steps", () => {
+  const steps = [step("bash", "b0"), step("bash", "b1"), step("bash", "b2"), step("read", "r"), step("bash", "b3"), step("bash", "b4")];
+  // cap 5 keeps b1,b2,r,b3,b4: two merged bash runs + the read, 1 real step omitted.
+  assert.equal(renderStepLines(steps, 5), "…(1 earlier steps omitted)\n🔧 bash ×2: b2\n🔧 read: r\n🔧 bash ×2: b4");
+  // cap 1 keeps only the newest real step — no merge, no double count.
+  assert.equal(renderStepLines(steps, 1), "…(5 earlier steps omitted)\n🔧 bash: b4");
+});
+
+test("buildFinalCard: [bash×3 + read + bash×2] title counts 6 REAL steps, panel shows 3 lines", () => {
+  const steps = [step("bash", "date"), step("bash", "ls"), step("bash", "npm test"), step("read", "src/card.ts"), step("bash", "tsc"), step("bash", "git status")];
+  const card = buildFinalCard({ status: "done", botName: "gh", elapsedMs: 1_000, steps, answer: "ok" });
+  assert.equal(panelOf(card).header.title.content, "执行过程 · 6 步", "the title counts real steps, not merged lines");
+  assert.equal(card.header.title.content, "gh · 完成 · 1.0s · 6 步");
+  assert.equal(panelOf(card).elements[0].content, "🔧 bash ×3: npm test\n🔧 read: src/card.ts\n🔧 bash ×2: git status");
+});
+
+test("buildFinalCard: [bash×3 + read + bash] title counts 5 REAL steps", () => {
+  const steps = [step("bash", "date"), step("bash", "ls"), step("bash", "npm test"), step("read", "src/card.ts"), step("bash", "tsc")];
+  const card = buildFinalCard({ status: "done", botName: "gh", elapsedMs: 1_000, steps, answer: "ok" });
+  assert.equal(panelOf(card).header.title.content, "执行过程 · 5 步");
+  assert.equal(panelOf(card).elements[0].content, "🔧 bash ×3: npm test\n🔧 read: src/card.ts\n🔧 bash: tsc");
 });
 
 test("buildFinalCard budget: many steps + a long answer — oldest steps yield, the answer is never cut", () => {

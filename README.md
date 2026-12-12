@@ -266,7 +266,10 @@ turn + first tool call) — measured ~25s from the webhook to the run's first
 
 With `MIRROR_RUN=on` (the default) the card shows the run **while it works**:
 a progress section with one short line per tool call
-(`🔧 bash: rg -n reaction src`), newest last. While the turn has steps the
+(`🔧 bash: rg reaction …`), newest last. Consecutive calls of the SAME tool
+collapse into one line (`🔧 bash ×3: orca automations edit …`) carrying the
+last call's hint; the step count in the panel title still counts real calls.
+While the turn has steps the
 running card shows **only the steps** — the assistant's answer is not streamed
 piece by piece; it appears once, in the final style-A card (collapsed steps
 panel + answer). A pure-text run (no steps at all) is the deliberate fallback:
@@ -365,8 +368,10 @@ How it works (`src/run-mirror.ts`):
   if the mirror never attached, gave up, or the run never finalized. A card
   finalized earlier ends the watch without a repaint.
 - **Limits**: at most `MIRROR_MAX_STEPS` (default 12) newest steps are shown
-  (older ones collapse into `…(N earlier steps omitted)`), each argument hint
-  is capped at 100 chars, and a pure-text fallback frame is fitted into the
+  (older ones collapse into `…(N earlier steps omitted)` — the marker counts
+  real steps, never merged lines), each argument hint shows the command plus
+  its first meaningful argument with long ids/paths collapsed to `…`, capped
+  at 60 chars, and a pure-text fallback frame is fitted into the
   30KB CardKit limit. Unparseable lines are skipped;
   a partial last line mid-write is buffered until the next poll.
 

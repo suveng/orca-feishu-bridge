@@ -294,7 +294,41 @@ export function createOrcaAutomationChatLookup(run: OrcaRunner, automationId: st
 
 export type MirrorStep = CardStep;
 
-/** One compact argument hint: the most informative string arg, whitespace collapsed. */
+/** Display cap for a tool hint (was 100 raw chars; the hint is now compacted first). */
+const HINT_MAX_CHARS = 60;
+
+/** A uuid (full or truncated), a long hex digest, or a long base62-ish id. */
+function isIdToken(token: string): boolean {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(token)) return true;
+  if (/^[0-9a-f]{16,}$/i.test(token)) return true;
+  return /^[A-Za-z0-9]{24,}$/.test(token) && /[0-9]/.test(token);
+}
+
+/** A long path argument (short paths like `/a/b.ts` stay visible). URLs are kept. */
+function isLongPathToken(token: string): boolean {
+  return token.includes("/") && token.length > 24 && !/^https?:\/\//i.test(token);
+}
+
+/**
+ * Collapse an id/path token to `…`. A LONE path arg (the read tool's file) keeps
+ * its basename (`…/card.ts`) — collapsing it to a bare `…` would say nothing.
+ */
+function collapseIdOrPath(token: string, lone: boolean): string {
+  if (lone && token.includes("/")) {
+    const base = token.split("/").filter(Boolean).pop();
+    if (base) return `…/${base}`;
+  }
+  return "…";
+}
+
+/**
+ * One compact argument hint, DISPLAY ONLY (the tool still receives the raw
+ * args): the command name plus its first meaningful argument(s) — up to three
+ * leading non-flag tokens, or the first non-flag argument when the command is
+ * followed by flags (`rg -n reaction src` → `rg reaction …`). Long ids/paths/
+ * uuids collapse to `…`, whitespace collapses, anything dropped is marked with
+ * a trailing `…`, and the whole hint is capped at ~60 chars.
+ */
 export function compactToolHint(args: unknown): string {
   const record = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
   const preferred = ["command", "path", "file_path", "filePath", "query", "pattern", "url"];
@@ -321,7 +355,31 @@ export function compactToolHint(args: unknown): string {
       raw = "";
     }
   }
-  return raw.replace(/\s+/g, " ").trim().slice(0, 100);
+  const line = raw.replace(/\s+/g, " ").trim();
+  if (!line) return "";
+  const tokens = line.split(" ");
+  const kept: string[] = [];
+  let i = 0;
+  for (; i < tokens.length && kept.length < 3; i += 1) {
+    const token = tokens[i]!;
+    if (i > 0 && token.startsWith("-")) break; // flags end the meaningful prefix
+    if (isIdToken(token) || isLongPathToken(token)) {
+      kept.push(collapseIdOrPath(token, tokens.length === 1));
+      i += 1;
+      break;
+    }
+    kept.push(token);
+  }
+  let dropped = i < tokens.length;
+  if (kept.length === 1 && dropped && !kept[0]!.startsWith("…")) {
+    // Only the command survived (its first arg is a flag): take the first
+    // non-flag token as the first meaningful argument, best effort.
+    const arg = tokens.slice(i).find((t) => !t.startsWith("-"));
+    if (arg) kept.push(isIdToken(arg) || isLongPathToken(arg) ? "…" : arg);
+  }
+  let hint = kept.join(" ");
+  if (dropped && !hint.endsWith("…")) hint += " …";
+  return hint.length > HINT_MAX_CHARS ? `${hint.slice(0, HINT_MAX_CHARS - 1)}…` : hint;
 }
 
 /**

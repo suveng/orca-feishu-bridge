@@ -1030,7 +1030,7 @@ test("running frames show ONLY the tool steps; the answer lands in the final car
   await r.mirror.tick();
   const content = r.lastContent();
   assert.ok(content, "something was pushed");
-  assert.match(content, /🔧 bash: rg -n reaction src/);
+  assert.match(content, /🔧 bash: rg reaction …/);
   assert.doesNotMatch(content, /intermediate answer/, "the running frame carries no assistant text");
   assert.doesNotMatch(content, /MEMORY-SECRET/);
   assert.doesNotMatch(content, /WEBHOOK-PAYLOAD-SECRET/);
@@ -1041,7 +1041,7 @@ test("running frames show ONLY the tool steps; the answer lands in the final car
   r.runList[0] = { ...RUN, status: "completed" };
   await r.mirror.tick();
   const card = r.finalCards().at(-1);
-  assert.match(panelOf(card).elements[0].content, /🔧 bash: rg -n reaction src/);
+  assert.match(panelOf(card).elements[0].content, /🔧 bash: rg reaction …/);
   assert.equal(answerOf(card), "intermediate answer");
   const json = JSON.stringify(card);
   for (const secret of ["MEMORY-SECRET", "WEBHOOK-PAYLOAD-SECRET", "SECRET-THOUGHT", "TOOL-OUTPUT-SECRET"]) {
@@ -1116,8 +1116,8 @@ test("caps the rendered steps at maxSteps (newest kept); the running frame stays
   const content = r.lastContent();
   assert.ok(content, "the steps were pushed");
   assert.match(content, /8 earlier steps omitted/);
-  assert.match(content, /step-19 --flag/);
-  assert.doesNotMatch(content, /step-7 --flag/);
+  assert.match(content, /🔧 bash ×12: step-19 …/, "the 12 shown bash steps merge into one line with the last hint");
+  assert.doesNotMatch(content, /step-7/, "the omitted steps stay omitted");
   assert.doesNotMatch(content, /测/, "the running frame carries none of the long answer");
   assert.doesNotMatch(content, /truncated/, "no text to fit, no truncation marker");
   assert.ok(Buffer.byteLength(content, "utf8") <= CARD_MAX_BYTES);
@@ -1204,6 +1204,39 @@ test("steps but no text: running frames show the steps (unchanged)", async () =>
   files.get("target.jsonl").mtimeMs = T0 + 5000;
   await r.mirror.tick();
   assert.deepEqual(r.contents(), ["🔧 bash: ls", "🔧 bash: ls\n🔧 read: /a.ts"]);
+});
+
+test("consecutive same-tool steps merge in the running frame AND the final panel (owner's noisy bash run)", async () => {
+  const files = new Map([
+    [
+      "target.jsonl",
+      {
+        content:
+          sessionHead(RUN.title) +
+          assistant(
+            [
+              toolCall("bash", { command: "date +%Y-%m-%d %H:%M" }),
+              toolCall("bash", { command: "orca orchestration send --to bot:gh --chat new --body hello" }),
+              toolCall("bash", { command: "orca automations edit 892781ed-1ab0-4212-9c3d-abcdef123456 --on pick" }),
+              toolCall("read", { path: "/a.ts" }),
+              toolCall("bash", { command: "npm test" }),
+              toolCall("bash", { command: "tsc --noEmit" }),
+            ],
+            T0 + 3000,
+          ),
+        mtimeMs: T0 + 4000,
+      },
+    ],
+  ]);
+  const r = await rig({ files });
+  await r.mirror.tick();
+  const expected = "🔧 bash ×3: orca automations edit …\n🔧 read: /a.ts\n🔧 bash ×2: tsc …";
+  assert.equal(r.lastContent(), expected, "the running frame merges each same-tool run");
+  r.runList[0] = { ...RUN, status: "completed" };
+  await r.mirror.tick();
+  const card = r.finalCards().at(-1);
+  assert.equal(panelOf(card).elements[0].content, expected, "the final panel matches the running frame line for line");
+  assert.equal(panelOf(card).header.title.content, "执行过程 · 6 步", "the title counts the 6 REAL steps");
 });
 
 test("text and no steps: running frames keep streaming the growing text (deliberate fallback)", async () => {
@@ -2160,13 +2193,41 @@ test("sessionsDirForCwd matches pi's directory naming", () => {
   );
 });
 
-test("compactToolHint: preferred arg, collapsed whitespace, 100-char cap, empty args", () => {
-  assert.equal(compactToolHint({ command: "rg -n reaction src", path: "/x" }), "rg -n reaction src");
-  assert.equal(compactToolHint({ command: "ls\n  -la   /tmp" }), "ls -la /tmp");
+test("compactToolHint: command + first meaningful arg, collapsed ids/paths, 60-char cap, empty args", () => {
+  assert.equal(compactToolHint({ command: "rg -n reaction src", path: "/x" }), "rg reaction …");
+  assert.equal(compactToolHint({ command: "ls\n  -la   /tmp" }), "ls /tmp …");
+  assert.equal(compactToolHint({ command: "date +%Y-%m-%d %H:%M" }), "date +%Y-%m-%d %H:%M");
+  assert.equal(compactToolHint({ command: "npm run check" }), "npm run check");
   assert.equal(compactToolHint({ path: "/a/b.ts" }), "/a/b.ts");
-  assert.equal(compactToolHint({ command: "x".repeat(300) }).length, 100);
+  assert.equal(compactToolHint({ command: "x".repeat(300) }).length, 60);
   assert.equal(compactToolHint({ n: 3 }), '{"n":3}');
   assert.equal(compactToolHint(undefined), "");
+});
+
+test("compactToolHint: long ids/uuids/paths collapse to …, a lone path keeps its basename", () => {
+  assert.equal(
+    compactToolHint({ command: "orca automations edit 892781ed-1ab0-4212-9c3d-abcdef123456 --on pick" }),
+    "orca automations edit …",
+  );
+  assert.equal(
+    compactToolHint({ command: "orca orchestration send --to bot:gh --chat new --body hello" }),
+    "orca orchestration send …",
+  );
+  assert.equal(compactToolHint({ command: "cd /Users/suwenguang/orca/workspaces/orca-feishu-bridge/isonade" }), "cd …");
+  assert.equal(
+    compactToolHint({ path: "/Users/suwenguang/orca/workspaces/orca-feishu-bridge/isonade/src/card.ts" }),
+    "…/card.ts",
+  );
+  assert.equal(compactToolHint({ command: "git log --format=%H abcdef0123456789abcdef0123456789abcdef01" }), "git log …");
+  // Every hint stays within the ~60-char display cap.
+  for (const args of [
+    { command: `echo ${"id".repeat(80)}` },
+    { command: "orca automations edit 892781ed-1ab0-4212-9c3d-abcdef123456" },
+    { path: `/Users/suwenguang/${"dir/".repeat(30)}file.ts` },
+    { query: "q".repeat(200) },
+  ]) {
+    assert.ok(compactToolHint(args).length <= 60, JSON.stringify(args));
+  }
 });
 
 test("sessionInfoName reads the name from the head and tolerates a partial tail", () => {
@@ -2184,4 +2245,26 @@ test("renderMirrorBody: progress only, text only, and the step cap marker", () =
   assert.match(capped, /🔧 read: \/a\.ts/);
   assert.doesNotMatch(capped, /bash: ls/);
   assert.match(capped, /---\n\nanswer/);
+});
+
+test("renderMirrorBody and buildFinalCard agree on merged step lines (both reply paths)", () => {
+  const steps = [
+    { name: "bash", hint: "date +%Y-%m-%d" },
+    { name: "bash", hint: "orca orchestration send …" },
+    { name: "bash", hint: "orca automations edit …" },
+    { name: "read", hint: "src/card.ts" },
+    { name: "bash", hint: "npm test" },
+    { name: "bash", hint: "tsc --noEmit" },
+  ];
+  const expected = "🔧 bash ×3: orca automations edit …\n🔧 read: src/card.ts\n🔧 bash ×2: tsc --noEmit";
+  assert.equal(renderMirrorBody({ steps, texts: [], maxSteps: 12 }), expected);
+  const card = buildFinalCard({ status: "done", steps, answer: "ok", maxSteps: 12 });
+  assert.equal(panelOf(card).elements[0].content, expected, "the final style-A panel uses the same line format");
+  assert.equal(panelOf(card).header.title.content, "执行过程 · 6 步");
+  // The cap behaves identically on both paths: real steps sliced, marker counts real steps.
+  const cappedBody = renderMirrorBody({ steps, texts: [], maxSteps: 3 });
+  const cappedCard = buildFinalCard({ status: "done", steps, answer: "ok", maxSteps: 3 });
+  assert.equal(cappedBody, "…(3 earlier steps omitted)\n🔧 read: src/card.ts\n🔧 bash ×2: tsc --noEmit");
+  assert.equal(panelOf(cappedCard).elements[0].content, cappedBody);
+  assert.equal(panelOf(cappedCard).header.title.content, "执行过程 · 3 步");
 });
