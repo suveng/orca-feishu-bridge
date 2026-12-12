@@ -266,14 +266,26 @@ export function formatTokenCount(tokens: number): string {
 }
 
 /**
- * Step lines, newest last, capped: `🔧 name: hint` per step, with the omission
- * marker counting EVERY step not rendered (cap drops and the maxSteps cap).
- * "" when nothing is rendered. Shared by the streaming frames and the final
- * panel so the two always agree on the line format.
+ * Step lines, newest last, capped. A run of consecutive steps with the SAME
+ * tool name collapses to ONE line `🔧 name ×N` carrying the LAST step's hint
+ * (when it has one); a single step stays `🔧 name: hint`. Different tool names
+ * never merge. The cap slices REAL steps before merging, and the omission
+ * marker counts EVERY real step not rendered — never merged lines. "" when
+ * nothing is rendered. Shared by the streaming frames and the final panel so
+ * the two always agree on the line format.
  */
 export function renderStepLines(steps: CardStep[], cap: number): string {
   const shown = cap > 0 ? steps.slice(-cap) : [];
-  const lines = shown.map((step) => `🔧 ${step.name}${step.hint ? `: ${step.hint}` : ""}`);
+  const lines: string[] = [];
+  for (let start = 0; start < shown.length; ) {
+    let end = start + 1;
+    while (end < shown.length && shown[end]!.name === shown[start]!.name) end += 1;
+    const count = end - start;
+    const last = shown[end - 1]!;
+    const hint = last.hint ? `: ${last.hint}` : "";
+    lines.push(count > 1 ? `🔧 ${last.name} ×${count}${hint}` : `🔧 ${last.name}${hint}`);
+    start = end;
+  }
   if (steps.length > shown.length) {
     lines.unshift(`…(${steps.length - shown.length} earlier steps omitted)`);
   }
