@@ -129896,6 +129896,25 @@ var OrcaCli = class {
   }
 };
 
+// src/shared/json.ts
+function jsonSafe(value) {
+  if (value === null || value === void 0) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map((item) => jsonSafe(item));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item === void 0) continue;
+      if (typeof item === "function") continue;
+      out[key] = jsonSafe(item);
+    }
+    return out;
+  }
+  return null;
+}
+__name(jsonSafe, "jsonSafe");
+
 // src/bridge/service.ts
 import { rm, readdir, stat } from "node:fs/promises";
 import os3 from "node:os";
@@ -130862,7 +130881,7 @@ var BridgeStore = class {
   }
   write(key, value) {
     const next = this.writeChain.then(async () => {
-      await this.orca.storage.set(key, value);
+      await this.orca.storage.set(key, jsonSafe(value));
     });
     this.writeChain = next.catch(() => void 0);
     return next;
@@ -131182,7 +131201,6 @@ var TurnRunner = class {
       workspaceName: request.workspace.name,
       agent: request.agent
     };
-    await this.persist(run);
     const card = new CardSession({
       api: request.api,
       target: request.target,
@@ -131204,8 +131222,11 @@ var TurnRunner = class {
     let status = "done";
     let error = null;
     let needsInput = false;
+    let cardOpened = false;
     try {
+      await this.persist(run);
       await card.open(runningCard("", "\u5DF2\u4EA4\u7ED9 Orca\uFF0C\u7B49\u5F85\u7B2C\u4E00\u6761\u8F93\u51FA\u2026", []), "\u5DF2\u4EA4\u7ED9 Orca\uFF0C\u6B63\u5728\u5904\u7406\u2026");
+      cardOpened = true;
       let waiter = null;
       let waiterResult = null;
       let baseline = "";
@@ -131420,7 +131441,11 @@ ${message}`,
         footer: runFooter({ workspaceName: request.workspace.name, agent: request.agent, startedAt, endedAt }),
         streaming: false
       });
-      await card.close(failedCard, `\u8FD9\u4E00\u8F6E\u6CA1\u6709\u8DD1\u8D77\u6765\uFF1A${message}`).catch(() => void 0);
+      if (cardOpened) {
+        await card.close(failedCard, `\u8FD9\u4E00\u8F6E\u6CA1\u6709\u8DD1\u8D77\u6765\uFF1A${message}`).catch(() => void 0);
+      } else {
+        await request.api.send(request.target, "text", { text: `\u8FD9\u4E00\u8F6E\u6CA1\u6709\u8DD1\u8D77\u6765\uFF1A${message}` }).catch(() => void 0);
+      }
       const failed = { ...run, state: "error", endedAt, error: message };
       await this.persist(failed);
       this.report(failed, request);
@@ -131933,7 +131958,7 @@ var BridgeService = class {
         onQRCodeReady: /* @__PURE__ */ __name(({ url }) => {
           clearTimeout(timeout);
           this.registerUrl = { url, domain: input.domain, startedAt: Date.now() };
-          this.orca.panels.post("bot.register.update", { status: "waiting", url });
+          this.orca.panels.post("bot.register.update", jsonSafe({ status: "waiting", url }));
           this.changed();
           resolve(url);
         }, "onQRCodeReady")
@@ -131962,10 +131987,10 @@ var BridgeService = class {
         await this.store.saveBot(bot, result.client_secret);
         this.registerUrl = null;
         this.registerController = null;
-        this.orca.panels.post("bot.register.update", {
-          status: "success",
-          message: `\u5DF2\u6DFB\u52A0 ${bot.name}\uFF08${bot.appId}\uFF09`
-        });
+        this.orca.panels.post(
+          "bot.register.update",
+          jsonSafe({ status: "success", message: `\u5DF2\u6DFB\u52A0 ${bot.name}\uFF08${bot.appId}\uFF09` })
+        );
         this.log("bridge", `\u626B\u7801\u521B\u5EFA\u6210\u529F\uFF1A${bot.name}\uFF08${bot.appId}\uFF09`);
         await this.startBot(bot);
       }).catch((error) => {
@@ -131973,7 +131998,7 @@ var BridgeService = class {
         this.registerUrl = null;
         this.registerController = null;
         const message = controller.signal.aborted ? "\u5DF2\u53D6\u6D88" : errText(error);
-        this.orca.panels.post("bot.register.update", { status: "error", message });
+        this.orca.panels.post("bot.register.update", jsonSafe({ status: "error", message }));
         this.log("bridge", `\u626B\u7801\u521B\u5EFA\u5931\u8D25\uFF1A${message}`, "warn");
         reject(error);
       });
@@ -132073,25 +132098,6 @@ async function pruneAttachments(maxAgeMs = 3 * 24 * 60 * 60 * 1e3) {
   }
 }
 __name(pruneAttachments, "pruneAttachments");
-
-// src/shared/json.ts
-function jsonSafe(value) {
-  if (value === null || value === void 0) return null;
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "string" || typeof value === "boolean") return value;
-  if (Array.isArray(value)) return value.map((item) => jsonSafe(item));
-  if (typeof value === "object") {
-    const out = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item === void 0) continue;
-      if (typeof item === "function") continue;
-      out[key] = jsonSafe(item);
-    }
-    return out;
-  }
-  return null;
-}
-__name(jsonSafe, "jsonSafe");
 
 // src/worker.ts
 var service = null;

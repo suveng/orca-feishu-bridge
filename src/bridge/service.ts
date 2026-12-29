@@ -9,6 +9,7 @@ import { FeishuApi, FeishuError } from '../feishu/api.ts'
 import { OrcaCli } from '../orca/cli.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { boolSetting, clampNumber, parseList } from '../shared/text.ts'
+import { jsonSafe } from '../shared/json.ts'
 import type {
   AgentOption,
   Binding,
@@ -553,7 +554,7 @@ export class BridgeService implements BotHost {
           onQRCodeReady: ({ url }) => {
             clearTimeout(timeout)
             this.registerUrl = { url, domain: input.domain, startedAt: Date.now() }
-            this.orca.panels.post('bot.register.update', { status: 'waiting', url })
+            this.orca.panels.post('bot.register.update', jsonSafe({ status: 'waiting', url }))
             this.changed()
             resolve(url)
           }
@@ -583,10 +584,10 @@ export class BridgeService implements BotHost {
           await this.store.saveBot(bot, result.client_secret)
           this.registerUrl = null
           this.registerController = null
-          this.orca.panels.post('bot.register.update', {
-            status: 'success',
-            message: `已添加 ${bot.name}（${bot.appId}）`
-          })
+          this.orca.panels.post(
+            'bot.register.update',
+            jsonSafe({ status: 'success', message: `已添加 ${bot.name}（${bot.appId}）` })
+          )
           this.log('bridge', `扫码创建成功：${bot.name}（${bot.appId}）`)
           await this.startBot(bot)
         })
@@ -595,7 +596,7 @@ export class BridgeService implements BotHost {
           this.registerUrl = null
           this.registerController = null
           const message = controller.signal.aborted ? '已取消' : errText(error)
-          this.orca.panels.post('bot.register.update', { status: 'error', message })
+          this.orca.panels.post('bot.register.update', jsonSafe({ status: 'error', message }))
           this.log('bridge', `扫码创建失败：${message}`, 'warn')
           reject(error)
         })

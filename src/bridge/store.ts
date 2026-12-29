@@ -3,6 +3,7 @@
  * (`secrets:own`). Nothing is written to the user's home directory.
  */
 import type { OrcaWorkerApi } from 'orca/worker'
+import { jsonSafe } from '../shared/json.ts'
 import type { Binding, BotConfig, BridgeStats, RunRecord } from '../shared/types.ts'
 
 const KEY_BOTS = 'bots'
@@ -56,7 +57,9 @@ export class BridgeStore {
 
   private write(key: string, value: unknown): Promise<void> {
     const next = this.writeChain.then(async () => {
-      await this.orca.storage.set(key, value as never)
+      // Orca refuses a storage value that is not plain JSON (`value: Invalid input`), and run
+      // records are full of optional fields that are `undefined` rather than missing.
+      await this.orca.storage.set(key, jsonSafe(value) as never)
     })
     this.writeChain = next.catch(() => undefined)
     return next

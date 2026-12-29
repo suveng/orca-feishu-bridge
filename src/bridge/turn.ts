@@ -113,8 +113,6 @@ export class TurnRunner {
       workspaceName: request.workspace.name,
       agent: request.agent
     }
-    await this.persist(run)
-
     const card = new CardSession({
       api: request.api,
       target: request.target,
@@ -139,9 +137,12 @@ export class TurnRunner {
     let status: CardStatus = 'done'
     let error: string | null = null
     let needsInput = false
+    let cardOpened = false
 
     try {
+      await this.persist(run)
       await card.open(runningCard('', '已交给 Orca，等待第一条输出…', []), '已交给 Orca，正在处理…')
+      cardOpened = true
 
       let waiter: Promise<{ ok: boolean; status: string }> | null = null
       let waiterResult: { ok: boolean; status: string } | null = null
@@ -385,7 +386,14 @@ export class TurnRunner {
         footer: runFooter({ workspaceName: request.workspace.name, agent: request.agent, startedAt, endedAt }),
         streaming: false
       })
-      await card.close(failedCard, `这一轮没有跑起来：${message}`).catch(() => undefined)
+      if (cardOpened) {
+        await card.close(failedCard, `这一轮没有跑起来：${message}`).catch(() => undefined)
+      } else {
+        // No card exists yet: say it in the chat, otherwise the person sees nothing at all.
+        await request.api
+          .send(request.target, 'text', { text: `这一轮没有跑起来：${message}` })
+          .catch(() => undefined)
+      }
       const failed: RunRecord = { ...run, state: 'error', endedAt, error: message }
       await this.persist(failed)
       this.report(failed, request)
