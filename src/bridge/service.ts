@@ -121,6 +121,7 @@ export class BridgeService implements BotHost {
       await this.refreshSettings()
       this.orcaVersion = await this.cli.version()
       await pruneAttachments()
+      await this.recoverBindings()
       await this.reconcileBindings()
       this.pruneFollowState()
       // Warm the caches a panel's first snapshot reads, so the panel opens on data, not a spinner.
@@ -158,6 +159,48 @@ export class BridgeService implements BotHost {
       const binding = this.store.getBinding(run.sessionKey)
       return !binding || binding.orcaSessionId === run.orcaSessionId
     })
+  }
+
+  /**
+   * A binding is the only thing that ties a Feishu chat to its Orca chat, so it is rebuilt from the
+   * newest run of each conversation when it goes missing (a wiped store, a bad write).
+   */
+  private async recoverBindings(): Promise<number> {
+    const runs = [...this.store.listRuns()].sort((a, b) => b.startedAt - a.startedAt)
+    const bound = new Set(this.store.listBindings().map((binding) => binding.key))
+    const workspaces = await this.workspaces()
+    let recovered = 0
+    for (const run of runs) {
+      if (bound.has(run.sessionKey) || !run.orcaSessionId) continue
+      if (Date.now() - run.startedAt > 24 * 60 * 60_000) continue
+      const bot = this.store.getBot(run.botId)
+      if (!bot) continue
+      const workspace =
+        (bot.workspaceId ? workspaces.find((item) => item.id === bot.workspaceId) : null) ??
+        workspaces.find((item) => item.kind === 'folder') ??
+        workspaces[0] ??
+        null
+      const turns = runs.filter(
+        (item) => item.sessionKey === run.sessionKey && item.orcaSessionId === run.orcaSessionId
+      ).length
+      await this.store.upsertBinding({
+        botId: run.botId,
+        key: run.sessionKey,
+        chatId: run.chatId,
+        threadId: run.threadId,
+        workspaceId: workspace?.id ?? '',
+        workspacePath: workspace?.path ?? '',
+        agent: run.agent ?? bot.agent ?? 'pi',
+        orcaSessionId: run.orcaSessionId,
+        createdAt: run.startedAt,
+        lastUsedAt: run.endedAt ?? run.startedAt,
+        turns: Math.max(1, turns)
+      })
+      bound.add(run.sessionKey)
+      recovered += 1
+    }
+    if (recovered > 0) this.log('bridge', `恢复了 ${recovered} 条会话绑定`)
+    return recovered
   }
 
   /** A watch only makes sense while its session is the one the conversation is bound to. */

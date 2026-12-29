@@ -131694,22 +131694,7 @@ var TurnRunner = class {
           log(`baseline read failed: ${errorText2(caught)}`);
         }
       }
-      if (sessionId) {
-        run = { ...run, state: "running", via: "send", orcaSessionId: sessionId };
-        await this.persist(run);
-        this.report(run, request);
-        await rememberSession();
-        const requestId = await this.deps.cli.sendMessage(sessionId, request.prompt, controller.signal);
-        log(`sent to ${sessionId} (request ${requestId})`);
-        waiter = this.deps.cli.waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal }).then((result) => {
-          waiterResult = result;
-          return result;
-        }).catch((caught) => {
-          const failed = { ok: false, status: errorText2(caught) };
-          waiterResult = failed;
-          return failed;
-        });
-      } else {
+      const launchInto = /* @__PURE__ */ __name(async () => {
         const launch = await this.deps.cli.launchChat({
           workspacePath: request.workspace.path,
           agent: request.agent,
@@ -131723,9 +131708,36 @@ var TurnRunner = class {
             launch.kind === "terminal" ? "Orca \u8FD9\u6B21\u628A agent \u5F00\u5728\u4E86\u7EC8\u7AEF\u91CC\uFF0C\u63D2\u4EF6\u8BFB\u4E0D\u5230\u7EC8\u7AEF\u4F1A\u8BDD\u3002\u8BF7\u628A\u8BE5 Agent \u7684\u754C\u9762\u5207\u6210 Chat \u540E\u91CD\u8BD5\u3002" : "Orca \u6CA1\u6709\u8FD4\u56DE\u4F1A\u8BDD id\u3002"
           );
         }
-        sessionId = launch.sessionId;
+        return launch.sessionId;
+      }, "launchInto");
+      if (sessionId) {
+        const existing = sessionId;
+        run = { ...run, state: "running", via: "send", orcaSessionId: existing };
+        await this.persist(run);
+        this.report(run, request);
         await rememberSession();
+        try {
+          const requestId = await this.deps.cli.sendMessage(existing, request.prompt, controller.signal);
+          log(`sent to ${existing} (request ${requestId})`);
+          waiter = this.deps.cli.waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal }).then((result) => {
+            waiterResult = result;
+            return result;
+          }).catch((caught) => {
+            const failed = { ok: false, status: errorText2(caught) };
+            waiterResult = failed;
+            return failed;
+          });
+        } catch (caught) {
+          log(`send to ${existing} failed: ${errorText2(caught)}`);
+          await this.deps.store.forgetBinding(request.key).catch(() => void 0);
+          sessionId = null;
+        }
+      }
+      if (!sessionId) {
+        sessionId = await launchInto();
+        baseline = "";
         run = { ...run, state: "running", via: "launch", orcaSessionId: sessionId };
+        await rememberSession();
         await this.persist(run);
         this.report(run, request);
         log(`launched ${request.agent} in ${request.workspace.path} \u2192 ${sessionId}`);
@@ -132055,6 +132067,7 @@ var BridgeService = class {
       await this.refreshSettings();
       this.orcaVersion = await this.cli.version();
       await pruneAttachments();
+      await this.recoverBindings();
       await this.reconcileBindings();
       this.pruneFollowState();
       await Promise.all([this.agents(), this.workspaces(), this.focusedWorkspace()]);
@@ -132090,6 +132103,43 @@ var BridgeService = class {
       const binding = this.store.getBinding(run.sessionKey);
       return !binding || binding.orcaSessionId === run.orcaSessionId;
     });
+  }
+  /**
+   * A binding is the only thing that ties a Feishu chat to its Orca chat, so it is rebuilt from the
+   * newest run of each conversation when it goes missing (a wiped store, a bad write).
+   */
+  async recoverBindings() {
+    const runs = [...this.store.listRuns()].sort((a, b) => b.startedAt - a.startedAt);
+    const bound = new Set(this.store.listBindings().map((binding) => binding.key));
+    const workspaces = await this.workspaces();
+    let recovered = 0;
+    for (const run of runs) {
+      if (bound.has(run.sessionKey) || !run.orcaSessionId) continue;
+      if (Date.now() - run.startedAt > 24 * 60 * 6e4) continue;
+      const bot = this.store.getBot(run.botId);
+      if (!bot) continue;
+      const workspace = (bot.workspaceId ? workspaces.find((item) => item.id === bot.workspaceId) : null) ?? workspaces.find((item) => item.kind === "folder") ?? workspaces[0] ?? null;
+      const turns = runs.filter(
+        (item) => item.sessionKey === run.sessionKey && item.orcaSessionId === run.orcaSessionId
+      ).length;
+      await this.store.upsertBinding({
+        botId: run.botId,
+        key: run.sessionKey,
+        chatId: run.chatId,
+        threadId: run.threadId,
+        workspaceId: workspace?.id ?? "",
+        workspacePath: workspace?.path ?? "",
+        agent: run.agent ?? bot.agent ?? "pi",
+        orcaSessionId: run.orcaSessionId,
+        createdAt: run.startedAt,
+        lastUsedAt: run.endedAt ?? run.startedAt,
+        turns: Math.max(1, turns)
+      });
+      bound.add(run.sessionKey);
+      recovered += 1;
+    }
+    if (recovered > 0) this.log("bridge", `\u6062\u590D\u4E86 ${recovered} \u6761\u4F1A\u8BDD\u7ED1\u5B9A`);
+    return recovered;
   }
   /** A watch only makes sense while its session is the one the conversation is bound to. */
   pruneFollowState() {

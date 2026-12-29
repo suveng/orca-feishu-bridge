@@ -188,25 +188,7 @@ export class TurnRunner {
         }
       }
 
-      if (sessionId) {
-        run = { ...run, state: 'running', via: 'send', orcaSessionId: sessionId }
-        await this.persist(run)
-        this.report(run, request)
-        await rememberSession()
-        const requestId = await this.deps.cli.sendMessage(sessionId, request.prompt, controller.signal)
-        log(`sent to ${sessionId} (request ${requestId})`)
-        waiter = this.deps.cli
-          .waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal })
-          .then((result) => {
-            waiterResult = result
-            return result
-          })
-          .catch((caught: unknown) => {
-            const failed = { ok: false, status: errorText(caught) }
-            waiterResult = failed
-            return failed
-          })
-      } else {
+      const launchInto = async (): Promise<string> => {
         const launch = await this.deps.cli.launchChat({
           workspacePath: request.workspace.path,
           agent: request.agent,
@@ -222,9 +204,43 @@ export class TurnRunner {
               : 'Orca 没有返回会话 id。'
           )
         }
-        sessionId = launch.sessionId
+        return launch.sessionId
+      }
+
+      if (sessionId) {
+        const existing = sessionId
+        run = { ...run, state: 'running', via: 'send', orcaSessionId: existing }
+        await this.persist(run)
+        this.report(run, request)
         await rememberSession()
+        try {
+          const requestId = await this.deps.cli.sendMessage(existing, request.prompt, controller.signal)
+          log(`sent to ${existing} (request ${requestId})`)
+          waiter = this.deps.cli
+            .waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal })
+            .then((result) => {
+              waiterResult = result
+              return result
+            })
+            .catch((caught: unknown) => {
+              const failed = { ok: false, status: errorText(caught) }
+              waiterResult = failed
+              return failed
+            })
+        } catch (caught) {
+          // The chat cannot be written to any more (closed for good, or its record is gone):
+          // start a new session instead of failing the person's message.
+          log(`send to ${existing} failed: ${errorText(caught)}`)
+          await this.deps.store.forgetBinding(request.key).catch(() => undefined)
+          sessionId = null
+        }
+      }
+
+      if (!sessionId) {
+        sessionId = await launchInto()
+        baseline = ''
         run = { ...run, state: 'running', via: 'launch', orcaSessionId: sessionId }
+        await rememberSession()
         await this.persist(run)
         this.report(run, request)
         log(`launched ${request.agent} in ${request.workspace.path} → ${sessionId}`)
