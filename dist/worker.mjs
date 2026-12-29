@@ -130320,6 +130320,8 @@ var MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 var BACKLOG_GRACE_MS = 5e3;
 var DEDUPE_CAPACITY = 800;
 var NOTICE_TTL_MS = 10 * 60 * 1e3;
+var WATCH_INTERVAL_MS = 4e3;
+var WATCH_IDLE_MS = 4 * 60 * 1e3;
 var quietLogger = {
   error: /* @__PURE__ */ __name(() => void 0, "error"),
   warn: /* @__PURE__ */ __name(() => void 0, "warn"),
@@ -130348,6 +130350,8 @@ var BotRuntime = class {
   activeRuns = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
   chatModes = /* @__PURE__ */ new Map();
+  watchers = /* @__PURE__ */ new Map();
+  watchTimer = null;
   userNames = /* @__PURE__ */ new Map();
   starting = null;
   constructor(bot, host, api, secret) {
@@ -130467,6 +130471,7 @@ var BotRuntime = class {
   }
   async stop() {
     this.stopping = true;
+    this.closeAllWatchers();
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -130705,6 +130710,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   }
   // ---------------------------------------------------------------- turns
   enqueue(message, key) {
+    this.closeWatcher(key);
     const busy = this.activeRuns.has(key);
     if (busy) {
       void this.api.sendCard(
@@ -130803,7 +130809,8 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
         senderName: this.senderNameFor(message),
         title,
         attachments,
-        onRunChange: /* @__PURE__ */ __name((run) => this.trackRun(key, run), "onRunChange")
+        onRunChange: /* @__PURE__ */ __name((run) => this.trackRun(key, run), "onRunChange"),
+        onAnswer: /* @__PURE__ */ __name((text, sessionId) => this.watchSession(key, sessionId, text, target), "onAnswer")
       });
     } finally {
       release();
@@ -130819,6 +130826,67 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
     if (terminal) this.activeRuns.delete(key);
     else this.activeRuns.set(key, run.id);
     if (run.state === "running") this.host.changed();
+  }
+  /**
+   * A turn ends when `agent wait` says so, but the agent can keep writing afterwards (a dispatched
+   * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
+   * the session stays watched for a while and anything new is forwarded as「续报」.
+   */
+  watchSession(key, sessionId, baseline, target) {
+    const minutes = this.host.settings().followUpMinutes;
+    if (!sessionId || minutes <= 0) return;
+    this.watchers.set(key, { sessionId, baseline, target, lastOutputAt: Date.now(), key });
+    this.ensureWatchTimer();
+  }
+  closeWatcher(key) {
+    this.watchers.delete(key);
+    if (this.watchers.size === 0 && this.watchTimer) {
+      clearInterval(this.watchTimer);
+      this.watchTimer = null;
+    }
+  }
+  closeAllWatchers() {
+    this.watchers.clear();
+    if (this.watchTimer) {
+      clearInterval(this.watchTimer);
+      this.watchTimer = null;
+    }
+  }
+  ensureWatchTimer() {
+    if (this.watchTimer) return;
+    this.watchTimer = setInterval(() => {
+      void this.pollWatchers();
+    }, WATCH_INTERVAL_MS);
+    this.watchTimer.unref?.();
+  }
+  async pollWatchers() {
+    if (this.watchers.size === 0) {
+      this.closeAllWatchers();
+      return;
+    }
+    const idleMs = WATCH_IDLE_MS;
+    for (const watcher of [...this.watchers.values()]) {
+      if (Date.now() - watcher.lastOutputAt > idleMs) {
+        this.watchers.delete(watcher.key);
+        continue;
+      }
+      try {
+        const read = await this.host.cli.readSession(watcher.sessionId, 20);
+        const fresh = turnAnswer(read.entries, watcher.baseline);
+        if (!fresh) continue;
+        watcher.baseline = finalAnswer(read.entries);
+        watcher.lastOutputAt = Date.now();
+        await this.api.sendCard(
+          watcher.target,
+          buildNoticeCard({
+            title: "Orca \xB7 \u7EED\u62A5",
+            body: clipMiddleBytes(fresh, CARD_BODY_MAX_BYTES),
+            tone: "blue"
+          })
+        ).catch(() => void 0);
+      } catch {
+      }
+    }
   }
   async saveAttachments(message) {
     if (message.attachments.length === 0) return [];
@@ -131706,7 +131774,8 @@ var BridgeService = class {
       turnTimeoutSec: clampNumber(raw.turnTimeoutSec, 1800, 60, 7200),
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
-      notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true)
+      notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),
+      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120)
     };
   }
   async refreshSettings() {

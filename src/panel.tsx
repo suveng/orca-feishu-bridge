@@ -769,17 +769,20 @@ function Bindings({ data }: { data: Snapshot }) {
         return (
           <Box key={binding.key} border radius="md" padding="sm">
             <Stack gap="xs">
-              <Row justify="between" align="center" gap="xs">
+              <Row gap="xs" align="center">
                 <Text size="sm" weight="medium" truncate>
                   {binding.title?.trim() || fallback}
                 </Text>
+                <Text size="xs" muted>
+                  · {kind} ·
+                </Text>
                 <RelativeTime at={binding.lastUsedAt} muted />
               </Row>
-              <Text size="xs" muted>
-                {kind} · {binding.agent} · {binding.turns} 轮
-              </Text>
               <Collapsible title="详情" defaultOpen={false}>
                 <Stack gap="xs">
+                  <Text size="xs" muted>
+                    {binding.agent} · {binding.turns} 轮
+                  </Text>
                   <Text size="xs" muted truncate>
                     工作区：{binding.workspacePath}
                   </Text>

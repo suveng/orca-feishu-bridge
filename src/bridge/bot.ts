@@ -11,15 +11,17 @@ import { FeishuApi, FeishuError, type FeishuTarget } from '../feishu/api.ts'
 import { buildHelpCard, buildNoticeCard } from '../feishu/card.ts'
 import { extractTextFromContent, parseInboundMessage } from '../feishu/parse.ts'
 import type { OrcaCli } from '../orca/cli.ts'
-import { oneLine } from '../shared/text.ts'
+import { clipMiddleBytes, oneLine, CARD_BODY_MAX_BYTES } from '../shared/text.ts'
 import type { BotConfig, BotStatus, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
 import {
   buildPrompt,
   chatAllowed,
+  finalAnswer,
   groupTrigger,
   parseCommand,
   senderAllowed,
   sessionKey,
+  turnAnswer,
   type AttachmentPath
 } from './rules.ts'
 import type { BridgeStore } from './store.ts'
@@ -30,10 +32,24 @@ const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const BACKLOG_GRACE_MS = 5000
 const DEDUPE_CAPACITY = 800
 const NOTICE_TTL_MS = 10 * 60 * 1000
+/** Poll cadence for a chat the agent may still be writing into after its turn ended. */
+const WATCH_INTERVAL_MS = 4000
+/** A watcher with no new output for this long is dropped. */
+const WATCH_IDLE_MS = 4 * 60 * 1000
+
+type Watcher = {
+  sessionId: string
+  baseline: string
+  target: FeishuTarget
+  lastOutputAt: number
+  key: string
+}
 
 export type BotSettings = TurnSettings & {
   /** Read by the service's slot limiter; the bot never reads it directly. */
   maxConcurrent: number
+  /** How long an out-of-turn follow-up keeps being forwarded to Feishu; 0 turns it off. */
+  followUpMinutes: number
   defaultAgent: string
   debugLog: boolean
   notifyNeedsInput: boolean
@@ -82,6 +98,8 @@ export class BotRuntime {
   private readonly activeRuns = new Map<string, string>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly chatModes = new Map<string, { mode: 'group' | 'topic'; at: number; name: string | null }>()
+  private readonly watchers = new Map<string, Watcher>()
+  private watchTimer: ReturnType<typeof setInterval> | null = null
   private readonly userNames = new Map<string, { name: string | null; at: number }>()
   private starting: Promise<void> | null = null
 
@@ -215,6 +233,7 @@ export class BotRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true
+    this.closeAllWatchers()
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
@@ -499,6 +518,7 @@ export class BotRuntime {
   // ---------------------------------------------------------------- turns
 
   private enqueue(message: InboundMessage, key: string): Promise<void> {
+    this.closeWatcher(key)
     const busy = this.activeRuns.has(key)
     if (busy) {
       void this.api
@@ -625,7 +645,8 @@ export class BotRuntime {
         senderName: this.senderNameFor(message),
         title,
         attachments,
-        onRunChange: (run) => this.trackRun(key, run)
+        onRunChange: (run) => this.trackRun(key, run),
+        onAnswer: (text, sessionId) => this.watchSession(key, sessionId, text, target)
       })
     } finally {
       release()
@@ -644,6 +665,75 @@ export class BotRuntime {
     if (terminal) this.activeRuns.delete(key)
     else this.activeRuns.set(key, run.id)
     if (run.state === 'running') this.host.changed()
+  }
+
+  /**
+   * A turn ends when `agent wait` says so, but the agent can keep writing afterwards (a dispatched
+   * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
+   * the session stays watched for a while and anything new is forwarded as「续报」.
+   */
+  private watchSession(key: string, sessionId: string | null, baseline: string, target: FeishuTarget): void {
+    const minutes = this.host.settings().followUpMinutes
+    if (!sessionId || minutes <= 0) return
+    this.watchers.set(key, { sessionId, baseline, target, lastOutputAt: Date.now(), key })
+    this.ensureWatchTimer()
+  }
+
+  private closeWatcher(key: string): void {
+    this.watchers.delete(key)
+    if (this.watchers.size === 0 && this.watchTimer) {
+      clearInterval(this.watchTimer)
+      this.watchTimer = null
+    }
+  }
+
+  private closeAllWatchers(): void {
+    this.watchers.clear()
+    if (this.watchTimer) {
+      clearInterval(this.watchTimer)
+      this.watchTimer = null
+    }
+  }
+
+  private ensureWatchTimer(): void {
+    if (this.watchTimer) return
+    this.watchTimer = setInterval(() => {
+      void this.pollWatchers()
+    }, WATCH_INTERVAL_MS)
+    this.watchTimer.unref?.()
+  }
+
+  private async pollWatchers(): Promise<void> {
+    if (this.watchers.size === 0) {
+      this.closeAllWatchers()
+      return
+    }
+    const idleMs = WATCH_IDLE_MS
+    for (const watcher of [...this.watchers.values()]) {
+      if (Date.now() - watcher.lastOutputAt > idleMs) {
+        this.watchers.delete(watcher.key)
+        continue
+      }
+      try {
+        const read = await this.host.cli.readSession(watcher.sessionId, 20)
+        const fresh = turnAnswer(read.entries, watcher.baseline)
+        if (!fresh) continue
+        watcher.baseline = finalAnswer(read.entries)
+        watcher.lastOutputAt = Date.now()
+        await this.api
+          .sendCard(
+            watcher.target,
+            buildNoticeCard({
+              title: 'Orca · 续报',
+              body: clipMiddleBytes(fresh, CARD_BODY_MAX_BYTES),
+              tone: 'blue'
+            })
+          )
+          .catch(() => undefined)
+      } catch {
+        // A CLI hiccup is not worth dropping the watcher for.
+      }
+    }
   }
 
   private async saveAttachments(message: InboundMessage): Promise<AttachmentPath[]> {

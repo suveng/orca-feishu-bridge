@@ -111,6 +111,15 @@
         "description": "把消息、连接和轮次的细节写进插件日志。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "followUpMinutes",
+        "title": "续报分钟数",
+        "description": "一轮结束后，Agent 在后台继续产出的内容还要转发到飞书多久；0 = 不转发。",
+        "type": "integer",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 120
       }
     ]
   },

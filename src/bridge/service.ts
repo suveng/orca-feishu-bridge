@@ -178,7 +178,8 @@ export class BridgeService implements BotHost {
       turnTimeoutSec: clampNumber(raw.turnTimeoutSec, 1800, 60, 7200),
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
-      notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true)
+      notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),
+      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120)
     }
   }
 

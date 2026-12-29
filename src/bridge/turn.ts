@@ -53,6 +53,8 @@ export type TurnRequest = {
   attachments: AttachmentPath[]
   /** Hears every state change of this run, including the ones before it ends. */
   onRunChange?: (run: RunRecord) => void
+  /** The answer this turn produced, so the chat can keep watching for later output. */
+  onAnswer?: (text: string, sessionId: string | null) => void
 }
 
 const MIN_UPDATE_GAP_MS = 1000
