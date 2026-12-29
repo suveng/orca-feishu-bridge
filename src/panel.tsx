@@ -33,6 +33,7 @@ import {
   update,
   type PanelContext
 } from 'orca'
+import { filterModels } from './shared/models.ts'
 import type {
   BotDraft,
   BotView,
@@ -76,6 +77,7 @@ const catalog = atom<{ agent: string; models: { id: string; name: string }[]; ef
 )
 
 const NOT_SET = '__not_set__'
+const modelQuery = atom('modelQuery', '')
 
 /** Ask Orca which models this agent offers in this workspace; the pickers read the answer. */
 async function loadModels(agent?: string, workspaceId?: string): Promise<void> {
@@ -555,16 +557,8 @@ function AppsHeader({ data }: { data: Snapshot }) {
 function Bots({ data }: { data: Snapshot }) {
   const current = read(form)
   const models = read(catalog)
-  const modelOptions = [
-    { value: NOT_SET, label: '跟随 Agent 默认' },
-    ...models.models.map((model) => ({
-      value: model.id,
-      label: model.id === model.name ? model.id : `${model.name} · ${model.id}`
-    }))
-  ]
-  if (current.model && !models.models.some((model) => model.id === current.model)) {
-    modelOptions.push({ value: current.model, label: `自定义 · ${current.model}` })
-  }
+  const query = read(modelQuery)
+  const filtered = filterModels(models.models, query)
   const effortOptions = [
     { value: NOT_SET, label: '不设置' },
     ...models.efforts.map((effort) => ({ value: effort, label: effort }))
@@ -636,12 +630,50 @@ function Bots({ data }: { data: Snapshot }) {
           void loadModels(agent)
         }}
       />
-      <Select
-        label={`模型（${models.agent || 'Agent'} 可选）`}
-        value={current.model || NOT_SET}
-        options={modelOptions}
-        onChange={(value) => setField('model', value === NOT_SET ? '' : value)}
-      />
+      <Collapsible
+        title={`模型：${current.model || '跟随 Agent 默认'}`}
+        description={`${models.models.length} 个可选（${models.agent || 'Agent'}）`}
+      >
+        <Stack gap="xs">
+          <Input
+            label="搜索模型"
+            type="search"
+            value={read(modelQuery)}
+            placeholder="输入模型 id / provider 过滤，例如 deepseek、gpt-6"
+            onChange={(value) => set(modelQuery, value)}
+          />
+          <Box maxHeight={260} scroll="y" border radius="sm" padding="xs">
+            <List label="可选模型">
+              <ListItem
+                title="跟随 Agent 默认"
+                description="不传 --model，由 Agent 自己选"
+                current={!current.model}
+                onPress={() => setField('model', '')}
+              />
+              {current.model && !models.models.some((model) => model.id === current.model) ? (
+                <ListItem
+                  title={current.model}
+                  description="当前保存的模型（不在列表里）"
+                  current
+                  onPress={() => undefined}
+                />
+              ) : null}
+              {filtered.map((model) => (
+                <ListItem
+                  key={model.id}
+                  title={model.id}
+                  description={model.name !== model.id ? model.name : undefined}
+                  current={current.model === model.id}
+                  onPress={() => setField('model', model.id)}
+                />
+              ))}
+            </List>
+          </Box>
+          <Text size="xs" muted>
+            {query ? `匹配 ${filtered.length} 个` : `共 ${models.models.length} 个，输入关键词过滤`}
+          </Text>
+        </Stack>
+      </Collapsible>
       {models.error ? (
         <Text size="xs" tone="warning">
           读不到模型列表：{models.error}
