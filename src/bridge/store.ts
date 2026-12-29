@@ -10,6 +10,7 @@ const KEY_BOTS = 'bots'
 const KEY_BINDINGS = 'bindings'
 const KEY_RUNS = 'runs'
 const KEY_STATS = 'stats'
+const KEY_FOLLOW = 'follow'
 
 const MAX_RUNS = 60
 const SECRET_PREFIX = 'bot.appSecret.'
@@ -153,6 +154,16 @@ export class BridgeStore {
     })
     if (settled > 0) await this.write(KEY_RUNS, this.runs)
     return settled
+  }
+
+  /** Watch lists, keyed by bot id, survive a worker restart so 续报 is not cut short by one. */
+  async loadFollow(): Promise<Record<string, unknown[]>> {
+    const value = await this.orca.storage.get(KEY_FOLLOW)
+    return isRecord(value) ? (value as Record<string, unknown[]>) : {}
+  }
+
+  async saveFollow(value: Record<string, unknown[]>): Promise<void> {
+    await this.write(KEY_FOLLOW, value)
   }
 
   async clearRuns(): Promise<void> {

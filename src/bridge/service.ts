@@ -87,6 +87,8 @@ export class BridgeService implements BotHost {
     { at: number; value: { agent: string; models: { id: string; name: string }[]; efforts: string[]; error?: string } }
   >()
   private changeTimer: ReturnType<typeof setTimeout> | null = null
+  private followState: Record<string, unknown[]> = {}
+  private followWriteTimer: ReturnType<typeof setTimeout> | null = null
   private registerController: AbortController | null = null
   private registerUrl: { url: string; domain: FeishuDomain; startedAt: number } | null = null
 
@@ -108,6 +110,7 @@ export class BridgeService implements BotHost {
   async start(): Promise<void> {
     try {
       await this.store.load()
+      this.followState = await this.store.loadFollow().catch(() => ({}))
       const settled = await this.store.settleStaleRuns()
       if (settled > 0) this.log('bridge', `已把 ${settled} 条重启前未收尾的回合标记为中断`)
       await this.refreshSettings()
@@ -133,7 +136,8 @@ export class BridgeService implements BotHost {
     this.registerUrl = null
     this.turn.stopAll()
     for (const runtime of this.runtimes.values()) {
-      await runtime.stop().catch(() => undefined)
+      // A reload must not forget which chats are still being followed.
+      await runtime.stop(true).catch(() => undefined)
     }
     this.runtimes.clear()
   }
@@ -149,6 +153,8 @@ export class BridgeService implements BotHost {
     const api = new FeishuApi({ appId: bot.appId, appSecret: secret, domain: bot.domain })
     const runtime = new BotRuntime(bot, this, api, secret)
     this.runtimes.set(bot.id, runtime)
+    const restored = runtime.resumeFollow(this.followState[bot.id] ?? [])
+    if (restored > 0) this.log('follow', `${bot.name}: 恢复 ${restored} 条续报关注`)
     try {
       await runtime.start()
     } catch (error) {
@@ -356,6 +362,17 @@ export class BridgeService implements BotHost {
 
   acquireSlot(): Promise<() => void> {
     return this.slots.acquire()
+  }
+
+  /** A bot's watch list changed; keep it in storage so a worker restart resumes it. */
+  followChanged(botId: string, entries: unknown[]): void {
+    this.followState = { ...this.followState, [botId]: jsonSafe(entries) }
+    if (this.followWriteTimer) return
+    this.followWriteTimer = setTimeout(() => {
+      this.followWriteTimer = null
+      void this.store.saveFollow(this.followState).catch(() => undefined)
+    }, 500)
+    this.followWriteTimer.unref?.()
   }
 
   /**

@@ -130314,6 +130314,101 @@ function parseInboundMessage(raw, botId) {
 }
 __name(parseInboundMessage, "parseInboundMessage");
 
+// src/bridge/follow.ts
+var SessionFollower = class {
+  static {
+    __name(this, "SessionFollower");
+  }
+  entries = /* @__PURE__ */ new Map();
+  deps;
+  ticking = false;
+  constructor(deps) {
+    this.deps = deps;
+  }
+  now() {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+  get size() {
+    return this.entries.size;
+  }
+  keys() {
+    return [...this.entries.keys()];
+  }
+  watch(input) {
+    if (!input.sessionId) return false;
+    const at = this.now();
+    this.entries.set(input.key, {
+      key: input.key,
+      sessionId: input.sessionId,
+      baseline: input.baseline,
+      lastSent: "",
+      target: input.target,
+      startedAt: at,
+      lastOutputAt: at
+    });
+    this.deps.log?.(`follow ${input.key} \u2192 ${input.sessionId}`);
+    this.deps.onChange?.();
+    return true;
+  }
+  stop(key) {
+    if (this.entries.delete(key)) this.deps.onChange?.();
+  }
+  stopAll(persist = true) {
+    if (this.entries.size === 0) return;
+    this.entries.clear();
+    if (persist) this.deps.onChange?.();
+  }
+  snapshot() {
+    return [...this.entries.values()].map((entry) => ({ ...entry }));
+  }
+  /** Picks a persisted watch list back up after the worker restarted. */
+  restore(entries) {
+    const now = this.now();
+    const idleMs = this.deps.idleMs ?? 4 * 6e4;
+    const maxMs = typeof this.deps.maxMs === "function" ? this.deps.maxMs() : this.deps.maxMs ?? 30 * 6e4;
+    let restored = 0;
+    for (const entry of entries) {
+      if (!entry?.sessionId || !entry.key) continue;
+      if (now - entry.lastOutputAt > idleMs || now - entry.startedAt > maxMs) continue;
+      this.entries.set(entry.key, { ...entry });
+      restored += 1;
+    }
+    return restored;
+  }
+  /** One poll round; the caller owns the timer so the worker controls its cadence. */
+  async tick() {
+    if (this.ticking || this.entries.size === 0) return;
+    this.ticking = true;
+    try {
+      const now = this.now();
+      const idleMs = this.deps.idleMs ?? 4 * 6e4;
+      const maxMs = typeof this.deps.maxMs === "function" ? this.deps.maxMs() : this.deps.maxMs ?? 30 * 6e4;
+      for (const entry of [...this.entries.values()]) {
+        if (now - entry.lastOutputAt > idleMs || now - entry.startedAt > maxMs) {
+          this.entries.delete(entry.key);
+          this.deps.log?.(`follow ${entry.key} expired`);
+          this.deps.onChange?.();
+          continue;
+        }
+        try {
+          const read = await this.deps.read(entry.sessionId);
+          const fresh = turnAnswer(read.entries, entry.baseline);
+          if (!fresh) continue;
+          entry.baseline = finalAnswer(read.entries);
+          entry.lastOutputAt = this.now();
+          if (fresh === entry.lastSent) continue;
+          entry.lastSent = fresh;
+          await this.deps.deliver(entry, fresh);
+        } catch (error) {
+          this.deps.log?.(`follow ${entry.key} read failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+};
+
 // src/bridge/bot.ts
 var MAX_ATTACHMENTS = 4;
 var MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -130350,7 +130445,7 @@ var BotRuntime = class {
   activeRuns = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
   chatModes = /* @__PURE__ */ new Map();
-  watchers = /* @__PURE__ */ new Map();
+  follower;
   watchTimer = null;
   userNames = /* @__PURE__ */ new Map();
   starting = null;
@@ -130359,9 +130454,38 @@ var BotRuntime = class {
     this.host = host;
     this.api = api;
     this.secret = secret;
+    this.follower = new SessionFollower({
+      read: /* @__PURE__ */ __name((sessionId) => host.cli.readSession(sessionId, 20), "read"),
+      deliver: /* @__PURE__ */ __name(async (entry, text) => {
+        await this.api.sendCard(
+          entry.target,
+          buildNoticeCard({
+            title: "Orca \xB7 \u7EED\u62A5",
+            body: clipMiddleBytes(text, CARD_BODY_MAX_BYTES),
+            tone: "blue"
+          })
+        ).catch(() => void 0);
+        host.log("follow", `${bot.name}: \u7EED\u62A5 ${text.length} \u5B57 \u2192 ${entry.key}`);
+      }, "deliver"),
+      idleMs: WATCH_IDLE_MS,
+      maxMs: /* @__PURE__ */ __name(() => Math.max(1, host.settings().followUpMinutes) * 6e4, "maxMs"),
+      log: /* @__PURE__ */ __name((message) => host.log("follow", message), "log"),
+      onChange: /* @__PURE__ */ __name(() => {
+        host.followChanged(bot.id, this.follower.snapshot());
+        this.stopWatchTimerIfIdle();
+        if (this.follower.size > 0) this.ensureWatchTimer();
+      }, "onChange")
+    });
   }
   getStatus() {
     return { ...this.status };
+  }
+  /** Picks up watches persisted before the last worker restart. */
+  resumeFollow(entries) {
+    const list = entries ?? [];
+    const restored = this.follower.restore(list);
+    if (restored > 0) this.ensureWatchTimer();
+    return restored;
   }
   getIdentity() {
     return { name: this.botName, openId: this.botOpenId };
@@ -130469,9 +130593,10 @@ var BotRuntime = class {
     }, 3e4);
     this.restartTimer.unref?.();
   }
-  async stop() {
+  /** `keepFollow` leaves the persisted watches alone: a worker reload is not the end of them. */
+  async stop(keepFollow = false) {
     this.stopping = true;
-    this.closeAllWatchers();
+    this.closeAllWatchers(!keepFollow);
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -130830,24 +130955,24 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   /**
    * A turn ends when `agent wait` says so, but the agent can keep writing afterwards (a dispatched
    * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
-   * the session stays watched for a while and anything new is forwarded as「续报」.
+   * the session stays followed for a while and anything new is forwarded as「续报」.
    */
   watchSession(key, sessionId, baseline, target) {
     const minutes = this.host.settings().followUpMinutes;
     if (!sessionId || minutes <= 0) return;
-    this.watchers.set(key, { sessionId, baseline, target, lastOutputAt: Date.now(), key });
+    this.follower.watch({ key, sessionId, baseline, target });
     this.ensureWatchTimer();
   }
   closeWatcher(key) {
-    this.watchers.delete(key);
-    if (this.watchers.size === 0 && this.watchTimer) {
-      clearInterval(this.watchTimer);
-      this.watchTimer = null;
-    }
+    this.follower.stop(key);
+    this.stopWatchTimerIfIdle();
   }
-  closeAllWatchers() {
-    this.watchers.clear();
-    if (this.watchTimer) {
+  closeAllWatchers(persist = true) {
+    this.follower.stopAll(persist);
+    this.stopWatchTimerIfIdle();
+  }
+  stopWatchTimerIfIdle() {
+    if (this.follower.size === 0 && this.watchTimer) {
       clearInterval(this.watchTimer);
       this.watchTimer = null;
     }
@@ -130855,38 +130980,9 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   ensureWatchTimer() {
     if (this.watchTimer) return;
     this.watchTimer = setInterval(() => {
-      void this.pollWatchers();
+      void this.follower.tick().then(() => this.stopWatchTimerIfIdle());
     }, WATCH_INTERVAL_MS);
     this.watchTimer.unref?.();
-  }
-  async pollWatchers() {
-    if (this.watchers.size === 0) {
-      this.closeAllWatchers();
-      return;
-    }
-    const idleMs = WATCH_IDLE_MS;
-    for (const watcher of [...this.watchers.values()]) {
-      if (Date.now() - watcher.lastOutputAt > idleMs) {
-        this.watchers.delete(watcher.key);
-        continue;
-      }
-      try {
-        const read = await this.host.cli.readSession(watcher.sessionId, 20);
-        const fresh = turnAnswer(read.entries, watcher.baseline);
-        if (!fresh) continue;
-        watcher.baseline = finalAnswer(read.entries);
-        watcher.lastOutputAt = Date.now();
-        await this.api.sendCard(
-          watcher.target,
-          buildNoticeCard({
-            title: "Orca \xB7 \u7EED\u62A5",
-            body: clipMiddleBytes(fresh, CARD_BODY_MAX_BYTES),
-            tone: "blue"
-          })
-        ).catch(() => void 0);
-      } catch {
-      }
-    }
   }
   async saveAttachments(message) {
     if (message.attachments.length === 0) return [];
@@ -130991,6 +131087,7 @@ var KEY_BOTS = "bots";
 var KEY_BINDINGS = "bindings";
 var KEY_RUNS = "runs";
 var KEY_STATS = "stats";
+var KEY_FOLLOW = "follow";
 var MAX_RUNS = 60;
 var SECRET_PREFIX = "bot.appSecret.";
 var STORAGE_VERSION = 1;
@@ -131113,6 +131210,14 @@ var BridgeStore = class {
     });
     if (settled > 0) await this.write(KEY_RUNS, this.runs);
     return settled;
+  }
+  /** Watch lists, keyed by bot id, survive a worker restart so 续报 is not cut short by one. */
+  async loadFollow() {
+    const value = await this.orca.storage.get(KEY_FOLLOW);
+    return isRecord(value) ? value : {};
+  }
+  async saveFollow(value) {
+    await this.write(KEY_FOLLOW, value);
   }
   async clearRuns() {
     this.runs = [];
@@ -131716,6 +131821,8 @@ var BridgeService = class {
   orcaVersion = null;
   modelCache = /* @__PURE__ */ new Map();
   changeTimer = null;
+  followState = {};
+  followWriteTimer = null;
   registerController = null;
   registerUrl = null;
   constructor(orca) {
@@ -131734,6 +131841,7 @@ var BridgeService = class {
   async start() {
     try {
       await this.store.load();
+      this.followState = await this.store.loadFollow().catch(() => ({}));
       const settled = await this.store.settleStaleRuns();
       if (settled > 0) this.log("bridge", `\u5DF2\u628A ${settled} \u6761\u91CD\u542F\u524D\u672A\u6536\u5C3E\u7684\u56DE\u5408\u6807\u8BB0\u4E3A\u4E2D\u65AD`);
       await this.refreshSettings();
@@ -131757,7 +131865,7 @@ var BridgeService = class {
     this.registerUrl = null;
     this.turn.stopAll();
     for (const runtime of this.runtimes.values()) {
-      await runtime.stop().catch(() => void 0);
+      await runtime.stop(true).catch(() => void 0);
     }
     this.runtimes.clear();
   }
@@ -131772,6 +131880,8 @@ var BridgeService = class {
     const api = new FeishuApi({ appId: bot.appId, appSecret: secret, domain: bot.domain });
     const runtime = new BotRuntime(bot, this, api, secret);
     this.runtimes.set(bot.id, runtime);
+    const restored = runtime.resumeFollow(this.followState[bot.id] ?? []);
+    if (restored > 0) this.log("follow", `${bot.name}: \u6062\u590D ${restored} \u6761\u7EED\u62A5\u5173\u6CE8`);
     try {
       await runtime.start();
     } catch (error) {
@@ -131953,6 +132063,16 @@ var BridgeService = class {
   }
   acquireSlot() {
     return this.slots.acquire();
+  }
+  /** A bot's watch list changed; keep it in storage so a worker restart resumes it. */
+  followChanged(botId, entries) {
+    this.followState = { ...this.followState, [botId]: jsonSafe(entries) };
+    if (this.followWriteTimer) return;
+    this.followWriteTimer = setTimeout(() => {
+      this.followWriteTimer = null;
+      void this.store.saveFollow(this.followState).catch(() => void 0);
+    }, 500);
+    this.followWriteTimer.unref?.();
   }
   /**
    * Which agent a bot without its own choice should launch: the plugin setting when filled in,

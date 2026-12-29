@@ -24,6 +24,7 @@ import {
   turnAnswer,
   type AttachmentPath
 } from './rules.ts'
+import { SessionFollower } from './follow.ts'
 import type { BridgeStore } from './store.ts'
 import type { TurnRunner, TurnSettings } from './turn.ts'
 
@@ -37,13 +38,6 @@ const WATCH_INTERVAL_MS = 4000
 /** A watcher with no new output for this long is dropped. */
 const WATCH_IDLE_MS = 4 * 60 * 1000
 
-type Watcher = {
-  sessionId: string
-  baseline: string
-  target: FeishuTarget
-  lastOutputAt: number
-  key: string
-}
 
 export type BotSettings = TurnSettings & {
   /** Read by the service's slot limiter; the bot never reads it directly. */
@@ -62,6 +56,7 @@ export type BotHost = {
   settings: () => BotSettings
   log: (scope: string, message: string, level?: 'info' | 'warn' | 'error') => void
   workspaces: () => Promise<WorkspaceOption[]>
+  followChanged: (botId: string, entries: unknown[]) => void
   focusedWorkspace: () => Promise<{ id: string; name: string; path: string; remote: boolean } | null>
   resolveAgent: (bot: BotConfig) => Promise<string>
   changed: () => void
@@ -98,7 +93,7 @@ export class BotRuntime {
   private readonly activeRuns = new Map<string, string>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly chatModes = new Map<string, { mode: 'group' | 'topic'; at: number; name: string | null }>()
-  private readonly watchers = new Map<string, Watcher>()
+  private readonly follower: SessionFollower
   private watchTimer: ReturnType<typeof setInterval> | null = null
   private readonly userNames = new Map<string, { name: string | null; at: number }>()
   private starting: Promise<void> | null = null
@@ -108,10 +103,42 @@ export class BotRuntime {
     this.host = host
     this.api = api
     this.secret = secret
+    this.follower = new SessionFollower({
+      read: (sessionId) => host.cli.readSession(sessionId, 20),
+      deliver: async (entry, text) => {
+        await this.api
+          .sendCard(
+            entry.target,
+            buildNoticeCard({
+              title: 'Orca · 续报',
+              body: clipMiddleBytes(text, CARD_BODY_MAX_BYTES),
+              tone: 'blue'
+            })
+          )
+          .catch(() => undefined)
+        host.log('follow', `${bot.name}: 续报 ${text.length} 字 → ${entry.key}`)
+      },
+      idleMs: WATCH_IDLE_MS,
+      maxMs: () => Math.max(1, host.settings().followUpMinutes) * 60_000,
+      log: (message) => host.log('follow', message),
+      onChange: () => {
+        host.followChanged(bot.id, this.follower.snapshot())
+        this.stopWatchTimerIfIdle()
+        if (this.follower.size > 0) this.ensureWatchTimer()
+      }
+    })
   }
 
   getStatus(): BotStatus {
     return { ...this.status }
+  }
+
+  /** Picks up watches persisted before the last worker restart. */
+  resumeFollow(entries: unknown[]): number {
+    const list = (entries as Parameters<SessionFollower['restore']>[0]) ?? []
+    const restored = this.follower.restore(list)
+    if (restored > 0) this.ensureWatchTimer()
+    return restored
   }
 
   getIdentity(): { name: string | null; openId: string | null } {
@@ -231,9 +258,10 @@ export class BotRuntime {
     this.restartTimer.unref?.()
   }
 
-  async stop(): Promise<void> {
+  /** `keepFollow` leaves the persisted watches alone: a worker reload is not the end of them. */
+  async stop(keepFollow = false): Promise<void> {
     this.stopping = true
-    this.closeAllWatchers()
+    this.closeAllWatchers(!keepFollow)
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
@@ -670,26 +698,27 @@ export class BotRuntime {
   /**
    * A turn ends when `agent wait` says so, but the agent can keep writing afterwards (a dispatched
    * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
-   * the session stays watched for a while and anything new is forwarded as「续报」.
+   * the session stays followed for a while and anything new is forwarded as「续报」.
    */
   private watchSession(key: string, sessionId: string | null, baseline: string, target: FeishuTarget): void {
     const minutes = this.host.settings().followUpMinutes
     if (!sessionId || minutes <= 0) return
-    this.watchers.set(key, { sessionId, baseline, target, lastOutputAt: Date.now(), key })
+    this.follower.watch({ key, sessionId, baseline, target })
     this.ensureWatchTimer()
   }
 
   private closeWatcher(key: string): void {
-    this.watchers.delete(key)
-    if (this.watchers.size === 0 && this.watchTimer) {
-      clearInterval(this.watchTimer)
-      this.watchTimer = null
-    }
+    this.follower.stop(key)
+    this.stopWatchTimerIfIdle()
   }
 
-  private closeAllWatchers(): void {
-    this.watchers.clear()
-    if (this.watchTimer) {
+  private closeAllWatchers(persist = true): void {
+    this.follower.stopAll(persist)
+    this.stopWatchTimerIfIdle()
+  }
+
+  private stopWatchTimerIfIdle(): void {
+    if (this.follower.size === 0 && this.watchTimer) {
       clearInterval(this.watchTimer)
       this.watchTimer = null
     }
@@ -698,42 +727,9 @@ export class BotRuntime {
   private ensureWatchTimer(): void {
     if (this.watchTimer) return
     this.watchTimer = setInterval(() => {
-      void this.pollWatchers()
+      void this.follower.tick().then(() => this.stopWatchTimerIfIdle())
     }, WATCH_INTERVAL_MS)
     this.watchTimer.unref?.()
-  }
-
-  private async pollWatchers(): Promise<void> {
-    if (this.watchers.size === 0) {
-      this.closeAllWatchers()
-      return
-    }
-    const idleMs = WATCH_IDLE_MS
-    for (const watcher of [...this.watchers.values()]) {
-      if (Date.now() - watcher.lastOutputAt > idleMs) {
-        this.watchers.delete(watcher.key)
-        continue
-      }
-      try {
-        const read = await this.host.cli.readSession(watcher.sessionId, 20)
-        const fresh = turnAnswer(read.entries, watcher.baseline)
-        if (!fresh) continue
-        watcher.baseline = finalAnswer(read.entries)
-        watcher.lastOutputAt = Date.now()
-        await this.api
-          .sendCard(
-            watcher.target,
-            buildNoticeCard({
-              title: 'Orca · 续报',
-              body: clipMiddleBytes(fresh, CARD_BODY_MAX_BYTES),
-              tone: 'blue'
-            })
-          )
-          .catch(() => undefined)
-      } catch {
-        // A CLI hiccup is not worth dropping the watcher for.
-      }
-    }
   }
 
   private async saveAttachments(message: InboundMessage): Promise<AttachmentPath[]> {
