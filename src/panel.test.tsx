@@ -97,6 +97,8 @@ test('saves a new bot and refreshes the list', async () => {
   await view.press({ text: '保存' })
 
   assert.ok(saved)
+  // Orca refuses an `undefined` field in a plugin request: what we send must be plain JSON.
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), saved)
   const draft = (saved as { draft: { name: string; appId: string; appSecret?: string } }).draft
   assert.equal(draft.name, '新机器人')
   assert.equal(draft.appId, 'cli_new')
@@ -104,6 +106,29 @@ test('saves a new bot and refreshes the list', async () => {
   assert.ok(snapshotCalls >= 2)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('an unnamed app-creation link omits the name instead of sending undefined', async () => {
+  const inputs: unknown[] = []
+  view = await mount(panel, {
+    host: mockHost({
+      requests: {
+        'bridge.snapshot': () => fixture(),
+        'bot.register.start': (input) => {
+          inputs.push(input)
+          return { ok: true, url: 'https://example.com/confirm' }
+        }
+      }
+    })
+  })
+  // The form lives on the apps tab: open it from a bot card, then start a blank one.
+  await view.press({ text: '编辑' })
+  await view.press({ text: '新建' })
+  await view.press({ text: '生成应用创建链接' })
+  assert.equal(inputs.length, 1)
+  const sent = inputs[0] as Record<string, unknown>
+  assert.deepEqual(Object.keys(sent), ['domain'])
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), sent)
 })
 
 test('shows an empty state before the first bot exists', async () => {

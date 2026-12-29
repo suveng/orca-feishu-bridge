@@ -134,10 +134,11 @@ async function act<T>(key: string, run: () => Promise<T>): Promise<T | null> {
   try {
     return await run()
   } catch (error) {
+    const shaped = error as Error & { code?: string }
     set(notice, {
       tone: 'danger',
       title: '操作失败',
-      body: error instanceof Error ? error.message : String(error)
+      body: `${shaped?.message ?? String(error)}${shaped?.code ? `（${shaped.code}）` : ''}`
     })
     return null
   } finally {
@@ -147,11 +148,12 @@ async function act<T>(key: string, run: () => Promise<T>): Promise<T | null> {
 
 async function save(): Promise<void> {
   const current = read(form)
+  // A plugin request's input must be plain JSON: an `undefined` field is refused by Orca.
   const draft: BotDraft = {
-    id: current.id ?? undefined,
+    ...(current.id ? { id: current.id } : {}),
+    ...(current.appSecret ? { appSecret: current.appSecret } : {}),
     name: current.name,
     appId: current.appId,
-    appSecret: current.appSecret || undefined,
     domain: current.domain,
     enabled: current.enabled,
     workspaceId: current.workspaceId || null,
@@ -205,8 +207,9 @@ async function removeBot(id: string): Promise<void> {
 
 async function startRegister(): Promise<void> {
   const current = read(form)
+  const name = current.name.trim()
   const result = await act('register', () =>
-    plugin.request('bot.register.start', { name: current.name || undefined, domain: current.domain })
+    plugin.request('bot.register.start', name ? { name, domain: current.domain } : { domain: current.domain })
   )
   if (!result) return
   if (!result.ok || !result.url) {
