@@ -65,10 +65,39 @@ type Form = {
 
 const snapshot = atom<Snapshot | null>(null)
 const tab = atom('tab', 'overview', { persist: 'plugin' })
-const form = atom<Form>('form', emptyForm(), { persist: 'plugin' })
+// Not persisted: a stale draft (say sessionScope 'thread') would contradict the bot it is
+// supposed to describe. Opening the panel starts a blank form; a chip loads a real bot.
+const form = atom<Form>('form', emptyForm())
 const busy = atom<string | null>(null)
 const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; title: string; body: string } | null>(null)
 const confirmingDelete = atom<string | null>(null)
+const catalog = atom<{ agent: string; models: { id: string; name: string }[]; efforts: string[]; error?: string }>(
+  'modelCatalog',
+  { agent: '', models: [], efforts: [] }
+)
+
+const NOT_SET = '__not_set__'
+
+/** Ask Orca which models this agent offers in this workspace; the pickers read the answer. */
+async function loadModels(agent?: string, workspaceId?: string): Promise<void> {
+  const current = read(form)
+  const wantedAgent = agent ?? current.agent
+  const wantedWorkspace = workspaceId ?? current.workspaceId
+  const input: { agent?: string; workspaceId?: string } = {}
+  if (wantedAgent) input.agent = wantedAgent
+  if (wantedWorkspace) input.workspaceId = wantedWorkspace
+  try {
+    const answer = await plugin.request('models.list', input)
+    set(catalog, answer)
+  } catch (error) {
+    set(catalog, {
+      agent: wantedAgent,
+      models: [],
+      efforts: [],
+      error: error instanceof Error ? error.message : String(error)
+    })
+  }
+}
 
 function emptyForm(): Form {
   return {
@@ -261,6 +290,7 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refresh()
+  void loadModels()
 }
 
 export default function Panel() {
@@ -450,6 +480,21 @@ function Overview({ data }: { data: Snapshot }) {
 function Bots({ data }: { data: Snapshot }) {
   const current = read(form)
   const pending = read(busy)
+  const models = read(catalog)
+  const modelOptions = [
+    { value: NOT_SET, label: '跟随 Agent 默认' },
+    ...models.models.map((model) => ({
+      value: model.id,
+      label: model.id === model.name ? model.id : `${model.name} · ${model.id}`
+    }))
+  ]
+  if (current.model && !models.models.some((model) => model.id === current.model)) {
+    modelOptions.push({ value: current.model, label: `自定义 · ${current.model}` })
+  }
+  const effortOptions = [
+    { value: NOT_SET, label: '不设置' },
+    ...models.efforts.map((effort) => ({ value: effort, label: effort }))
+  ]
   const workspaces = data.workspaces.filter(
     (workspace) => workspace.hostId === null || workspace.hostId === 'local'
   )
@@ -516,26 +561,42 @@ function Bots({ data }: { data: Snapshot }) {
           label="工作区"
           value={current.workspaceId || '__auto__'}
           options={workspaceOptions}
-          onChange={(value) => setField('workspaceId', value === '__auto__' ? '' : value)}
+          onChange={(value) => {
+            const workspaceId = value === '__auto__' ? '' : value
+            setField('workspaceId', workspaceId)
+            void loadModels(undefined, workspaceId)
+          }}
         />
         <Select
           label="Agent"
           value={current.agent || '__auto__'}
           options={agentOptions}
-          onChange={(value) => setField('agent', value === '__auto__' ? '' : value)}
+          onChange={(value) => {
+            const agent = value === '__auto__' ? '' : value
+            setField('agent', agent)
+            void loadModels(agent)
+          }}
         />
-        <Input
-          label="模型（可选）"
-          value={current.model}
-          placeholder="留空用 Agent 的默认模型"
-          onChange={(value) => setField('model', value)}
+        <Select
+          label={`模型（${models.agent || 'Agent'} 可选）`}
+          value={current.model || NOT_SET}
+          options={modelOptions}
+          onChange={(value) => setField('model', value === NOT_SET ? '' : value)}
         />
-        <Input
-          label="思考强度（可选，需先填模型）"
-          value={current.effort}
-          placeholder="例如 high"
-          onChange={(value) => setField('effort', value)}
-        />
+        {models.error ? (
+          <Text size="xs" tone="warning">
+            读不到模型列表：{models.error}
+          </Text>
+        ) : null}
+        {models.efforts.length > 0 ? (
+          <Select
+            label="思考强度（需先选模型）"
+            value={current.effort || NOT_SET}
+            options={effortOptions}
+            disabled={!current.model}
+            onChange={(value) => setField('effort', value === NOT_SET ? '' : value)}
+          />
+        ) : null}
         <Select
           label="群聊触发"
           value={current.groupTrigger}

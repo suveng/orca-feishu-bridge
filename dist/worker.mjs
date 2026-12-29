@@ -131468,6 +131468,7 @@ var LOG_CAPACITY = 200;
 var WORKSPACE_TTL_MS = 15e3;
 var AGENT_TTL_MS = 6e4;
 var CHANGE_DEBOUNCE_MS = 250;
+var MODEL_TTL_MS = 5 * 6e4;
 function errText(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -131512,6 +131513,7 @@ var BridgeService = class {
   workspaceCache = null;
   agentCache = null;
   orcaVersion = null;
+  modelCache = /* @__PURE__ */ new Map();
   changeTimer = null;
   registerController = null;
   registerUrl = null;
@@ -131690,6 +131692,60 @@ var BridgeService = class {
       await this.orca.host.call("notifications.show", { title, body });
     } catch {
     }
+  }
+  /**
+   * What `orca agent models` lists for the agent a bot would launch, using the workspace it would
+   * launch in. Cached briefly: the panel asks on every form open and on each picker change.
+   */
+  async listModels(input) {
+    const probe = {
+      id: "probe",
+      name: "probe",
+      appId: "probe",
+      domain: "feishu",
+      enabled: false,
+      workspaceId: input.workspaceId ?? null,
+      agent: input.agent ?? null,
+      model: null,
+      effort: null,
+      groupTrigger: "mention",
+      keywords: [],
+      allowSenders: [],
+      allowChats: [],
+      sessionScope: "auto",
+      systemPrompt: "",
+      createdAt: 0
+    };
+    const agent = await this.resolveAgent(probe);
+    const workspace = await this.pickWorkspace(input.workspaceId);
+    const key = `${agent}|${workspace?.path ?? ""}`;
+    const cached = this.modelCache.get(key);
+    if (cached && Date.now() - cached.at < MODEL_TTL_MS) return cached.value;
+    let models = [];
+    let error;
+    try {
+      models = (await this.cli.listModels(agent, workspace?.path ?? null)).map((model) => ({
+        id: model.id,
+        name: model.name ?? model.id
+      }));
+    } catch (caught) {
+      error = errText(caught);
+    }
+    const value = { agent, models, efforts: effortsFor(agent), ...error ? { error } : {} };
+    this.modelCache.set(key, { at: Date.now(), value });
+    return value;
+  }
+  async pickWorkspace(workspaceId) {
+    const workspaces = (await this.workspaces()).filter(
+      (item) => item.hostId === null || item.hostId === "local"
+    );
+    if (workspaceId) {
+      const chosen = workspaces.find((item) => item.id === workspaceId);
+      if (chosen) return chosen;
+    }
+    const focused = await this.focusedWorkspace();
+    const focusedWorkspace = focused && !focused.remote ? workspaces.find((item) => item.id === focused.id) ?? null : null;
+    return focusedWorkspace ?? workspaces.find((item) => item.kind === "folder") ?? workspaces[0] ?? null;
   }
   acquireSlot() {
     return this.slots.acquire();
@@ -131976,6 +132032,13 @@ var BridgeService = class {
     return [`Feishu Bridge\uFF1A${this.turn.runningIds().length} \u4E2A\u56DE\u5408\u8FDB\u884C\u4E2D`, ...lines].join("\n");
   }
 };
+function effortsFor(agent) {
+  if (agent === "pi" || agent === "dsh" || agent === "codex") {
+    return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  }
+  return [];
+}
+__name(effortsFor, "effortsFor");
 function tooltipFor(total, connected, busy) {
   if (total === 0) return "Feishu Agent Bridge\uFF1A\u8FD8\u6CA1\u6709\u673A\u5668\u4EBA";
   const parts = [`${connected}/${total} \u4E2A\u673A\u5668\u4EBA\u5DF2\u8FDE\u63A5`];
@@ -132058,6 +132121,10 @@ function activate(orca) {
     async ({ id, enabled }) => jsonSafe(await bridge.setBotEnabled(id, enabled))
   );
   orca.panels.handle("bot.test", async ({ id }) => jsonSafe(await bridge.testBot(id)));
+  orca.panels.handle(
+    "models.list",
+    async ({ agent, workspaceId }) => jsonSafe(await bridge.listModels({ agent, workspaceId }))
+  );
   orca.panels.handle(
     "bot.register.start",
     async ({ name, domain }) => jsonSafe(await bridge.startRegister({ name, domain }))

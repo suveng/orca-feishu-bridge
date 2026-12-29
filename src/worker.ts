@@ -39,6 +39,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     jsonSafe(await bridge.setBotEnabled(id, enabled))
   )
   orca.panels.handle('bot.test', async ({ id }) => jsonSafe(await bridge.testBot(id)))
+  orca.panels.handle('models.list', async ({ agent, workspaceId }) =>
+    jsonSafe(await bridge.listModels({ agent, workspaceId }))
+  )
   orca.panels.handle('bot.register.start', async ({ name, domain }) =>
     jsonSafe(await bridge.startRegister({ name, domain }))
   )

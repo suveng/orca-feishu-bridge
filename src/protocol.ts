@@ -15,6 +15,11 @@ declare module 'orca' {
     'bot.remove': { input: { id: string }; output: SimpleResult }
     'bot.setEnabled': { input: { id: string; enabled: boolean }; output: SimpleResult }
     'bot.test': { input: { id: string }; output: { ok: boolean; detail: string } }
+    /** The model ids Orca lists for an agent in a workspace, for the panel's pickers. */
+    'models.list': {
+      input: { agent?: string; workspaceId?: string }
+      output: { agent: string; models: { id: string; name: string }[]; efforts: string[]; error?: string }
+    }
     /** Opens Feishu's app-creation page and adds the app once it is confirmed. */
     'bot.register.start': { input: { name?: string; domain: FeishuDomain }; output: { ok: boolean; url?: string; error?: string } }
     'bot.register.cancel': { output: SimpleResult }

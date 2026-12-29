@@ -34,6 +34,7 @@ const LOG_CAPACITY = 200
 const WORKSPACE_TTL_MS = 15_000
 const AGENT_TTL_MS = 60_000
 const CHANGE_DEBOUNCE_MS = 250
+const MODEL_TTL_MS = 5 * 60_000
 
 type SdkModule = typeof import('@larksuiteoapi/node-sdk')
 
@@ -80,6 +81,10 @@ export class BridgeService implements BotHost {
   private workspaceCache: { at: number; items: WorkspaceOption[] } | null = null
   private agentCache: { at: number; items: AgentOption[] } | null = null
   private orcaVersion: string | null = null
+  private readonly modelCache = new Map<
+    string,
+    { at: number; value: { agent: string; models: { id: string; name: string }[]; efforts: string[]; error?: string } }
+  >()
   private changeTimer: ReturnType<typeof setTimeout> | null = null
   private registerController: AbortController | null = null
   private registerUrl: { url: string; domain: FeishuDomain; startedAt: number } | null = null
@@ -281,6 +286,68 @@ export class BridgeService implements BotHost {
     } catch {
       /* notifications are best effort */
     }
+  }
+
+  /**
+   * What `orca agent models` lists for the agent a bot would launch, using the workspace it would
+   * launch in. Cached briefly: the panel asks on every form open and on each picker change.
+   */
+  async listModels(input: { agent?: string; workspaceId?: string }): Promise<{
+    agent: string
+    models: { id: string; name: string }[]
+    efforts: string[]
+    error?: string
+  }> {
+    const probe: BotConfig = {
+      id: 'probe',
+      name: 'probe',
+      appId: 'probe',
+      domain: 'feishu',
+      enabled: false,
+      workspaceId: input.workspaceId ?? null,
+      agent: input.agent ?? null,
+      model: null,
+      effort: null,
+      groupTrigger: 'mention',
+      keywords: [],
+      allowSenders: [],
+      allowChats: [],
+      sessionScope: 'auto',
+      systemPrompt: '',
+      createdAt: 0
+    }
+    const agent = await this.resolveAgent(probe)
+    const workspace = await this.pickWorkspace(input.workspaceId)
+    const key = `${agent}|${workspace?.path ?? ''}`
+    const cached = this.modelCache.get(key)
+    if (cached && Date.now() - cached.at < MODEL_TTL_MS) return cached.value
+    let models: { id: string; name: string }[] = []
+    let error: string | undefined
+    try {
+      models = (await this.cli.listModels(agent, workspace?.path ?? null)).map((model) => ({
+        id: model.id,
+        name: model.name ?? model.id
+      }))
+    } catch (caught) {
+      error = errText(caught)
+    }
+    const value = { agent, models, efforts: effortsFor(agent), ...(error ? { error } : {}) }
+    this.modelCache.set(key, { at: Date.now(), value })
+    return value
+  }
+
+  private async pickWorkspace(workspaceId?: string): Promise<WorkspaceOption | null> {
+    const workspaces = (await this.workspaces()).filter(
+      (item) => item.hostId === null || item.hostId === 'local'
+    )
+    if (workspaceId) {
+      const chosen = workspaces.find((item) => item.id === workspaceId)
+      if (chosen) return chosen
+    }
+    const focused = await this.focusedWorkspace()
+    const focusedWorkspace =
+      focused && !focused.remote ? workspaces.find((item) => item.id === focused.id) ?? null : null
+    return focusedWorkspace ?? workspaces.find((item) => item.kind === 'folder') ?? workspaces[0] ?? null
   }
 
   acquireSlot(): Promise<() => void> {
@@ -595,6 +662,14 @@ export class BridgeService implements BotHost {
     return [`Feishu Bridge：${this.turn.runningIds().length} 个回合进行中`, ...lines].join('\n')
   }
 
+}
+
+/** Reasoning efforts `orca agent launch --effort` accepts, per agent family. */
+function effortsFor(agent: string): string[] {
+  if (agent === 'pi' || agent === 'dsh' || agent === 'codex') {
+    return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  }
+  return []
 }
 
 function tooltipFor(total: number, connected: number, busy: number): string {
