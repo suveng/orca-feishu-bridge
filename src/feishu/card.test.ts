@@ -61,5 +61,5 @@ test('the footer names the workspace, agent, duration and session', () => {
   assert.ok(footer.includes('orca-feishu-bridge'))
   assert.ok(footer.includes('pi'))
   assert.ok(footer.includes('1 分 5 秒'))
-  assert.ok(footer.includes('会话 orca_ses'), footer)
+  assert.ok(footer.includes('会话 abc'), footer)
 })
