@@ -47,6 +47,7 @@ function fixture(overrides: Partial<Snapshot> = {}): Snapshot {
       debugLog: false
     },
     orcaVersion: '1.4.324',
+    focusedWorkspace: { id: 'folder:1', name: 'app', path: '/code/app' },
     register: null,
     ...overrides
   }

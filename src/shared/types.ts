@@ -151,6 +151,8 @@ export type Snapshot = {
   agents: AgentOption[]
   settings: Record<string, number | string | boolean>
   orcaVersion: string | null
+  /** The Orca workspace the person is looking at, so the panel can cool on 「this project」. */
+  focusedWorkspace: { id: string; name: string; path: string } | null
   /** The Feishu app-creation link while one is waiting for confirmation. */
   register: { url: string; domain: FeishuDomain; startedAt: number } | null
 }

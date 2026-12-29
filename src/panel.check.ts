@@ -99,6 +99,7 @@ const ready: Snapshot = {
     debugLog: false
   },
   orcaVersion: '1.4.324',
+  focusedWorkspace: { id: 'folder:1', name: 'app', path: '/Users/me/code/app' },
   register: null
 }
 

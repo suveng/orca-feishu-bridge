@@ -243,6 +243,22 @@ export class BridgeService implements BotHost {
     }
   }
 
+  /** What Orca calls the focused workspace; the panel labels the bots bound to it. */
+  async focusedWorkspace(): Promise<{ id: string; name: string; path: string } | null> {
+    try {
+      const context = await this.orca.host.call('workspace.readContext', {})
+      if (!context?.workspaceId) return null
+      const known = (await this.workspaces()).find((item) => item.id === context.workspaceId)
+      return {
+        id: context.workspaceId,
+        name: known?.name ?? context.displayName,
+        path: known?.path ?? ''
+      }
+    } catch {
+      return null
+    }
+  }
+
   async agents(): Promise<AgentOption[]> {
     const now = Date.now()
     if (this.agentCache && now - this.agentCache.at < AGENT_TTL_MS) return this.agentCache.items
@@ -267,7 +283,11 @@ export class BridgeService implements BotHost {
   // ---------------------------------------------------------------- panel API
 
   async snapshot(): Promise<Snapshot> {
-    const [workspaces, agents] = await Promise.all([this.workspaces(), this.agents()])
+    const [workspaces, agents, focusedWorkspace] = await Promise.all([
+      this.workspaces(),
+      this.agents(),
+      this.focusedWorkspace()
+    ])
     const bots: BotView[] = []
     for (const bot of this.store.listBots()) {
       const runtime = this.runtimes.get(bot.id)
@@ -290,6 +310,7 @@ export class BridgeService implements BotHost {
       agents,
       settings: { ...this.settings() },
       orcaVersion: this.orcaVersion,
+      focusedWorkspace,
       register: this.registerUrl
     }
   }

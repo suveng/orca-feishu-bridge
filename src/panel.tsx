@@ -221,6 +221,11 @@ async function startRegister(): Promise<void> {
   await refresh()
 }
 
+function startNewForm(): void {
+  const data = read(snapshot)
+  set(form, { ...emptyForm(), workspaceId: data?.focusedWorkspace?.id ?? '' })
+}
+
 async function toggleBot(bot: BotView): Promise<void> {
   await act(`toggle:${bot.id}`, () =>
     plugin.request('bot.setEnabled', { id: bot.id, enabled: !bot.enabled })
@@ -280,7 +285,7 @@ export default function Panel() {
         <Tab value="overview" label="概览">
           <Overview data={data} />
         </Tab>
-        <Tab value="bots" label="机器人">
+        <Tab value="bots" label="飞书应用">
           <Bots data={data} />
         </Tab>
         <Tab value="bindings" label="会话">
@@ -299,12 +304,20 @@ export default function Panel() {
 
 function Overview({ data }: { data: Snapshot }) {
   const register = data.register
+  const focused = data.focusedWorkspace
   return (
     <Stack gap="md">
+      <Text size="xs" muted>
+        当前项目：{focused ? focused.name : '（没有聚焦的工作区）'}
+      </Text>
       {data.bots.length === 0 ? (
         <EmptyState
-          title="还没有机器人"
-          description="到「机器人」页填一个飞书自建应用的 App ID / App Secret，或者用它生成的应用创建链接。"
+          title="还没有配置飞书应用"
+          description={
+            focused
+              ? `这里列的是插件里的飞书应用，和 Orca 侧边栏的 Bots（agent 人格）不是一回事。点下面「新建」会自动绑定当前项目 ${focused.name}。`
+              : '这里列的是插件里的飞书应用，和 Orca 侧边栏的 Bots（agent 人格）不是一回事。到「飞书应用」页填一个自建应用的 App ID / App Secret，或生成应用创建链接。'
+          }
           icon="bot"
         />
       ) : null}
@@ -341,6 +354,7 @@ function Overview({ data }: { data: Snapshot }) {
               <Text size="xs" muted>
                 {bot.domain === 'lark' ? 'Lark 国际版' : '飞书'}
               </Text>
+              {focused && bot.workspaceId === focused.id ? <Badge tone="accent">本项目</Badge> : null}
               {bot.secretSet ? null : <Badge tone="danger">缺 Secret</Badge>}
             </Row>
             <Text size="xs" muted>
@@ -439,7 +453,7 @@ function Bots({ data }: { data: Snapshot }) {
   return (
     <Stack gap="md">
       <Row gap="xs" wrap>
-        <Button size="sm" icon="add" onPress={() => set(form, emptyForm())}>
+        <Button size="sm" icon="add" onPress={() => startNewForm()}>
           新建
         </Button>
         <Button size="sm" variant="outline" icon="link" onPress={() => void startRegister()}>
