@@ -129296,9 +129296,11 @@ function parseCommand(text) {
   }
 }
 __name(parseCommand, "parseCommand");
+var COMPACT_HINT = "[\u98DE\u4E66] \u56DE\u590D\u4F1A\u53D1\u8FDB\u98DE\u4E66\u5361\u7247\uFF1A\u7B80\u6D01 Markdown\uFF0C\u4E0D\u8981\u7528\u8868\u683C\uFF0C\u4EE3\u7801\u7528\u56F4\u680F\u4EE3\u7801\u5757\u3002";
 function buildPrompt(input) {
   const parts = [];
-  if (input.isNewSession) {
+  const mode = input.preamble ?? "off";
+  if (mode === "full" && input.isNewSession) {
     const lines = [
       "[\u98DE\u4E66 \xB7 Orca \u6865\u63A5]",
       "\u4F60\u5728\u548C\u98DE\u4E66\u91CC\u7684\u7528\u6237\u5BF9\u8BDD\uFF0C\u56DE\u7B54\u4F1A\u539F\u6837\u53D1\u8FDB\u98DE\u4E66\u5361\u7247\u3002\u8981\u6C42\uFF1A",
@@ -129308,25 +129310,20 @@ function buildPrompt(input) {
       `- \u5F53\u524D\u5DE5\u4F5C\u533A\uFF1A${input.workspacePath}${input.branch ? `\uFF08\u5206\u652F ${input.branch}\uFF09` : ""}`,
       "- \u7528\u6237\u770B\u4E0D\u5230\u5DE5\u5177\u8C03\u7528\u7EC6\u8282\uFF0C\u53EA\u8BF4\u7ED3\u8BBA\u548C\u5FC5\u8981\u4F9D\u636E\u3002"
     ];
-    if (input.bot.systemPrompt.trim()) {
-      lines.push("", "[\u673A\u5668\u4EBA\u9644\u52A0\u6307\u4EE4]", input.bot.systemPrompt.trim());
-    }
     parts.push(lines.join("\n"));
-  } else {
-    parts.push("[\u98DE\u4E66] \u7EE7\u7EED\u4E0A\u9762\u7684\u5BF9\u8BDD\u3002");
+  } else if (mode === "compact") {
+    parts.push(COMPACT_HINT);
   }
+  if (input.bot.systemPrompt.trim()) parts.push(input.bot.systemPrompt.trim());
   if (input.historyNote) parts.push(input.historyNote);
   if (input.quoted?.text) {
     const who = input.quoted.sender ? `${input.quoted.sender}\uFF1A` : "";
-    parts.push(`[\u5F15\u7528\u6D88\u606F]
-> ${who}${oneLine(input.quoted.text, 600)}`);
+    parts.push(`> \u5F15\u7528 ${who}${oneLine(input.quoted.text, 600)}`);
   }
-  const speaker = input.senderName ? `${input.senderName}` : input.inGroup ? "\u7FA4\u6210\u5458" : "\u7528\u6237";
-  parts.push(`${speaker}\u5728\u98DE\u4E66\u8BF4\uFF1A
-${input.question.trim() || "\uFF08\u53EA\u53D1\u4E86\u9644\u4EF6\uFF09"}`);
+  parts.push(input.question.trim() || "\uFF08\u53EA\u53D1\u4E86\u9644\u4EF6\uFF09");
   if (input.attachments.length > 0) {
     const lines = input.attachments.map((item) => `- ${item.path}${labelForKind(item.kind, item.name)}`);
-    parts.push(`[\u9644\u4EF6\xB7\u5DF2\u4E0B\u8F7D\u5230\u672C\u673A]
+    parts.push(`\u9644\u4EF6\uFF08\u5DF2\u4E0B\u8F7D\u5230\u672C\u673A\uFF09\uFF1A
 ${lines.join("\n")}`);
   }
   return parts.join("\n\n");
@@ -131114,6 +131111,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   }
   async handleMessage(message, key) {
     const target = this.targetFor(message);
+    const settings = this.host.settings();
     const workspaces = (await this.host.workspaces()).filter(
       (item) => item.hostId === null || item.hostId === "local"
     );
@@ -131166,7 +131164,8 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
       senderName: this.senderNameFor(message),
       attachments,
       quoted,
-      inGroup: message.chatType === "group"
+      inGroup: message.chatType === "group",
+      preamble: settings.preamble
     });
     this.host.log(
       "turn",
@@ -132181,7 +132180,8 @@ var BridgeService = class {
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
       notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),
-      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120)
+      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120),
+      preamble: raw.preamble === "compact" || raw.preamble === "full" ? raw.preamble : "off"
     };
   }
   async refreshSettings() {

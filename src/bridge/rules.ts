@@ -115,10 +115,13 @@ export function parseCommand(text: string): ParsedCommand {
 
 export type AttachmentPath = { path: string; name: string; kind: InboundAttachment['kind'] }
 
+export type PreambleMode = 'off' | 'compact' | 'full'
+
+const COMPACT_HINT = '[飞书] 回复会发进飞书卡片：简洁 Markdown，不要用表格，代码用围栏代码块。'
+
 /**
- * The prompt an Orca chat receives. The first turn of a session carries the Feishu protocol
- * preamble and the bot's own instructions; later turns stay to one short line so the context
- * window is not filled with repeated boilerplate.
+ * What the Orca chat receives. By default it is just the person's words: anything prepended shows
+ * up in Orca as if the person had typed it, so it is opt-in (`preamble`) rather than boilerplate.
  */
 export function buildPrompt(input: {
   bot: BotConfig
@@ -131,9 +134,12 @@ export function buildPrompt(input: {
   quoted?: { sender?: string | null; text: string } | null
   inGroup: boolean
   historyNote?: string | null
+  preamble?: PreambleMode
 }): string {
   const parts: string[] = []
-  if (input.isNewSession) {
+  const mode = input.preamble ?? 'off'
+
+  if (mode === 'full' && input.isNewSession) {
     const lines = [
       '[飞书 · Orca 桥接]',
       '你在和飞书里的用户对话，回答会原样发进飞书卡片。要求：',
@@ -143,26 +149,23 @@ export function buildPrompt(input: {
       `- 当前工作区：${input.workspacePath}${input.branch ? `（分支 ${input.branch}）` : ''}`,
       '- 用户看不到工具调用细节，只说结论和必要依据。'
     ]
-    if (input.bot.systemPrompt.trim()) {
-      lines.push('', '[机器人附加指令]', input.bot.systemPrompt.trim())
-    }
     parts.push(lines.join('\n'))
-  } else {
-    parts.push('[飞书] 继续上面的对话。')
+  } else if (mode === 'compact') {
+    parts.push(COMPACT_HINT)
   }
 
+  if (input.bot.systemPrompt.trim()) parts.push(input.bot.systemPrompt.trim())
   if (input.historyNote) parts.push(input.historyNote)
   if (input.quoted?.text) {
     const who = input.quoted.sender ? `${input.quoted.sender}：` : ''
-    parts.push(`[引用消息]\n> ${who}${oneLine(input.quoted.text, 600)}`)
+    parts.push(`> 引用 ${who}${oneLine(input.quoted.text, 600)}`)
   }
 
-  const speaker = input.senderName ? `${input.senderName}` : input.inGroup ? '群成员' : '用户'
-  parts.push(`${speaker}在飞书说：\n${input.question.trim() || '（只发了附件）'}`)
+  parts.push(input.question.trim() || '（只发了附件）')
 
   if (input.attachments.length > 0) {
     const lines = input.attachments.map((item) => `- ${item.path}${labelForKind(item.kind, item.name)}`)
-    parts.push(`[附件·已下载到本机]\n${lines.join('\n')}`)
+    parts.push(`附件（已下载到本机）：\n${lines.join('\n')}`)
   }
   return parts.join('\n\n')
 }

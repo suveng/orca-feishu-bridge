@@ -259,7 +259,8 @@ export class BridgeService implements BotHost {
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
       notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),
-      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120)
+      followUpMinutes: clampNumber(raw.followUpMinutes, 10, 0, 120),
+      preamble: raw.preamble === 'compact' || raw.preamble === 'full' ? raw.preamble : 'off'
     }
   }
 

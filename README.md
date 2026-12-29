@@ -125,6 +125,7 @@ orca plugin install suveng/orca-feishu-bridge
 | `cardStreaming` | `true` | 关闭则整卡刷新，不逐字打印 |
 | `notifyNeedsInput` | `true` | Agent `blocked`/`waiting` 时发飞书提醒 + 桌面通知 |
 | `followUpMinutes` | `10` | 一轮结束后继续转发 Agent 后台产出的分钟数（子任务回报、定时唤醒）；0 = 关 |
+| `preamble` | `off` | 发给 Orca 时附加多少说明：`off` 只发你的原话；`compact` 加一行卡片格式提示；`full` 额外带工作区和详细规则。这些东西在 Orca 里会显示成你说的话，所以默认不加 |
 | `debugLog` | `false` | 把触发原因等细节写进插件日志 |
 
 ## 会话模型

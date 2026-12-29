@@ -97,8 +97,8 @@ test('parses slash commands and ignores unknown ones', () => {
   assert.equal(parseCommand('hello'), null)
 })
 
-test('first prompt carries the protocol, later ones do not', () => {
-  const first = buildPrompt({
+test('by default the Orca chat sees only what the person wrote', () => {
+  const prompt = buildPrompt({
     bot: bot({ systemPrompt: '用 pnpm。' }),
     isNewSession: true,
     workspacePath: '/code/app',
@@ -109,24 +109,41 @@ test('first prompt carries the protocol, later ones do not', () => {
     quoted: { sender: null, text: '刚才那个报错' },
     inGroup: true
   })
-  assert.ok(first.includes('[飞书 · Orca 桥接]'))
-  assert.ok(first.includes('用 pnpm。'))
-  assert.ok(first.includes('/code/app'))
-  assert.ok(first.includes('小明在飞书说：'))
-  assert.ok(first.includes('/tmp/a.png'))
-  assert.ok(first.includes('刚才那个报错'))
+  assert.ok(prompt.startsWith('用 pnpm。'))
+  assert.ok(prompt.includes('跑一下测试'))
+  assert.ok(!prompt.includes('[飞书 · Orca 桥接]'))
+  assert.ok(!prompt.includes('/code/app'))
+  assert.ok(prompt.includes('/tmp/a.png'))
+  assert.ok(prompt.includes('刚才那个报错'))
+})
 
-  const later = buildPrompt({
+test('a compact or full preamble is opt-in', () => {
+  const compact = buildPrompt({
     bot: bot(),
     isNewSession: false,
     workspacePath: '/code/app',
     question: '继续',
     attachments: [],
     quoted: null,
-    inGroup: false
+    inGroup: false,
+    preamble: 'compact'
   })
-  assert.ok(later.startsWith('[飞书] 继续上面的对话。'))
-  assert.ok(!later.includes('[机器人附加指令]'))
+  assert.ok(compact.startsWith('[飞书] 回复会发进飞书卡片'))
+  assert.ok(compact.endsWith('继续'))
+
+  const full = buildPrompt({
+    bot: bot(),
+    isNewSession: true,
+    workspacePath: '/code/app',
+    branch: 'main',
+    question: '继续',
+    attachments: [],
+    quoted: null,
+    inGroup: false,
+    preamble: 'full'
+  })
+  assert.ok(full.includes('[飞书 · Orca 桥接]'))
+  assert.ok(full.includes('/code/app'))
 })
 
 test('reads the answer and tool names out of a transcript window', () => {

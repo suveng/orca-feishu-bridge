@@ -48,6 +48,7 @@ export type BotSettings = TurnSettings & {
   maxConcurrent: number
   /** How long an out-of-turn follow-up keeps being forwarded to Feishu; 0 turns it off. */
   followUpMinutes: number
+  preamble: 'off' | 'compact' | 'full'
   defaultAgent: string
   debugLog: boolean
   notifyNeedsInput: boolean
@@ -693,6 +694,7 @@ export class BotRuntime {
   private async handleMessage(message: InboundMessage, key: string): Promise<void> {
     const target = this.targetFor(message)
     // A turn runs `orca agent launch` on this machine, so only local workspaces can host one.
+    const settings = this.host.settings()
     const workspaces = (await this.host.workspaces()).filter(
       (item) => item.hostId === null || item.hostId === 'local'
     )
@@ -764,7 +766,8 @@ export class BotRuntime {
       senderName: this.senderNameFor(message),
       attachments,
       quoted,
-      inGroup: message.chatType === 'group'
+      inGroup: message.chatType === 'group',
+      preamble: settings.preamble
     })
 
     this.host.log(

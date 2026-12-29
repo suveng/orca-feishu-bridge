@@ -120,6 +120,23 @@
         "default": 10,
         "minimum": 0,
         "maximum": 120
+      },
+      {
+        "key": "preamble",
+        "title": "注入的提示",
+        "description": "发给 Orca 时在用户消息前附加多少说明：off 只发原话；compact 加一行卡片格式要求；full 额外带工作区和详细规则。",
+        "type": "string",
+        "enum": [
+          "off",
+          "compact",
+          "full"
+        ],
+        "enumLabels": [
+          "只发原话",
+          "简短格式提示",
+          "完整提示（工作区+规则）"
+        ],
+        "default": "off"
       }
     ]
   },
