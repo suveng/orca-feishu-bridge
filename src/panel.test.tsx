@@ -35,7 +35,7 @@ function fixture(overrides: Partial<Snapshot> = {}): Snapshot {
     runs: [],
     logs: [],
     stats: { turns: 3, errors: 0 },
-    workspaces: [{ id: 'folder:1', name: 'app', path: '/code/app', branch: 'main', kind: 'folder' }],
+    workspaces: [{ id: 'folder:1', name: 'app', path: '/code/app', branch: 'main', kind: 'folder', hostId: 'local' }],
     agents: [{ id: 'pi', name: 'Pi' }],
     settings: {
       defaultAgent: 'pi',
@@ -47,7 +47,7 @@ function fixture(overrides: Partial<Snapshot> = {}): Snapshot {
       debugLog: false
     },
     orcaVersion: '1.4.324',
-    focusedWorkspace: { id: 'folder:1', name: 'app', path: '/code/app' },
+    focusedWorkspace: { id: 'folder:1', name: 'app', path: '/code/app', remote: false },
     register: null,
     ...overrides
   }

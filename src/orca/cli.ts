@@ -241,12 +241,14 @@ export class OrcaCli {
     }
   }
 
-  async listInstalledAgents(): Promise<{ id: string; name: string }[]> {
-    const result = await this.runJson<{ agents?: { id: string; name: string }[] }>(
+  async listInstalledAgents(): Promise<{ id: string; name: string; isDefault: boolean }[]> {
+    const result = await this.runJson<{ agents?: { id: string; name: string; default?: boolean }[] }>(
       ['agent', 'installed', '--environment', 'local'],
       { timeoutMs: 15_000 }
     )
-    return (result.agents ?? []).filter((agent) => typeof agent?.id === 'string')
+    return (result.agents ?? [])
+      .filter((agent) => typeof agent?.id === 'string')
+      .map((agent) => ({ id: agent.id, name: agent.name || agent.id, isDefault: agent.default === true }))
   }
 
   async listModels(agent: string, workspacePath?: string | null): Promise<{ id: string; name?: string }[]> {

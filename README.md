@@ -114,7 +114,7 @@ orca plugin install suveng/orca-feishu-bridge
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `defaultAgent` | `codex` | 机器人没指定 Agent 时用它 |
+| `defaultAgent` | 空 | 机器人没指定 Agent 时用它；留空 = 用 Orca 当前的默认 Agent |
 | `turnTimeoutSec` | `1800` | 单轮最长等待；到点后卡片标超时，Orca 会话继续 |
 | `maxConcurrent` | `3` | 同时进行的回合数；其余按会话排队 |
 | `pollIntervalMs` | `1500` | 多久读一次会话推进卡片 |
@@ -194,7 +194,8 @@ src/orca/cli.ts           orca CLI：launch / send / wait / read / installed
 | 群里不回答 | 触发规则（要不要 @、关键词、是否开了「所有消息」）；白名单；缺 `im:message.group_msg` 时飞书根本不会推送未 @ 的消息 |
 | 卡片不更新、只有一条「已交给 Orca」 | `cardkit:card:write` 权限缺失时已自动降级为普通卡片；再看日志里的 `卡片更新失败` |
 | 「Orca CLI：未找到」 | 命令面板跑 `Feishu Bridge: 连接状态`；或设 `ORCA_CLI_COMMAND=/path/to/orca` |
-| 回合很快「出错：…」 | 绑定工作区被删、Agent 未安装、Agent 被设成终端界面；日志里有原始信息 |
+| 回合很快「出错：…」 | 绑定工作区被删、Agent 未安装、Agent 被设成终端界面、Agent 的 chat 启动失败（例如 `Codex stopped before it finished starting`）；换一个 Agent：`/agent pi` |
+| 卡片一直「处理中」到 30 分钟超时 | Agent 的 Chat 在 Orca 里没真正开起来；看 Orca 里那个会话，或换 Agent/界面后 `/new` 重来 |
 
 ## 许可
 

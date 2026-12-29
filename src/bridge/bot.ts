@@ -46,6 +46,8 @@ export type BotHost = {
   settings: () => BotSettings
   log: (scope: string, message: string, level?: 'info' | 'warn' | 'error') => void
   workspaces: () => Promise<WorkspaceOption[]>
+  focusedWorkspace: () => Promise<{ id: string; name: string; path: string; remote: boolean } | null>
+  resolveAgent: (bot: BotConfig) => Promise<string>
   changed: () => void
   notify: (title: string, body: string) => Promise<void>
   acquireSlot: () => Promise<() => void>
@@ -507,8 +509,10 @@ export class BotRuntime {
 
   private async handleMessage(message: InboundMessage, key: string): Promise<void> {
     const target = this.targetFor(message)
-    const workspaces = await this.host.workspaces()
-    const settings = this.host.settings()
+    // A turn runs `orca agent launch` on this machine, so only local workspaces can host one.
+    const workspaces = (await this.host.workspaces()).filter(
+      (item) => item.hostId === null || item.hostId === 'local'
+    )
     let binding = this.host.store.getBinding(key)
 
     const boundPath = binding?.workspacePath
@@ -525,7 +529,16 @@ export class BotRuntime {
       const preferred = this.bot.workspaceId
         ? workspaces.find((item) => item.id === this.bot.workspaceId)
         : null
-      workspace = preferred ?? workspaces.find((item) => item.kind === 'folder') ?? workspaces[0] ?? null
+      // No explicit choice: the project the person is looking at beats「whatever is first」.
+      const focused = preferred ? null : await this.host.focusedWorkspace()
+      const focusedWorkspace =
+        focused && !focused.remote ? workspaces.find((item) => item.id === focused.id) ?? null : null
+      workspace =
+        preferred ??
+        focusedWorkspace ??
+        workspaces.find((item) => item.kind === 'folder') ??
+        workspaces[0] ??
+        null
     }
     if (!workspace) {
       await this.api
@@ -541,9 +554,23 @@ export class BotRuntime {
       return
     }
 
+    if (!binding && !this.bot.workspaceId) {
+      // Say where this first turn runs, because the fallback may not be the project they meant.
+      await this.api
+        .sendCard(
+          target,
+          buildNoticeCard({
+            title: `这次在「${workspace.name}」里跑`,
+            body: `这个机器人还没绑定工作区，先用本机工作区 \`${workspace.path}\`。\n发 \`/workspace <名称>\` 可以换。`,
+            tone: 'grey'
+          })
+        )
+        .catch(() => undefined)
+    }
+
     const attachments = await this.saveAttachments(message)
     const quoted = await this.readQuoted(message)
-    const agent = binding?.agent || this.bot.agent || settings.defaultAgent
+    const agent = binding?.agent || (await this.host.resolveAgent(this.bot))
     const prompt = buildPrompt({
       bot: this.bot,
       isNewSession: !binding,
@@ -556,6 +583,10 @@ export class BotRuntime {
       inGroup: message.chatType === 'group'
     })
 
+    this.host.log(
+      'turn',
+      `${this.bot.name}: 用工作区 ${workspace.path} · Agent ${agent}${binding ? ' · 续接会话' : ' · 新会话'}`
+    )
     const release = await this.host.acquireSlot()
     try {
       await this.host.turn.run({

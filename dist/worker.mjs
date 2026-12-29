@@ -129779,7 +129779,7 @@ var OrcaCli = class {
       ["agent", "installed", "--environment", "local"],
       { timeoutMs: 15e3 }
     );
-    return (result.agents ?? []).filter((agent) => typeof agent?.id === "string");
+    return (result.agents ?? []).filter((agent) => typeof agent?.id === "string").map((agent) => ({ id: agent.id, name: agent.name || agent.id, isDefault: agent.default === true }));
   }
   async listModels(agent, workspacePath) {
     const args = ["agent", "models", "--agent", agent, "--environment", "local"];
@@ -130633,8 +130633,9 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   }
   async handleMessage(message, key) {
     const target = this.targetFor(message);
-    const workspaces = await this.host.workspaces();
-    const settings = this.host.settings();
+    const workspaces = (await this.host.workspaces()).filter(
+      (item) => item.hostId === null || item.hostId === "local"
+    );
     let binding = this.host.store.getBinding(key);
     const boundPath = binding?.workspacePath;
     let workspace = boundPath ? workspaces.find((item) => item.path === boundPath) ?? null : null;
@@ -130645,7 +130646,9 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
     }
     if (!workspace) {
       const preferred = this.bot.workspaceId ? workspaces.find((item) => item.id === this.bot.workspaceId) : null;
-      workspace = preferred ?? workspaces.find((item) => item.kind === "folder") ?? workspaces[0] ?? null;
+      const focused = preferred ? null : await this.host.focusedWorkspace();
+      const focusedWorkspace = focused && !focused.remote ? workspaces.find((item) => item.id === focused.id) ?? null : null;
+      workspace = preferred ?? focusedWorkspace ?? workspaces.find((item) => item.kind === "folder") ?? workspaces[0] ?? null;
     }
     if (!workspace) {
       await this.api.sendCard(
@@ -130658,9 +130661,20 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
       ).catch(() => "");
       return;
     }
+    if (!binding && !this.bot.workspaceId) {
+      await this.api.sendCard(
+        target,
+        buildNoticeCard({
+          title: `\u8FD9\u6B21\u5728\u300C${workspace.name}\u300D\u91CC\u8DD1`,
+          body: `\u8FD9\u4E2A\u673A\u5668\u4EBA\u8FD8\u6CA1\u7ED1\u5B9A\u5DE5\u4F5C\u533A\uFF0C\u5148\u7528\u672C\u673A\u5DE5\u4F5C\u533A \`${workspace.path}\`\u3002
+\u53D1 \`/workspace <\u540D\u79F0>\` \u53EF\u4EE5\u6362\u3002`,
+          tone: "grey"
+        })
+      ).catch(() => void 0);
+    }
     const attachments = await this.saveAttachments(message);
     const quoted = await this.readQuoted(message);
-    const agent = binding?.agent || this.bot.agent || settings.defaultAgent;
+    const agent = binding?.agent || await this.host.resolveAgent(this.bot);
     const prompt = buildPrompt({
       bot: this.bot,
       isNewSession: !binding,
@@ -130672,6 +130686,10 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
       quoted,
       inGroup: message.chatType === "group"
     });
+    this.host.log(
+      "turn",
+      `${this.bot.name}: \u7528\u5DE5\u4F5C\u533A ${workspace.path} \xB7 Agent ${agent}${binding ? " \xB7 \u7EED\u63A5\u4F1A\u8BDD" : " \xB7 \u65B0\u4F1A\u8BDD"}`
+    );
     const release = await this.host.acquireSlot();
     try {
       await this.host.turn.run({
@@ -131238,6 +131256,7 @@ var TurnRunner = class {
       let lastCardSteps = "";
       let lastUpdateAt = 0;
       let readError = null;
+      let readErrorStreak = 0;
       const deadline = startedAt + settings.turnTimeoutSec * 1e3;
       const applyRead = /* @__PURE__ */ __name((read) => {
         const body2 = turnAnswer(read.entries, baseline);
@@ -131267,8 +131286,15 @@ var TurnRunner = class {
           }
         } catch (caught) {
           readError = errorText2(caught);
+          readErrorStreak += 1;
           log(`read failed: ${readError}`);
+          if (!answer && (readErrorStreak >= 3 || isFatalReadError(readError))) {
+            status = "error";
+            error = readError;
+            break;
+          }
         }
+        readErrorStreak = 0;
         if (waiterResult) {
           const settled = waiterResult;
           if (settled.ok) {
@@ -131426,6 +131452,12 @@ function withNote(card, note) {
   return card;
 }
 __name(withNote, "withNote");
+function isFatalReadError(message) {
+  return /stopped before it finished starting|unknown (agent )?session|no such session|session not found/i.test(
+    message
+  );
+}
+__name(isFatalReadError, "isFatalReadError");
 function errorText2(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -131502,6 +131534,7 @@ var BridgeService = class {
       await this.refreshSettings();
       this.orcaVersion = await this.cli.version();
       await pruneAttachments();
+      await Promise.all([this.agents(), this.workspaces(), this.focusedWorkspace()]);
       const bots = this.store.listBots();
       for (const bot of bots) {
         if (!bot.enabled) continue;
@@ -131617,7 +131650,8 @@ var BridgeService = class {
         name: workspace.name || workspace.path.split("/").filter(Boolean).pop() || workspace.id,
         path: workspace.path,
         branch: workspace.branch,
-        kind: workspace.kind
+        kind: workspace.kind,
+        hostId: workspace.hostId ?? null
       }));
       this.workspaceCache = { at: now, items };
       return items;
@@ -131626,16 +131660,18 @@ var BridgeService = class {
       return this.workspaceCache?.items ?? [];
     }
   }
-  /** What Orca calls the focused workspace; the panel labels the bots bound to it. */
+  /** What Orca calls the focused workspace; the panel points at 「this project」. */
   async focusedWorkspace() {
     try {
       const context = await this.orca.host.call("workspace.readContext", {});
       if (!context?.workspaceId) return null;
       const known = (await this.workspaces()).find((item) => item.id === context.workspaceId);
+      const remote = known ? known.hostId !== null && known.hostId !== "local" : false;
       return {
         id: context.workspaceId,
         name: known?.name ?? context.displayName,
-        path: known?.path ?? ""
+        path: known?.path ?? "",
+        remote
       };
     } catch {
       return null;
@@ -131657,6 +131693,17 @@ var BridgeService = class {
   }
   acquireSlot() {
     return this.slots.acquire();
+  }
+  /**
+   * Which agent a bot without its own choice should launch: the plugin setting when filled in,
+   * otherwise whichever agent Orca itself starts by default on this machine.
+   */
+  async resolveAgent(bot) {
+    if (bot.agent) return bot.agent;
+    const configured = this.settings().defaultAgent;
+    if (configured) return configured;
+    const installed = await this.cli.listInstalledAgents().catch(() => []);
+    return installed.find((agent) => agent.isDefault)?.id ?? installed[0]?.id ?? "codex";
   }
   // ---------------------------------------------------------------- panel API
   async snapshot() {
@@ -131837,13 +131884,14 @@ var BridgeService = class {
       }).then(async (result) => {
         clearTimeout(timeout);
         const domain = result.user_info?.tenant_brand === "lark" ? "lark" : input.domain;
+        const focused = await this.focusedWorkspace().catch(() => null);
         const bot = {
           id: newBotId(),
           name: input.name?.trim() || `Feishu ${result.client_id.slice(-4)}`,
           appId: result.client_id,
           domain,
           enabled: true,
-          workspaceId: null,
+          workspaceId: focused?.id ?? null,
           agent: null,
           model: null,
           effort: null,
@@ -131963,6 +132011,25 @@ async function pruneAttachments(maxAgeMs = 3 * 24 * 60 * 60 * 1e3) {
 }
 __name(pruneAttachments, "pruneAttachments");
 
+// src/shared/json.ts
+function jsonSafe(value) {
+  if (value === null || value === void 0) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.map((item) => jsonSafe(item));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item === void 0) continue;
+      if (typeof item === "function") continue;
+      out[key] = jsonSafe(item);
+    }
+    return out;
+  }
+  return null;
+}
+__name(jsonSafe, "jsonSafe");
+
 // src/worker.ts
 var service = null;
 function activate(orca) {
@@ -131983,19 +132050,25 @@ function activate(orca) {
   orca.settings.onDidChange(() => {
     void bridge.refreshSettings();
   });
-  orca.panels.handle("bridge.snapshot", async () => bridge.snapshot());
-  orca.panels.handle("bot.save", async ({ draft }) => bridge.saveBotDraft(draft));
-  orca.panels.handle("bot.remove", async ({ id }) => bridge.removeBot(id));
-  orca.panels.handle("bot.setEnabled", async ({ id, enabled }) => bridge.setBotEnabled(id, enabled));
-  orca.panels.handle("bot.test", async ({ id }) => bridge.testBot(id));
-  orca.panels.handle("bot.register.start", async ({ name, domain }) => bridge.startRegister({ name, domain }));
-  orca.panels.handle("bot.register.cancel", async () => bridge.cancelRegister());
-  orca.panels.handle("bridge.reconnect", async () => bridge.reconnectAll());
-  orca.panels.handle("bridge.stopAll", async () => ({ stopped: bridge.stopAllTurns() }));
-  orca.panels.handle("binding.forget", async ({ key }) => bridge.forgetBinding(key));
-  orca.panels.handle("run.stop", async ({ runId }) => bridge.stopRun(runId));
-  orca.panels.handle("runs.clear", async () => bridge.clearRuns());
-  orca.panels.handle("logs.clear", async () => bridge.clearLogs());
+  orca.panels.handle("bridge.snapshot", async () => jsonSafe(await bridge.snapshot()));
+  orca.panels.handle("bot.save", async ({ draft }) => jsonSafe(await bridge.saveBotDraft(draft)));
+  orca.panels.handle("bot.remove", async ({ id }) => jsonSafe(await bridge.removeBot(id)));
+  orca.panels.handle(
+    "bot.setEnabled",
+    async ({ id, enabled }) => jsonSafe(await bridge.setBotEnabled(id, enabled))
+  );
+  orca.panels.handle("bot.test", async ({ id }) => jsonSafe(await bridge.testBot(id)));
+  orca.panels.handle(
+    "bot.register.start",
+    async ({ name, domain }) => jsonSafe(await bridge.startRegister({ name, domain }))
+  );
+  orca.panels.handle("bot.register.cancel", async () => jsonSafe(bridge.cancelRegister()));
+  orca.panels.handle("bridge.reconnect", async () => jsonSafe(await bridge.reconnectAll()));
+  orca.panels.handle("bridge.stopAll", async () => jsonSafe({ stopped: bridge.stopAllTurns() }));
+  orca.panels.handle("binding.forget", async ({ key }) => jsonSafe(await bridge.forgetBinding(key)));
+  orca.panels.handle("run.stop", async ({ runId }) => jsonSafe(bridge.stopRun(runId)));
+  orca.panels.handle("runs.clear", async () => jsonSafe(await bridge.clearRuns()));
+  orca.panels.handle("logs.clear", async () => jsonSafe(bridge.clearLogs()));
   void bridge.start().catch((error) => {
     orca.log(`\u542F\u52A8\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`);
   });

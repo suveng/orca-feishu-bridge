@@ -312,6 +312,7 @@ function Overview({ data }: { data: Snapshot }) {
     <Stack gap="md">
       <Text size="xs" muted>
         当前项目：{focused ? focused.name : '（没有聚焦的工作区）'}
+        {focused?.remote ? '（在远程主机上，回合只能在本地工作区跑）' : ''}
       </Text>
       {data.bots.length === 0 ? (
         <EmptyState
@@ -361,7 +362,8 @@ function Overview({ data }: { data: Snapshot }) {
               {bot.secretSet ? null : <Badge tone="danger">缺 Secret</Badge>}
             </Row>
             <Text size="xs" muted>
-              工作区：{workspaceName(data, bot.workspaceId) || '首个工作区'} · Agent：{bot.agent || data.settings.defaultAgent}
+              工作区：{workspaceName(data, bot.workspaceId) || focused?.name || '当前项目'} · Agent：
+              {bot.agent || String(data.settings.defaultAgent || '') || 'Orca 默认'}
             </Text>
             <Row gap="xs">
               <Button
@@ -443,7 +445,9 @@ function Overview({ data }: { data: Snapshot }) {
 function Bots({ data }: { data: Snapshot }) {
   const current = read(form)
   const pending = read(busy)
-  const workspaces = data.workspaces
+  const workspaces = data.workspaces.filter(
+    (workspace) => workspace.hostId === null || workspace.hostId === 'local'
+  )
   const AUTO = '__auto__'
   const agentOptions = [
     { value: AUTO, label: '跟随插件默认' },

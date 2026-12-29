@@ -5,6 +5,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { BotDraft } from './shared/types.ts'
 import { BridgeService } from './bridge/service.ts'
+import { jsonSafe } from './shared/json.ts'
 
 let service: BridgeService | null = null
 
@@ -30,19 +31,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     void bridge.refreshSettings()
   })
 
-  orca.panels.handle('bridge.snapshot', async () => bridge.snapshot())
-  orca.panels.handle('bot.save', async ({ draft }) => bridge.saveBotDraft(draft as BotDraft))
-  orca.panels.handle('bot.remove', async ({ id }) => bridge.removeBot(id))
-  orca.panels.handle('bot.setEnabled', async ({ id, enabled }) => bridge.setBotEnabled(id, enabled))
-  orca.panels.handle('bot.test', async ({ id }) => bridge.testBot(id))
-  orca.panels.handle('bot.register.start', async ({ name, domain }) => bridge.startRegister({ name, domain }))
-  orca.panels.handle('bot.register.cancel', async () => bridge.cancelRegister())
-  orca.panels.handle('bridge.reconnect', async () => bridge.reconnectAll())
-  orca.panels.handle('bridge.stopAll', async () => ({ stopped: bridge.stopAllTurns() }))
-  orca.panels.handle('binding.forget', async ({ key }) => bridge.forgetBinding(key))
-  orca.panels.handle('run.stop', async ({ runId }) => bridge.stopRun(runId))
-  orca.panels.handle('runs.clear', async () => bridge.clearRuns())
-  orca.panels.handle('logs.clear', async () => bridge.clearLogs())
+  // Every answer is sanitized: Orca refuses a `plugin.request` result that is not plain JSON.
+  orca.panels.handle('bridge.snapshot', async () => jsonSafe(await bridge.snapshot()))
+  orca.panels.handle('bot.save', async ({ draft }) => jsonSafe(await bridge.saveBotDraft(draft as BotDraft)))
+  orca.panels.handle('bot.remove', async ({ id }) => jsonSafe(await bridge.removeBot(id)))
+  orca.panels.handle('bot.setEnabled', async ({ id, enabled }) =>
+    jsonSafe(await bridge.setBotEnabled(id, enabled))
+  )
+  orca.panels.handle('bot.test', async ({ id }) => jsonSafe(await bridge.testBot(id)))
+  orca.panels.handle('bot.register.start', async ({ name, domain }) =>
+    jsonSafe(await bridge.startRegister({ name, domain }))
+  )
+  orca.panels.handle('bot.register.cancel', async () => jsonSafe(bridge.cancelRegister()))
+  orca.panels.handle('bridge.reconnect', async () => jsonSafe(await bridge.reconnectAll()))
+  orca.panels.handle('bridge.stopAll', async () => jsonSafe({ stopped: bridge.stopAllTurns() }))
+  orca.panels.handle('binding.forget', async ({ key }) => jsonSafe(await bridge.forgetBinding(key)))
+  orca.panels.handle('run.stop', async ({ runId }) => jsonSafe(bridge.stopRun(runId)))
+  orca.panels.handle('runs.clear', async () => jsonSafe(await bridge.clearRuns()))
+  orca.panels.handle('logs.clear', async () => jsonSafe(bridge.clearLogs()))
 
   void bridge.start().catch((error: unknown) => {
     orca.log(`启动失败：${error instanceof Error ? error.message : String(error)}`)

@@ -201,6 +201,7 @@ export class TurnRunner {
       let lastCardSteps = ''
       let lastUpdateAt = 0
       let readError: string | null = null
+      let readErrorStreak = 0
       const deadline = startedAt + settings.turnTimeoutSec * 1000
 
       const applyRead = (read: OrcaReadResult): void => {
@@ -233,8 +234,17 @@ export class TurnRunner {
           }
         } catch (caught) {
           readError = errorText(caught)
+          readErrorStreak += 1
           log(`read failed: ${readError}`)
+          // A chat that died while starting never produces an answer; waiting out the whole
+          // turn timeout would just leave the person staring at a card.
+          if (!answer && (readErrorStreak >= 3 || isFatalReadError(readError))) {
+            status = 'error'
+            error = readError
+            break
+          }
         }
+        readErrorStreak = 0
 
         if (waiterResult) {
           const settled = waiterResult as { ok: boolean; status: string }
@@ -410,6 +420,12 @@ function withNote(card: Record<string, unknown>, note: string): Record<string, u
   if (!body?.elements) return card
   body.elements.push({ tag: 'markdown', element_id: 'note', content: `<font color='grey'>${note}</font>` })
   return card
+}
+
+function isFatalReadError(message: string): boolean {
+  return /stopped before it finished starting|unknown (agent )?session|no such session|session not found/i.test(
+    message
+  )
 }
 
 function errorText(error: unknown): string {

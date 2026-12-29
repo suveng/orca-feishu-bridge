@@ -87,7 +87,7 @@ const ready: Snapshot = {
     { at: 0, level: 'warn', scope: 'bridge', message: '读取工作区失败 timeout' }
   ],
   stats: { turns: 12, errors: 1, lastError: '读取工作区失败 timeout' },
-  workspaces: [{ id: 'folder:1', name: 'app', path: '/Users/me/code/app', branch: 'main', kind: 'folder' }],
+  workspaces: [{ id: 'folder:1', name: 'app', path: '/Users/me/code/app', branch: 'main', kind: 'folder', hostId: 'local' }],
   agents: [{ id: 'pi', name: 'Pi' }],
   settings: {
     defaultAgent: 'pi',
@@ -99,7 +99,7 @@ const ready: Snapshot = {
     debugLog: false
   },
   orcaVersion: '1.4.324',
-  focusedWorkspace: { id: 'folder:1', name: 'app', path: '/Users/me/code/app' },
+  focusedWorkspace: { id: 'folder:1', name: 'app', path: '/Users/me/code/app', remote: false },
   register: null
 }
 

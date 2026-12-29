@@ -51,14 +51,18 @@
         "command": "feishu.status"
       }
     ],
-    "events": [{ "on": "agent.status.changed" }],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
     "settings": [
       {
         "key": "defaultAgent",
         "title": "默认 Agent",
-        "description": "机器人没有单独指定 agent 时用它启动 Orca 会话。",
+        "description": "留空 = 用 Orca 当前的默认 Agent；也可以填 codex / pi / claude 等。",
         "type": "string",
-        "default": "codex"
+        "default": ""
       },
       {
         "key": "turnTimeoutSec",
@@ -111,11 +115,23 @@
     ]
   },
   "capabilities": [
-    { "kind": "storage:own" },
-    { "kind": "secrets:own" },
-    { "kind": "settings:own" },
-    { "kind": "notifications:show" },
-    { "kind": "workspace:read" },
-    { "kind": "agent:read" }
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
   ]
 }

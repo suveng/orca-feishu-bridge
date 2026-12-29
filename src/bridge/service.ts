@@ -105,6 +105,8 @@ export class BridgeService implements BotHost {
       await this.refreshSettings()
       this.orcaVersion = await this.cli.version()
       await pruneAttachments()
+      // Warm the caches a panel's first snapshot reads, so the panel opens on data, not a spinner.
+      await Promise.all([this.agents(), this.workspaces(), this.focusedWorkspace()])
       const bots = this.store.listBots()
       for (const bot of bots) {
         if (!bot.enabled) continue
@@ -233,7 +235,8 @@ export class BridgeService implements BotHost {
         name: workspace.name || workspace.path.split('/').filter(Boolean).pop() || workspace.id,
         path: workspace.path,
         branch: workspace.branch,
-        kind: workspace.kind
+        kind: workspace.kind,
+        hostId: workspace.hostId ?? null
       }))
       this.workspaceCache = { at: now, items }
       return items
@@ -243,16 +246,18 @@ export class BridgeService implements BotHost {
     }
   }
 
-  /** What Orca calls the focused workspace; the panel labels the bots bound to it. */
-  async focusedWorkspace(): Promise<{ id: string; name: string; path: string } | null> {
+  /** What Orca calls the focused workspace; the panel points at 「this project」. */
+  async focusedWorkspace(): Promise<{ id: string; name: string; path: string; remote: boolean } | null> {
     try {
       const context = await this.orca.host.call('workspace.readContext', {})
       if (!context?.workspaceId) return null
       const known = (await this.workspaces()).find((item) => item.id === context.workspaceId)
+      const remote = known ? known.hostId !== null && known.hostId !== 'local' : false
       return {
         id: context.workspaceId,
         name: known?.name ?? context.displayName,
-        path: known?.path ?? ''
+        path: known?.path ?? '',
+        remote
       }
     } catch {
       return null
@@ -278,6 +283,18 @@ export class BridgeService implements BotHost {
 
   acquireSlot(): Promise<() => void> {
     return this.slots.acquire()
+  }
+
+  /**
+   * Which agent a bot without its own choice should launch: the plugin setting when filled in,
+   * otherwise whichever agent Orca itself starts by default on this machine.
+   */
+  async resolveAgent(bot: BotConfig): Promise<string> {
+    if (bot.agent) return bot.agent
+    const configured = this.settings().defaultAgent
+    if (configured) return configured
+    const installed = await this.cli.listInstalledAgents().catch(() => [])
+    return installed.find((agent) => agent.isDefault)?.id ?? installed[0]?.id ?? 'codex'
   }
 
   // ---------------------------------------------------------------- panel API
@@ -475,13 +492,14 @@ export class BridgeService implements BotHost {
         .then(async (result) => {
           clearTimeout(timeout)
           const domain: FeishuDomain = result.user_info?.tenant_brand === 'lark' ? 'lark' : input.domain
+          const focused = await this.focusedWorkspace().catch(() => null)
           const bot: BotConfig = {
             id: newBotId(),
             name: input.name?.trim() || `Feishu ${result.client_id.slice(-4)}`,
             appId: result.client_id,
             domain,
             enabled: true,
-            workspaceId: null,
+            workspaceId: focused?.id ?? null,
             agent: null,
             model: null,
             effort: null,

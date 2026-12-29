@@ -136,6 +136,8 @@ export type WorkspaceOption = {
   path: string
   branch: string | null
   kind: 'worktree' | 'folder'
+  /** `local`, `ssh:…`, `runtime:…`, or null. Only local ones can host a turn. */
+  hostId: string | null
 }
 
 export type AgentOption = { id: string; name: string }
@@ -151,8 +153,11 @@ export type Snapshot = {
   agents: AgentOption[]
   settings: Record<string, number | string | boolean>
   orcaVersion: string | null
-  /** The Orca workspace the person is looking at, so the panel can cool on 「this project」. */
-  focusedWorkspace: { id: string; name: string; path: string } | null
+  /**
+   * The Orca workspace the person is looking at, so the panel can point at 「this project」.
+   * `remote` is true when it lives on another host; a turn can only run in a local one.
+   */
+  focusedWorkspace: { id: string; name: string; path: string; remote: boolean } | null
   /** The Feishu app-creation link while one is waiting for confirmation. */
   register: { url: string; domain: FeishuDomain; startedAt: number } | null
 }
