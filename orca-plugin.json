@@ -1,0 +1,121 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "orca-feishu-bridge",
+  "name": "Feishu Agent Bridge",
+  "version": "0.1.0",
+  "description": "在飞书 / Lark 里直接和 Orca 的 Coding Agent 对话：长连接接入、按私聊/群/话题分会话、流式卡片回复、停止按钮、附件落盘、斜杠指令。",
+  "repository": "https://github.com/suveng/orca-feishu-bridge",
+  "license": "MIT",
+  "author": {
+    "name": "suveng",
+    "url": "https://github.com/suveng"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "feishu",
+        "title": "Feishu",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "feishu.status",
+        "title": "Feishu Bridge: 连接状态"
+      },
+      {
+        "id": "feishu.reconnect",
+        "title": "Feishu Bridge: 重连全部机器人"
+      },
+      {
+        "id": "feishu.stopAll",
+        "title": "Feishu Bridge: 停止全部进行中的回合"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "feishu-status",
+        "text": "Feishu",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Feishu Agent Bridge",
+        "command": "feishu.status"
+      }
+    ],
+    "events": [{ "on": "agent.status.changed" }],
+    "settings": [
+      {
+        "key": "defaultAgent",
+        "title": "默认 Agent",
+        "description": "机器人没有单独指定 agent 时用它启动 Orca 会话。",
+        "type": "string",
+        "default": "codex"
+      },
+      {
+        "key": "turnTimeoutSec",
+        "title": "单轮超时（秒）",
+        "description": "一轮回复最多等多久；到点后在飞书卡片上标记超时，Orca 里的会话不受影响。",
+        "type": "integer",
+        "default": 1800,
+        "minimum": 60,
+        "maximum": 7200
+      },
+      {
+        "key": "maxConcurrent",
+        "title": "并发回合上限",
+        "description": "同时进行的飞书回合数；超出后按会话排队。",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 12
+      },
+      {
+        "key": "pollIntervalMs",
+        "title": "流式刷新间隔（毫秒）",
+        "description": "多久读一次 Orca 会话并把新内容推进卡片；越小越跟手，接口压力越大。",
+        "type": "integer",
+        "default": 1500,
+        "minimum": 800,
+        "maximum": 6000
+      },
+      {
+        "key": "cardStreaming",
+        "title": "流式卡片",
+        "description": "开启后用 CardKit 流式卡片逐字打印；关闭则每次整卡刷新。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyNeedsInput",
+        "title": "Agent 需要人时提醒",
+        "description": "Orca 里 agent 进入 blocked/waiting 时在飞书发一张提醒卡。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "debugLog",
+        "title": "详细日志",
+        "description": "把消息、连接和轮次的细节写进插件日志。",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" }
+  ]
+}

@@ -1,0 +1,592 @@
+/**
+ * The bridge's control room: bots in, bots out, settings, the log ring, slots and the panel API.
+ *
+ * The worker's `activate` owns one `BridgeService`; the panel only ever talks to it through
+ * `plugin.request`.
+ */
+import { buildNoticeCard } from '../feishu/card.ts'
+import { FeishuApi, FeishuError } from '../feishu/api.ts'
+import { OrcaCli } from '../orca/cli.ts'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { boolSetting, clampNumber, parseList } from '../shared/text.ts'
+import type {
+  AgentOption,
+  Binding,
+  BotConfig,
+  BotDraft,
+  BotView,
+  BridgeStats,
+  FeishuDomain,
+  LogLevel,
+  LogLine,
+  RunRecord,
+  Snapshot,
+  WorkspaceOption
+} from '../shared/types.ts'
+import { rm, readdir, stat } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { BotRuntime, describeError, type BotHost, type BotSettings } from './bot.ts'
+import { newBotId, BridgeStore } from './store.ts'
+import { TurnRunner } from './turn.ts'
+
+const LOG_CAPACITY = 200
+const WORKSPACE_TTL_MS = 15_000
+const AGENT_TTL_MS = 60_000
+const CHANGE_DEBOUNCE_MS = 250
+
+type SdkModule = typeof import('@larksuiteoapi/node-sdk')
+
+function errText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Bounds how many turns run at once; the rest wait in their conversation's queue. */
+class Slots {
+  private active = 0
+  private readonly waiting: (() => void)[] = []
+  private max: () => number
+
+  constructor(max: () => number) {
+    this.max = max
+  }
+
+  async acquire(): Promise<() => void> {
+    if (this.active < Math.max(1, this.max())) {
+      this.active += 1
+      return this.release
+    }
+    await new Promise<void>((resolve) => this.waiting.push(resolve))
+    this.active += 1
+    return this.release
+  }
+
+  private release = (): void => {
+    this.active = Math.max(0, this.active - 1)
+    const next = this.waiting.shift()
+    if (next) next()
+  }
+}
+
+export class BridgeService implements BotHost {
+  readonly store: BridgeStore
+  readonly cli: OrcaCli
+  readonly turn: TurnRunner
+  private readonly orca: OrcaWorkerApi
+  private readonly runtimes = new Map<string, BotRuntime>()
+  private readonly slots = new Slots(() => this.settings().maxConcurrent)
+  private logs: LogLine[] = []
+  private cachedSettings: Record<string, string | number | boolean> = {}
+  private workspaceCache: { at: number; items: WorkspaceOption[] } | null = null
+  private agentCache: { at: number; items: AgentOption[] } | null = null
+  private orcaVersion: string | null = null
+  private changeTimer: ReturnType<typeof setTimeout> | null = null
+  private registerController: AbortController | null = null
+  private registerUrl: { url: string; domain: FeishuDomain; startedAt: number } | null = null
+
+  constructor(orca: OrcaWorkerApi) {
+    this.orca = orca
+    this.store = new BridgeStore(orca)
+    this.cli = new OrcaCli((message) => this.log('cli', message))
+    this.turn = new TurnRunner({
+      cli: this.cli,
+      store: this.store,
+      settings: () => this.settings(),
+      log: (scope, message) => this.log(scope, message),
+      onRunChange: () => this.changed()
+    })
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async start(): Promise<void> {
+    try {
+      await this.store.load()
+      await this.refreshSettings()
+      this.orcaVersion = await this.cli.version()
+      await pruneAttachments()
+      const bots = this.store.listBots()
+      for (const bot of bots) {
+        if (!bot.enabled) continue
+        await this.startBot(bot)
+      }
+      this.log('bridge', `已启动，${bots.filter((bot) => bot.enabled).length} 个机器人启用`)
+      await this.statusBar()
+    } finally {
+      this.changed()
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.registerController?.abort()
+    this.registerController = null
+    this.registerUrl = null
+    this.turn.stopAll()
+    for (const runtime of this.runtimes.values()) {
+      await runtime.stop().catch(() => undefined)
+    }
+    this.runtimes.clear()
+  }
+
+  private async startBot(bot: BotConfig): Promise<void> {
+    await this.stopBot(bot.id)
+    if (!bot.enabled) return
+    const secret = await this.store.secretFor(bot.id)
+    if (!secret) {
+      this.log('bot', `${bot.name}: 缺少 App Secret，未连接`, 'warn')
+      return
+    }
+    const api = new FeishuApi({ appId: bot.appId, appSecret: secret, domain: bot.domain })
+    const runtime = new BotRuntime(bot, this, api, secret)
+    this.runtimes.set(bot.id, runtime)
+    try {
+      await runtime.start()
+    } catch (error) {
+      this.log('bot', `${bot.name}: 启动失败 ${errText(error)}`, 'error')
+    }
+    this.changed()
+  }
+
+  private async stopBot(id: string): Promise<void> {
+    const runtime = this.runtimes.get(id)
+    if (!runtime) return
+    this.runtimes.delete(id)
+    await runtime.stop().catch(() => undefined)
+    this.changed()
+  }
+
+  runtimeFor(id: string): BotRuntime | null {
+    return this.runtimes.get(id) ?? null
+  }
+
+  // ---------------------------------------------------------------- BotHost
+
+  settings(): BotSettings {
+    const raw = this.cachedSettings
+    return {
+      defaultAgent: typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'codex',
+      cardStreaming: boolSetting(raw.cardStreaming, true),
+      pollIntervalMs: clampNumber(raw.pollIntervalMs, 1500, 800, 6000),
+      turnTimeoutSec: clampNumber(raw.turnTimeoutSec, 1800, 60, 7200),
+      maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
+      debugLog: boolSetting(raw.debugLog, false),
+      notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true)
+    }
+  }
+
+  async refreshSettings(): Promise<void> {
+    try {
+      const values = await this.orca.settings.get()
+      const next: Record<string, string | number | boolean> = {}
+      for (const [key, value] of Object.entries(values)) {
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+          next[key] = value
+        }
+      }
+      this.cachedSettings = next
+    } catch (error) {
+      this.log('bridge', `读取设置失败 ${errText(error)}`, 'warn')
+    }
+  }
+
+  log(scope: string, message: string, level: LogLevel = 'info'): void {
+    const line: LogLine = { at: Date.now(), level, scope, message }
+    this.logs = [line, ...this.logs].slice(0, LOG_CAPACITY)
+    try {
+      this.orca.log(`[${scope}] ${message}`)
+    } catch {
+      /* logging must never throw */
+    }
+    this.changed()
+  }
+
+  changed(): void {
+    if (this.changeTimer) return
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null
+      this.orca.panels.post('bridge.changed', { at: Date.now() })
+      void this.statusBar()
+    }, CHANGE_DEBOUNCE_MS)
+    this.changeTimer.unref?.()
+  }
+
+  private async statusBar(): Promise<void> {
+    const bots = this.store.listBots().filter((bot) => bot.enabled)
+    const connected = bots.filter((bot) => this.runtimes.get(bot.id)?.getStatus().state === 'connected')
+    const busy = [...this.runtimes.values()].filter((runtime) => runtime.isBusy()).length
+    const text = bots.length === 0 ? 'Feishu' : `Feishu ${connected.length}/${bots.length}${busy ? ` · ${busy}` : ''}`
+    const tone = bots.length === 0 ? 'neutral' : connected.length === bots.length ? 'success' : 'warning'
+    try {
+      await this.orca.host.call('statusBar.update', { id: 'feishu-status', text, tone, tooltip: tooltipFor(bots.length, connected.length, busy) })
+    } catch {
+      /* older Orca without the item, or the item is not there yet */
+    }
+  }
+
+  async workspaces(): Promise<WorkspaceOption[]> {
+    const now = Date.now()
+    if (this.workspaceCache && now - this.workspaceCache.at < WORKSPACE_TTL_MS) return this.workspaceCache.items
+    try {
+      const answer = await this.orca.host.call('workspace.list', {})
+      const items: WorkspaceOption[] = answer.workspaces.map((workspace) => ({
+        id: workspace.id,
+        name: workspace.name || workspace.path.split('/').filter(Boolean).pop() || workspace.id,
+        path: workspace.path,
+        branch: workspace.branch,
+        kind: workspace.kind
+      }))
+      this.workspaceCache = { at: now, items }
+      return items
+    } catch (error) {
+      this.log('bridge', `读取工作区失败 ${errText(error)}`, 'warn')
+      return this.workspaceCache?.items ?? []
+    }
+  }
+
+  async agents(): Promise<AgentOption[]> {
+    const now = Date.now()
+    if (this.agentCache && now - this.agentCache.at < AGENT_TTL_MS) return this.agentCache.items
+    const listed = await this.cli.listInstalledAgents().catch(() => [])
+    const items = listed.map((agent) => ({ id: agent.id, name: agent.name || agent.id }))
+    this.agentCache = { at: now, items }
+    return items
+  }
+
+  async notify(title: string, body: string): Promise<void> {
+    try {
+      await this.orca.host.call('notifications.show', { title, body })
+    } catch {
+      /* notifications are best effort */
+    }
+  }
+
+  acquireSlot(): Promise<() => void> {
+    return this.slots.acquire()
+  }
+
+  // ---------------------------------------------------------------- panel API
+
+  async snapshot(): Promise<Snapshot> {
+    const [workspaces, agents] = await Promise.all([this.workspaces(), this.agents()])
+    const bots: BotView[] = []
+    for (const bot of this.store.listBots()) {
+      const runtime = this.runtimes.get(bot.id)
+      const identity = runtime?.getIdentity()
+      bots.push({
+        ...bot,
+        secretSet: await this.store.hasSecret(bot.id),
+        status: runtime?.getStatus() ?? { state: 'off', since: 0 },
+        botName: identity?.name ?? null,
+        botOpenId: identity?.openId ?? null
+      })
+    }
+    return {
+      bots,
+      bindings: this.store.listBindings(),
+      runs: this.store.listRuns(),
+      logs: this.logs.slice(0, LOG_CAPACITY),
+      stats: this.store.getStats(),
+      workspaces,
+      agents,
+      settings: { ...this.settings() },
+      orcaVersion: this.orcaVersion,
+      register: this.registerUrl
+    }
+  }
+
+  async saveBotDraft(draft: BotDraft): Promise<{ ok: boolean; id?: string; error?: string }> {
+    try {
+      const existing = draft.id ? this.store.getBot(draft.id) : null
+      const secret = draft.appSecret?.trim()
+      if (!existing && !secret) return { ok: false, error: '新建机器人需要 App Secret' }
+      const id = existing?.id ?? newBotId()
+      const bot: BotConfig = {
+        id,
+        name: draft.name.trim() || draft.appId.trim(),
+        appId: draft.appId.trim(),
+        domain: draft.domain,
+        enabled: draft.enabled,
+        workspaceId: draft.workspaceId,
+        agent: draft.agent?.trim() || null,
+        model: draft.model?.trim() || null,
+        effort: draft.effort?.trim() || null,
+        groupTrigger: draft.groupTrigger,
+        keywords: parseList(draft.keywords),
+        allowSenders: parseList(draft.allowSenders),
+        allowChats: parseList(draft.allowChats),
+        sessionScope: draft.sessionScope,
+        systemPrompt: draft.systemPrompt,
+        createdAt: existing?.createdAt ?? Date.now()
+      }
+      if (!bot.appId) return { ok: false, error: 'App ID 不能为空' }
+      await this.store.saveBot(bot, secret || undefined)
+      if (bot.enabled) await this.startBot(bot)
+      else await this.stopBot(bot.id)
+      this.log('bridge', `${existing ? '更新' : '新增'}机器人 ${bot.name}（${bot.appId}）`)
+      return { ok: true, id }
+    } catch (error) {
+      return { ok: false, error: errText(error) }
+    }
+  }
+
+  async removeBot(id: string): Promise<{ ok: boolean; error?: string }> {
+    await this.stopBot(id)
+    await this.store.removeBot(id)
+    this.log('bridge', `已删除机器人 ${id}`)
+    return { ok: true }
+  }
+
+  async setBotEnabled(id: string, enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+    const bot = this.store.getBot(id)
+    if (!bot) return { ok: false, error: '机器人不存在' }
+    const next = { ...bot, enabled }
+    await this.store.saveBot(next)
+    if (enabled) await this.startBot(next)
+    else await this.stopBot(id)
+    this.changed()
+    return { ok: true }
+  }
+
+  async testBot(id: string): Promise<{ ok: boolean; detail: string }> {
+    const bot = this.store.getBot(id)
+    if (!bot) return { ok: false, detail: '机器人不存在' }
+    const secret = await this.store.secretFor(id)
+    if (!secret) return { ok: false, detail: '还没有保存 App Secret' }
+    const api = new FeishuApi({ appId: bot.appId, appSecret: secret, domain: bot.domain })
+    try {
+      const info = await api.botInfo()
+      return { ok: true, detail: info.name ? `已连通：${info.name}` : '已连通' }
+    } catch (error) {
+      return { ok: false, detail: error instanceof FeishuError ? error.message : errText(error) }
+    }
+  }
+
+  async reconnectAll(): Promise<{ ok: boolean; restarted: number }> {
+    let restarted = 0
+    for (const bot of this.store.listBots()) {
+      if (!bot.enabled) continue
+      await this.startBot(bot)
+      restarted += 1
+    }
+    return { ok: true, restarted }
+  }
+
+  stopAllTurns(): number {
+    return this.turn.stopAll()
+  }
+
+  async forgetBinding(key: string): Promise<{ ok: boolean }> {
+    await this.store.forgetBinding(key)
+    this.changed()
+    return { ok: true }
+  }
+
+  stopRun(runId: string): { ok: boolean; error?: string } {
+    return this.turn.stop(runId) ? { ok: true } : { ok: false, error: '这一轮已经结束' }
+  }
+
+  async clearRuns(): Promise<{ ok: boolean }> {
+    await this.store.clearRuns()
+    this.changed()
+    return { ok: true }
+  }
+
+  clearLogs(): { ok: boolean } {
+    this.logs = []
+    this.changed()
+    return { ok: true }
+  }
+
+  // ---------------------------------------------------------------- Feishu app registration
+
+  /**
+   * Feishu's app-creation flow: the URL is opened in a browser (or scanned), the person confirms,
+   * and the SDK returns the new app's credentials. The bot is added and started automatically.
+   */
+  async startRegister(input: { name?: string; domain: FeishuDomain }): Promise<{ ok: boolean; url?: string; error?: string }> {
+    if (this.registerController) this.registerController.abort()
+    const controller = new AbortController()
+    this.registerController = controller
+    let sdk: SdkModule
+    try {
+      sdk = (await import('@larksuiteoapi/node-sdk')) as SdkModule
+    } catch (error) {
+      return { ok: false, error: `无法加载飞书 SDK：${errText(error)}` }
+    }
+
+    const urlPromise = new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('等待授权链接超时')), 30_000)
+      timeout.unref?.()
+      const accountDomain = input.domain === 'lark' ? 'accounts.larksuite.com' : 'accounts.feishu.cn'
+      void sdk
+        .registerApp({
+          domain: accountDomain,
+          larkDomain: 'accounts.larksuite.com',
+          source: 'orca-feishu-bridge',
+          signal: controller.signal,
+          appPreset: {
+            name: input.name?.trim() || 'Orca Bridge ({user})',
+            desc: '把飞书消息接进 Orca 的 Coding Agent'
+          },
+          addons: {
+            scopes: {
+              tenant: [
+                'im:message',
+                'im:chat:read',
+                'im:message.p2p_msg:readonly',
+                'im:message.group_at_msg:readonly',
+                'im:message:send_as_bot',
+                'im:resource',
+                'cardkit:card:write'
+              ]
+            },
+            events: { items: { tenant: ['im.message.receive_v1'] } },
+            callbacks: { items: ['card.action.trigger'] }
+          },
+          onQRCodeReady: ({ url }) => {
+            clearTimeout(timeout)
+            this.registerUrl = { url, domain: input.domain, startedAt: Date.now() }
+            this.orca.panels.post('bot.register.update', { status: 'waiting', url })
+            this.changed()
+            resolve(url)
+          }
+        })
+        .then(async (result) => {
+          clearTimeout(timeout)
+          const domain: FeishuDomain = result.user_info?.tenant_brand === 'lark' ? 'lark' : input.domain
+          const bot: BotConfig = {
+            id: newBotId(),
+            name: input.name?.trim() || `Feishu ${result.client_id.slice(-4)}`,
+            appId: result.client_id,
+            domain,
+            enabled: true,
+            workspaceId: null,
+            agent: null,
+            model: null,
+            effort: null,
+            groupTrigger: 'mention',
+            keywords: [],
+            allowSenders: result.user_info?.open_id ? [result.user_info.open_id] : [],
+            allowChats: [],
+            sessionScope: 'thread',
+            systemPrompt: '',
+            createdAt: Date.now()
+          }
+          await this.store.saveBot(bot, result.client_secret)
+          this.registerUrl = null
+          this.registerController = null
+          this.orca.panels.post('bot.register.update', {
+            status: 'success',
+            message: `已添加 ${bot.name}（${bot.appId}）`
+          })
+          this.log('bridge', `扫码创建成功：${bot.name}（${bot.appId}）`)
+          await this.startBot(bot)
+        })
+        .catch((error: unknown) => {
+          clearTimeout(timeout)
+          this.registerUrl = null
+          this.registerController = null
+          const message = controller.signal.aborted ? '已取消' : errText(error)
+          this.orca.panels.post('bot.register.update', { status: 'error', message })
+          this.log('bridge', `扫码创建失败：${message}`, 'warn')
+          reject(error)
+        })
+    })
+
+    try {
+      const url = await urlPromise
+      return { ok: true, url }
+    } catch (error) {
+      return { ok: false, error: errText(error) }
+    }
+  }
+
+  cancelRegister(): { ok: boolean } {
+    this.registerController?.abort()
+    this.registerController = null
+    this.registerUrl = null
+    this.changed()
+    return { ok: true }
+  }
+
+  // ---------------------------------------------------------------- Orca events
+
+  /**
+   * An agent that needs a person is worth a Feishu message: the card names the workspace and says
+   * to answer in Orca. A plugin cannot press an agent's approval prompt for it.
+   */
+  async handleAgentStatus(payload: {
+    sessionId?: string
+    state?: string
+    workspaceId?: string | null
+    title?: string
+  }): Promise<void> {
+    const state = payload.state
+    if (state !== 'blocked' && state !== 'waiting') return
+    if (!this.settings().notifyNeedsInput) return
+    const sessionId = payload.sessionId
+    if (!sessionId) return
+    const binding = this.store.listBindings().find((item) => item.orcaSessionId === sessionId)
+    if (!binding) return
+    const runtime = this.runtimes.get(binding.botId)
+    if (!runtime) return
+    const card = buildNoticeCard({
+      title: 'Orca · 需要你确认',
+      body: `会话 \`${sessionId}\` 在等你处理（${state === 'blocked' ? 'blocked' : 'waiting'}）。\n工作区：**${binding.workspacePath}**\n请到 Orca 里回答它的确认提示；飞书这边无法替你点。`,
+      tone: 'orange'
+    })
+    await runtime.sendNotice(binding.chatId, card).catch((error: unknown) => {
+      this.log('bridge', `发送确认提醒失败 ${errText(error)}`, 'warn')
+    })
+    await this.notify('Orca 需要你确认', `会话 ${sessionId} 在等你处理`)
+  }
+
+  /** Quick look for the command palette: one line per bot. */
+  describe(): string {
+    const bots = this.store.listBots()
+    if (bots.length === 0) return 'Feishu Bridge：还没有机器人。打开 Feishu 面板添加。'
+    const lines = bots.map((bot) => {
+      const runtime = this.runtimes.get(bot.id)
+      const status = runtime?.getStatus()
+      const state = status ? status.state : bot.enabled ? 'off' : 'disabled'
+      return `${bot.name}（${bot.appId}）：${state}`
+    })
+    return [`Feishu Bridge：${this.turn.runningIds().length} 个回合进行中`, ...lines].join('\n')
+  }
+
+}
+
+function tooltipFor(total: number, connected: number, busy: number): string {
+  if (total === 0) return 'Feishu Agent Bridge：还没有机器人'
+  const parts = [`${connected}/${total} 个机器人已连接`]
+  if (busy) parts.push(`${busy} 个回合进行中`)
+  return parts.join(' · ')
+}
+
+/** Downloaded Feishu attachments live under the temp dir; keep a few days, then drop them. */
+async function pruneAttachments(maxAgeMs = 3 * 24 * 60 * 60 * 1000): Promise<void> {
+  const root = path.join(os.tmpdir(), 'orca-feishu-bridge')
+  let bots: string[]
+  try {
+    bots = await readdir(root)
+  } catch {
+    return
+  }
+  const cutoff = Date.now() - maxAgeMs
+  for (const botId of bots) {
+    const botDir = path.join(root, botId)
+    let conversations: string[]
+    try {
+      conversations = await readdir(botDir)
+    } catch {
+      continue
+    }
+    for (const conversation of conversations) {
+      const dir = path.join(botDir, conversation)
+      const info = await stat(dir).catch(() => null)
+      if (info && info.mtimeMs < cutoff) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+  }
+}

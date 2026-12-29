@@ -1,0 +1,768 @@
+/**
+ * The plugin's sidebar panel: everything is drawn with Orca's own components, so it follows the
+ * app theme and needs no build step (Orca compiles this TSX when it loads it).
+ */
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Card,
+  CodeView,
+  Collapsible,
+  EmptyState,
+  Heading,
+  Input,
+  List,
+  ListItem,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  Select,
+  Separator,
+  set,
+  shell,
+  Spinner,
+  Stack,
+  Switch,
+  Tabs,
+  Tab,
+  Text,
+  Textarea,
+  update,
+  type PanelContext
+} from 'orca'
+import type {
+  BotDraft,
+  BotView,
+  FeishuDomain,
+  GroupTrigger,
+  RunRecord,
+  SessionScope,
+  Snapshot
+} from './shared/types.ts'
+
+type Form = {
+  id: string | null
+  name: string
+  appId: string
+  appSecret: string
+  domain: FeishuDomain
+  enabled: boolean
+  workspaceId: string
+  agent: string
+  model: string
+  effort: string
+  groupTrigger: GroupTrigger
+  keywords: string
+  allowSenders: string
+  allowChats: string
+  sessionScope: SessionScope
+  systemPrompt: string
+}
+
+const snapshot = atom<Snapshot | null>(null)
+const tab = atom('tab', 'overview', { persist: 'plugin' })
+const form = atom<Form>('form', emptyForm(), { persist: 'plugin' })
+const busy = atom<string | null>(null)
+const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; title: string; body: string } | null>(null)
+const confirmingDelete = atom<string | null>(null)
+
+function emptyForm(): Form {
+  return {
+    id: null,
+    name: '',
+    appId: '',
+    appSecret: '',
+    domain: 'feishu',
+    enabled: true,
+    workspaceId: '',
+    agent: '',
+    model: '',
+    effort: '',
+    groupTrigger: 'mention',
+    keywords: '',
+    allowSenders: '',
+    allowChats: '',
+    sessionScope: 'auto',
+    systemPrompt: ''
+  }
+}
+
+function formFrom(bot: BotView): Form {
+  return {
+    id: bot.id,
+    name: bot.name,
+    appId: bot.appId,
+    appSecret: '',
+    domain: bot.domain,
+    enabled: bot.enabled,
+    workspaceId: bot.workspaceId ?? '',
+    agent: bot.agent ?? '',
+    model: bot.model ?? '',
+    effort: bot.effort ?? '',
+    groupTrigger: bot.groupTrigger,
+    keywords: bot.keywords.join(', '),
+    allowSenders: bot.allowSenders.join(', '),
+    allowChats: bot.allowChats.join(', '),
+    sessionScope: bot.sessionScope,
+    systemPrompt: bot.systemPrompt
+  }
+}
+
+async function refresh(): Promise<void> {
+  try {
+    const next = await plugin.request('bridge.snapshot')
+    set(snapshot, next)
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: '读取插件状态失败',
+      body: error instanceof Error ? error.message : String(error)
+    })
+  }
+}
+
+function setField<K extends keyof Form>(key: K, value: Form[K]): void {
+  update(form, (current) => ({ ...current, [key]: value }))
+}
+
+async function act<T>(key: string, run: () => Promise<T>): Promise<T | null> {
+  set(busy, key)
+  try {
+    return await run()
+  } catch (error) {
+    set(notice, {
+      tone: 'danger',
+      title: '操作失败',
+      body: error instanceof Error ? error.message : String(error)
+    })
+    return null
+  } finally {
+    set(busy, null)
+  }
+}
+
+async function save(): Promise<void> {
+  const current = read(form)
+  const draft: BotDraft = {
+    id: current.id ?? undefined,
+    name: current.name,
+    appId: current.appId,
+    appSecret: current.appSecret || undefined,
+    domain: current.domain,
+    enabled: current.enabled,
+    workspaceId: current.workspaceId || null,
+    agent: current.agent || null,
+    model: current.model || null,
+    effort: current.effort || null,
+    groupTrigger: current.groupTrigger,
+    keywords: current.keywords,
+    allowSenders: current.allowSenders,
+    allowChats: current.allowChats,
+    sessionScope: current.sessionScope,
+    systemPrompt: current.systemPrompt
+  }
+  const result = await act('save', () => plugin.request('bot.save', { draft }))
+  if (!result) return
+  if (!result.ok) {
+    set(notice, { tone: 'danger', title: '保存失败', body: result.error ?? '未知错误' })
+    return
+  }
+  set(notice, { tone: 'success', title: '已保存', body: result.id ? `机器人 ${result.id}` : '' })
+  set(form, { ...current, id: result.id ?? null, appSecret: '' })
+  await refresh()
+}
+
+async function testConnection(): Promise<void> {
+  const current = read(form)
+  if (!current.id) {
+    set(notice, { tone: 'warning', title: '先保存', body: '保存后才能测试这组凭证。' })
+    return
+  }
+  const result = await act('test', () => plugin.request('bot.test', { id: current.id as string }))
+  if (!result) return
+  set(notice, {
+    tone: result.ok ? 'success' : 'danger',
+    title: result.ok ? '凭证可用' : '凭证不可用',
+    body: result.detail
+  })
+}
+
+async function removeBot(id: string): Promise<void> {
+  if (read(confirmingDelete) !== id) {
+    set(confirmingDelete, id)
+    set(notice, { tone: 'warning', title: '再点一次确认删除', body: '删除会断开这个机器人的长连接。' })
+    return
+  }
+  set(confirmingDelete, null)
+  await act('remove', () => plugin.request('bot.remove', { id }))
+  set(form, emptyForm())
+  await refresh()
+}
+
+async function startRegister(): Promise<void> {
+  const current = read(form)
+  const result = await act('register', () =>
+    plugin.request('bot.register.start', { name: current.name || undefined, domain: current.domain })
+  )
+  if (!result) return
+  if (!result.ok || !result.url) {
+    set(notice, { tone: 'danger', title: '没能创建应用', body: result.error ?? '没有拿到授权链接' })
+    return
+  }
+  set(notice, {
+    tone: 'neutral',
+    title: '在浏览器里确认创建应用',
+    body: result.url
+  })
+  await refresh()
+}
+
+async function toggleBot(bot: BotView): Promise<void> {
+  await act(`toggle:${bot.id}`, () =>
+    plugin.request('bot.setEnabled', { id: bot.id, enabled: !bot.enabled })
+  )
+  await refresh()
+}
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(
+    plugin.on('bridge.changed', () => {
+      void refresh()
+    })
+  )
+  ctx.subscriptions.push(
+    plugin.on('bot.register.update', (payload) => {
+      if (payload.status === 'success') {
+        set(notice, { tone: 'success', title: '机器人已创建', body: payload.message ?? '' })
+        set(form, emptyForm())
+      } else if (payload.status === 'error') {
+        set(notice, { tone: 'danger', title: '创建失败', body: payload.message ?? '' })
+      } else {
+        set(notice, { tone: 'neutral', title: '等待确认', body: payload.url ?? '' })
+      }
+      void refresh()
+    })
+  )
+  void refresh()
+}
+
+export default function Panel() {
+  const data = read(snapshot)
+  const current = read(tab)
+  if (!data) {
+    return (
+      <Stack gap="sm">
+        <Spinner label="读取插件状态…" />
+      </Stack>
+    )
+  }
+  const hint = read(notice)
+  return (
+    <Stack gap="md">
+      <Row justify="between" align="center">
+        <Heading level={2}>Feishu Agent Bridge</Heading>
+        <Row gap="xs">
+          <Button size="sm" variant="ghost" icon="refresh" onPress={() => void refresh()}>
+            刷新
+          </Button>
+        </Row>
+      </Row>
+      {hint ? (
+        <Callout tone={hint.tone} title={hint.title}>
+          <Text size="xs">{hint.body}</Text>
+        </Callout>
+      ) : null}
+      <Tabs label="Feishu" value={current} onChange={(value) => set(tab, value)}>
+        <Tab value="overview" label="概览">
+          <Overview data={data} />
+        </Tab>
+        <Tab value="bots" label="机器人">
+          <Bots data={data} />
+        </Tab>
+        <Tab value="bindings" label="会话">
+          <Bindings data={data} />
+        </Tab>
+        <Tab value="runs" label="回合">
+          <Runs data={data} />
+        </Tab>
+        <Tab value="logs" label="日志">
+          <Logs data={data} />
+        </Tab>
+      </Tabs>
+    </Stack>
+  )
+}
+
+function Overview({ data }: { data: Snapshot }) {
+  const register = data.register
+  return (
+    <Stack gap="md">
+      {data.bots.length === 0 ? (
+        <EmptyState
+          title="还没有机器人"
+          description="到「机器人」页填一个飞书自建应用的 App ID / App Secret，或者用它生成的应用创建链接。"
+          icon="bot"
+        />
+      ) : null}
+      {register ? (
+        <Card title="等待确认创建应用" description="在浏览器里完成确认后，机器人会自动加进来">
+          <Stack gap="xs">
+            <Text size="xs" muted>
+              {register.url}
+            </Text>
+            <Row gap="xs">
+              <Button size="sm" onPress={() => void shell.openExternal(register.url)}>
+                打开授权页
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={async () => {
+                  await act('cancel-register', () => plugin.request('bot.register.cancel'))
+                  await refresh()
+                }}
+              >
+                取消
+              </Button>
+            </Row>
+          </Stack>
+        </Card>
+      ) : null}
+
+      {data.bots.map((bot) => (
+        <Card key={bot.id} title={bot.name} description={bot.appId}>
+          <Stack gap="xs">
+            <Row gap="xs" align="center">
+              <Badge tone={statusTone(bot)}>{statusText(bot)}</Badge>
+              <Text size="xs" muted>
+                {bot.domain === 'lark' ? 'Lark 国际版' : '飞书'}
+              </Text>
+              {bot.secretSet ? null : <Badge tone="danger">缺 Secret</Badge>}
+            </Row>
+            <Text size="xs" muted>
+              工作区：{workspaceName(data, bot.workspaceId) || '首个工作区'} · Agent：{bot.agent || data.settings.defaultAgent}
+            </Text>
+            <Row gap="xs">
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={async () => {
+                  await act(`reconnect:${bot.id}`, () => plugin.request('bridge.reconnect'))
+                  await refresh()
+                }}
+              >
+                重连
+              </Button>
+              <Button size="sm" variant="ghost" onPress={() => void toggleBot(bot)}>
+                {bot.enabled ? '停用' : '启用'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={() => {
+                  set(form, formFrom(bot))
+                  set(tab, 'bots')
+                }}
+              >
+                编辑
+              </Button>
+            </Row>
+          </Stack>
+        </Card>
+      ))}
+
+      <Card title="运行统计">
+        <Stack gap="xs">
+          <Row gap="sm">
+            <Text size="xs" muted>
+              回合
+            </Text>
+            <Text size="xs">{data.stats.turns}</Text>
+            <Text size="xs" muted>
+              错误
+            </Text>
+            <Text size="xs">{data.stats.errors}</Text>
+            {data.stats.lastTurnAt ? <RelativeTime at={data.stats.lastTurnAt} muted /> : null}
+          </Row>
+          {data.stats.lastError ? (
+            <Text size="xs" tone="danger">
+              {data.stats.lastError}
+            </Text>
+          ) : null}
+          <Row gap="xs">
+            <Button
+              size="sm"
+              variant="ghost"
+              onPress={async () => {
+                await act('stop-all', () => plugin.request('bridge.stopAll'))
+                await refresh()
+              }}
+            >
+              停止全部回合
+            </Button>
+          </Row>
+        </Stack>
+      </Card>
+
+      <Callout tone="neutral" title="飞书后台需要什么">
+        <Text size="xs">
+          自建应用 → 开启机器人能力；事件订阅选「长连接」，加 im.message.receive_v1；回调配置选长连接，加
+          card.action.trigger；权限至少 im:message、im:message:send_as_bot、im:resource、cardkit:card:write。群里要免 @
+          的话再加 im:message.group_msg（敏感权限）并在机器人设置里选「所有群消息」。
+        </Text>
+      </Callout>
+
+      <Text size="xs" muted>
+        Orca CLI：{data.orcaVersion ?? '未找到（会话无法启动）'}
+      </Text>
+    </Stack>
+  )
+}
+
+function Bots({ data }: { data: Snapshot }) {
+  const current = read(form)
+  const pending = read(busy)
+  const workspaces = data.workspaces
+  const AUTO = '__auto__'
+  const agentOptions = [
+    { value: AUTO, label: '跟随插件默认' },
+    ...data.agents.filter((agent) => agent.id).map((agent) => ({ value: agent.id, label: agent.name }))
+  ]
+  const workspaceOptions = [
+    { value: AUTO, label: '自动（首个工作区）' },
+    ...workspaces.filter((workspace) => workspace.id).map((workspace) => ({ value: workspace.id, label: workspace.name }))
+  ]
+  return (
+    <Stack gap="md">
+      <Row gap="xs" wrap>
+        <Button size="sm" icon="add" onPress={() => set(form, emptyForm())}>
+          新建
+        </Button>
+        <Button size="sm" variant="outline" icon="link" onPress={() => void startRegister()}>
+          生成应用创建链接
+        </Button>
+        {data.bots.map((bot) => (
+          <Button key={bot.id} size="sm" variant="ghost" onPress={() => set(form, formFrom(bot))}>
+            {bot.name}
+          </Button>
+        ))}
+      </Row>
+      <Separator />
+      <Stack gap="sm">
+        <Input
+          label="显示名称"
+          value={current.name}
+          placeholder="例如 Orca 助手"
+          onChange={(value) => setField('name', value)}
+        />
+        <Input
+          label="App ID"
+          value={current.appId}
+          placeholder="cli_xxxxxxxxxxxx"
+          onChange={(value) => setField('appId', value)}
+        />
+        <Input
+          label="App Secret"
+          type="password"
+          value={current.appSecret}
+          placeholder={current.id ? '留空则不修改已保存的 Secret' : '只存进 Orca 的加密密钥库'}
+          onChange={(value) => setField('appSecret', value)}
+        />
+        <Select
+          label="平台"
+          value={current.domain}
+          options={[
+            { value: 'feishu', label: '飞书（中国大陆）' },
+            { value: 'lark', label: 'Lark（国际版）' }
+          ]}
+          onChange={(value) => setField('domain', value === 'lark' ? 'lark' : 'feishu')}
+        />
+        <Select
+          label="工作区"
+          value={current.workspaceId || '__auto__'}
+          options={workspaceOptions}
+          onChange={(value) => setField('workspaceId', value === '__auto__' ? '' : value)}
+        />
+        <Select
+          label="Agent"
+          value={current.agent || '__auto__'}
+          options={agentOptions}
+          onChange={(value) => setField('agent', value === '__auto__' ? '' : value)}
+        />
+        <Input
+          label="模型（可选）"
+          value={current.model}
+          placeholder="留空用 Agent 的默认模型"
+          onChange={(value) => setField('model', value)}
+        />
+        <Input
+          label="思考强度（可选，需先填模型）"
+          value={current.effort}
+          placeholder="例如 high"
+          onChange={(value) => setField('effort', value)}
+        />
+        <Select
+          label="群聊触发"
+          value={current.groupTrigger}
+          options={[
+            { value: 'mention', label: '被 @ 或命中关键词' },
+            { value: 'open', label: '群里所有消息' }
+          ]}
+          onChange={(value) => setField('groupTrigger', value === 'open' ? 'open' : 'mention')}
+        />
+        <Input
+          label="关键词"
+          value={current.keywords}
+          placeholder="逗号分隔；群里不带 @ 也回答"
+          onChange={(value) => setField('keywords', value)}
+        />
+        <Select
+          label="会话范围"
+          value={current.sessionScope}
+          options={[
+            { value: 'auto', label: '自动（话题群按话题，普通群整群）' },
+            { value: 'chat', label: '整个群共用一个会话' },
+            { value: 'thread', label: '每条话题/回复链一个会话' }
+          ]}
+          onChange={(value) =>
+            setField('sessionScope', value === 'chat' ? 'chat' : value === 'thread' ? 'thread' : 'auto')
+          }
+        />
+        <Input
+          label="允许的发送者（open_id）"
+          value={current.allowSenders}
+          placeholder="留空 = 所有人；逗号分隔"
+          onChange={(value) => setField('allowSenders', value)}
+        />
+        <Input
+          label="允许的群（chat_id）"
+          value={current.allowChats}
+          placeholder="留空 = 机器人所在的每个群"
+          onChange={(value) => setField('allowChats', value)}
+        />
+        <Textarea
+          label="附加指令（只注入每个会话的第一轮）"
+          rows={4}
+          value={current.systemPrompt}
+          placeholder="例如：这个仓库用 pnpm，不要跑部署脚本。"
+          onChange={(value) => setField('systemPrompt', value)}
+        />
+        <Switch
+          label="启用"
+          checked={current.enabled}
+          onChange={(checked) => setField('enabled', checked)}
+        />
+        <Row gap="xs">
+          <Button onPress={() => void save()} disabled={pending === 'save'} icon="check">
+            保存
+          </Button>
+          <Button variant="outline" onPress={() => void testConnection()} disabled={pending === 'test'}>
+            测试连接
+          </Button>
+          {current.id ? (
+            <Button
+              variant="ghost"
+              tone="danger"
+              onPress={() => void removeBot(current.id as string)}
+              disabled={pending === 'remove'}
+            >
+              删除
+            </Button>
+          ) : null}
+        </Row>
+        <Collapsible title="怎么拿到 App ID / App Secret" defaultOpen={false}>
+          <Text size="xs" muted>
+            打开 open.feishu.cn（国际版 open.larksuite.com）→ 开发者后台 → 创建企业自建应用 → 添加「机器人」能力 →
+            在「凭证与基础信息」里复制 App ID / App Secret → 在「事件与回调」里把订阅方式和回调方式都选成长连接 →
+            添加 im.message.receive_v1 事件和 card.action.trigger 回调 → 「权限管理」开消息收发、资源下载和卡片权限 →
+            创建版本并发布 → 把机器人拉进群或直接私聊。
+          </Text>
+        </Collapsible>
+      </Stack>
+    </Stack>
+  )
+}
+
+function Bindings({ data }: { data: Snapshot }) {
+  if (data.bindings.length === 0) {
+    return <EmptyState title="还没有会话" description="用户在飞书里发第一条消息后，这里会出现它绑定的 Orca 会话。" icon="link" />
+  }
+  return (
+    <Stack gap="xs">
+      {data.bindings.map((binding) => (
+        <Box key={binding.key} border radius="md" padding="sm">
+          <Stack gap="xs">
+            <Text size="sm" weight="medium" truncate>
+              {binding.key}
+            </Text>
+            <Text size="xs" muted truncate>
+              {binding.workspacePath} · {binding.agent} · {binding.turns} 轮
+            </Text>
+            <Text size="xs" muted truncate>
+              {binding.orcaSessionId}
+            </Text>
+            <Row gap="xs" align="center">
+              <RelativeTime at={binding.lastUsedAt} muted />
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={async () => {
+                  await act(`forget:${binding.key}`, () => plugin.request('binding.forget', { key: binding.key }))
+                  await refresh()
+                }}
+              >
+                忘记
+              </Button>
+            </Row>
+          </Stack>
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
+function Runs({ data }: { data: Snapshot }) {
+  if (data.runs.length === 0) {
+    return <EmptyState title="还没有回合" description="每一条飞书提问都会在这里留下一条记录。" icon="activity" />
+  }
+  return (
+    <Stack gap="xs">
+      <Row justify="end">
+        <Button
+          size="sm"
+          variant="ghost"
+          onPress={async () => {
+            await act('clear-runs', () => plugin.request('runs.clear'))
+            await refresh()
+          }}
+        >
+          清空
+        </Button>
+      </Row>
+      {data.runs.map((run) => (
+        <RunRow key={run.id} run={run} />
+      ))}
+    </Stack>
+  )
+}
+
+function RunRow({ run }: { run: RunRecord }) {
+  const active = run.state === 'running' || run.state === 'launching' || run.state === 'queued'
+  return (
+    <Box border radius="md" padding="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs">
+          <Text size="sm" truncate>
+            {run.question.split('\n')[0]}
+          </Text>
+          <Badge tone={runTone(run)}>{run.state}</Badge>
+        </Row>
+        <Text size="xs" muted truncate>
+          {run.workspaceName ?? '-'} · {run.agent ?? '-'} · {run.via ?? '-'}
+          {run.answerChars ? ` · ${run.answerChars} 字` : ''}
+        </Text>
+        {run.error ? (
+          <Text size="xs" tone="danger">
+            {run.error}
+          </Text>
+        ) : null}
+        <Row gap="xs" align="center">
+          <RelativeTime at={run.startedAt} muted />
+          {active ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              tone="danger"
+              onPress={async () => {
+                await act(`stop:${run.id}`, () => plugin.request('run.stop', { runId: run.id }))
+                await refresh()
+              }}
+            >
+              停止跟踪
+            </Button>
+          ) : null}
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function Logs({ data }: { data: Snapshot }) {
+  const text = data.logs
+    .map((line) => `${new Date(line.at).toLocaleTimeString()} [${line.scope}] ${line.message}`)
+    .join('\n')
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Text size="xs" muted>
+          {data.logs.length} 行（最多 200 行）
+        </Text>
+        <Button
+          size="sm"
+          variant="ghost"
+          onPress={async () => {
+            await act('clear-logs', () => plugin.request('logs.clear'))
+            await refresh()
+          }}
+        >
+          清空
+        </Button>
+      </Row>
+      {text ? <CodeView code={text} label="bridge.log" wrap maxHeight="lg" /> : <EmptyState title="还没有日志" />}
+    </Stack>
+  )
+}
+
+function statusTone(bot: BotView): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (bot.status.state) {
+    case 'connected':
+      return 'success'
+    case 'connecting':
+    case 'reconnecting':
+      return 'warning'
+    case 'failed':
+      return 'danger'
+    default:
+      return bot.enabled ? 'warning' : 'neutral'
+  }
+}
+
+function statusText(bot: BotView): string {
+  switch (bot.status.state) {
+    case 'connected':
+      return '已连接'
+    case 'connecting':
+      return '连接中'
+    case 'reconnecting':
+      return '重连中'
+    case 'failed':
+      return `失败：${bot.status.detail ?? ''}`
+    default:
+      return bot.enabled ? '未连接' : '已停用'
+  }
+}
+
+function runTone(run: RunRecord): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (run.state) {
+    case 'done':
+      return 'success'
+    case 'running':
+    case 'launching':
+      return 'accent'
+    case 'queued':
+      return 'neutral'
+    case 'timeout':
+      return 'warning'
+    default:
+      return 'danger'
+  }
+}
+
+function workspaceName(data: Snapshot, id: string | null): string {
+  if (!id) return ''
+  return data.workspaces.find((workspace) => workspace.id === id)?.name ?? id
+}

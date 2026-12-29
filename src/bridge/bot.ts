@@ -1,0 +1,702 @@
+/**
+ * One Feishu app: its WebSocket long connection, its API client and the queue of turns.
+ *
+ * A bot is a plain object in storage plus a secret in Orca's secret store; `BotRuntime` is the
+ * live part and is created only for enabled bots that have a secret.
+ */
+import os from 'node:os'
+import path from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { FeishuApi, FeishuError, type FeishuTarget } from '../feishu/api.ts'
+import { buildHelpCard, buildNoticeCard } from '../feishu/card.ts'
+import { extractTextFromContent, parseInboundMessage } from '../feishu/parse.ts'
+import type { OrcaCli } from '../orca/cli.ts'
+import { oneLine } from '../shared/text.ts'
+import type { BotConfig, BotStatus, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
+import {
+  buildPrompt,
+  chatAllowed,
+  groupTrigger,
+  parseCommand,
+  senderAllowed,
+  sessionKey,
+  type AttachmentPath
+} from './rules.ts'
+import type { BridgeStore } from './store.ts'
+import type { TurnRunner, TurnSettings } from './turn.ts'
+
+const MAX_ATTACHMENTS = 4
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const BACKLOG_GRACE_MS = 5000
+const DEDUPE_CAPACITY = 800
+const NOTICE_TTL_MS = 10 * 60 * 1000
+
+export type BotSettings = TurnSettings & {
+  /** Read by the service's slot limiter; the bot never reads it directly. */
+  maxConcurrent: number
+  defaultAgent: string
+  debugLog: boolean
+  notifyNeedsInput: boolean
+}
+
+export type BotHost = {
+  store: BridgeStore
+  cli: OrcaCli
+  turn: TurnRunner
+  settings: () => BotSettings
+  log: (scope: string, message: string, level?: 'info' | 'warn' | 'error') => void
+  workspaces: () => Promise<WorkspaceOption[]>
+  changed: () => void
+  notify: (title: string, body: string) => Promise<void>
+  acquireSlot: () => Promise<() => void>
+}
+
+type SdkModule = typeof import('@larksuiteoapi/node-sdk')
+
+/** The SDK's own logger can print a request body that carries the App Secret; keep it silent. */
+const quietLogger = {
+  error: () => undefined,
+  warn: () => undefined,
+  info: () => undefined,
+  debug: () => undefined,
+  trace: () => undefined
+}
+
+export class BotRuntime {
+  /** Replaced in place when a `/agent` or `/workspace` command changes the config. */
+  bot: BotConfig
+  private readonly host: BotHost
+  private readonly api: FeishuApi
+  private readonly secret: string
+  private sdk: SdkModule | null = null
+  private ws: import('@larksuiteoapi/node-sdk').WSClient | null = null
+  private status: BotStatus = { state: 'off', since: Date.now() }
+  private botName: string | null = null
+  private botOpenId: string | null = null
+  private stopping = false
+  private restartTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly seen = new Set<string>()
+  private readonly notices = new Map<string, number>()
+  private readonly activeRuns = new Map<string, string>()
+  private readonly queues = new Map<string, Promise<void>>()
+  private readonly chatModes = new Map<string, { mode: 'group' | 'topic'; at: number }>()
+  private starting: Promise<void> | null = null
+
+  constructor(bot: BotConfig, host: BotHost, api: FeishuApi, secret: string) {
+    this.bot = bot
+    this.host = host
+    this.api = api
+    this.secret = secret
+  }
+
+  getStatus(): BotStatus {
+    return { ...this.status }
+  }
+
+  getIdentity(): { name: string | null; openId: string | null } {
+    return { name: this.botName, openId: this.botOpenId }
+  }
+
+  /** Pushes a card into a chat this bot is in (used for Orca-side status changes). */
+  async sendNotice(chatId: string, card: Record<string, unknown>): Promise<void> {
+    await this.api.sendCard({ chatId }, card)
+  }
+
+  isBusy(): boolean {
+    return this.activeRuns.size > 0
+  }
+
+  private setStatus(state: BotStatus['state'], detail?: string): void {
+    this.status = {
+      state,
+      detail,
+      since: Date.now(),
+      readyAt: state === 'connected' ? Date.now() : this.status.readyAt
+    }
+    this.host.changed()
+  }
+
+  /** Probes the credentials before the socket starts, so a bad secret fails fast and visibly. */
+  async probe(): Promise<{ ok: boolean; detail: string }> {
+    try {
+      const info = await this.api.botInfo()
+      this.botName = info.name
+      this.botOpenId = info.openId
+      return { ok: true, detail: info.name ? `已连通：${info.name}` : '已连通' }
+    } catch (error) {
+      return { ok: false, detail: describeError(error) }
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.starting) return this.starting
+    this.stopping = false
+    this.starting = this.doStart().finally(() => {
+      this.starting = null
+    })
+    return this.starting
+  }
+
+  private async doStart(): Promise<void> {
+    this.setStatus('connecting')
+    const probe = await this.probe()
+    if (!probe.ok) {
+      this.setStatus('failed', probe.detail)
+      this.host.log('bot', `${this.bot.name}: 连接失败 ${probe.detail}`)
+      return
+    }
+    try {
+      this.sdk = (await import('@larksuiteoapi/node-sdk')) as SdkModule
+    } catch (error) {
+      this.setStatus('failed', `无法加载飞书 SDK：${describeError(error)}`)
+      return
+    }
+
+    const dispatcher = new this.sdk.EventDispatcher({
+      loggerLevel: this.sdk.LoggerLevel.error,
+      logger: quietLogger
+    }).register({
+      'im.message.receive_v1': async (data: unknown) => {
+        await this.handleRawMessage(data).catch((error: unknown) => {
+          this.host.log('bot', `${this.bot.name}: 处理消息失败 ${describeError(error)}`)
+        })
+        return undefined
+      },
+      'card.action.trigger': async (data: unknown) => this.handleCardAction(data)
+    })
+
+    const domain = this.bot.domain === 'lark' ? this.sdk.Domain.Lark : this.sdk.Domain.Feishu
+    this.ws = new this.sdk.WSClient({
+      appId: this.bot.appId,
+      appSecret: this.secret,
+      domain,
+      loggerLevel: this.sdk.LoggerLevel.error,
+      logger: quietLogger,
+      handshakeTimeoutMs: 30_000,
+      wsConfig: { pingTimeout: 120 },
+      onReady: () => {
+        this.setStatus('connected')
+        this.host.log('bot', `${this.bot.name}: 长连接就绪`)
+      },
+      onReconnecting: () => this.setStatus('reconnecting'),
+      onReconnected: () => {
+        this.setStatus('connected')
+        this.host.log('bot', `${this.bot.name}: 长连接已重连`)
+      },
+      onError: (error: Error) => {
+        this.setStatus('failed', describeError(error))
+        this.host.log('bot', `${this.bot.name}: 长连接失败 ${describeError(error)}`)
+        this.scheduleRestart()
+      }
+    })
+
+    try {
+      this.ws.start({ eventDispatcher: dispatcher })
+    } catch (error) {
+      this.setStatus('failed', describeError(error))
+      this.host.log('bot', `${this.bot.name}: 无法建立长连接 ${describeError(error)}`, 'error')
+      this.scheduleRestart()
+    }
+  }
+
+  private scheduleRestart(): void {
+    if (this.stopping || this.restartTimer) return
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null
+      if (this.stopping) return
+      this.host.log('bot', `${this.bot.name}: 重新建连`)
+      void this.restart()
+    }, 30_000)
+    this.restartTimer.unref?.()
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer)
+      this.restartTimer = null
+    }
+    try {
+      this.ws?.close({ force: true })
+    } catch {
+      /* already closed */
+    }
+    this.ws = null
+    this.setStatus('off')
+  }
+
+  async restart(): Promise<void> {
+    await this.stop()
+    this.stopping = false
+    await this.start()
+  }
+
+  // ---------------------------------------------------------------- messages
+
+  private shouldDropBacklog(message: InboundMessage): boolean {
+    const readyAt = this.status.readyAt
+    if (!readyAt) return false
+    return message.createTime > 0 && message.createTime < readyAt - BACKLOG_GRACE_MS
+  }
+
+  private dedupe(id: string): boolean {
+    if (this.seen.has(id)) return true
+    this.seen.add(id)
+    if (this.seen.size > DEDUPE_CAPACITY) {
+      const oldest = this.seen.values().next()
+      if (!oldest.done) this.seen.delete(oldest.value)
+    }
+    return false
+  }
+
+  private targetFor(message: InboundMessage): FeishuTarget {
+    if (message.chatType === 'group' && message.threadId) return { replyToMessageId: message.messageId }
+    return { chatId: message.chatId }
+  }
+
+  /**
+   * Which Orca session this message belongs to. Only `auto` needs the chat's own mode, so a plain
+   * group is not split per reply chain; a topic group answers each topic separately.
+   */
+  private async keyFor(message: InboundMessage): Promise<string> {
+    let chatMode: 'group' | 'topic' | undefined
+    if (message.chatType === 'group' && this.bot.sessionScope === 'auto') {
+      chatMode = (await this.chatMode(message.chatId)) ?? undefined
+    }
+    return sessionKey(this.bot, message, chatMode)
+  }
+
+  private async chatMode(chatId: string): Promise<'group' | 'topic' | null> {
+    const cached = this.chatModes.get(chatId)
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.mode
+    try {
+      const info = await this.api.chatInfo(chatId)
+      const mode: 'group' | 'topic' =
+        info.chatMode === 'topic' || info.groupMessageType === 'thread' ? 'topic' : 'group'
+      this.chatModes.set(chatId, { mode, at: Date.now() })
+      return mode
+    } catch (error) {
+      this.host.log('bot', `${this.bot.name}: 读取群类型失败，按普通群处理 ${describeError(error)}`)
+      return null
+    }
+  }
+
+  private async handleRawMessage(raw: unknown): Promise<void> {
+    const message = parseInboundMessage(raw, this.bot.id)
+    if (!message) return
+    if (this.dedupe(message.messageId)) return
+    if (this.shouldDropBacklog(message)) {
+      this.host.log('bot', `${this.bot.name}: 忽略重连前的旧消息 ${message.messageId}`)
+      return
+    }
+    if (!chatAllowed(this.bot, message.chatId)) {
+      this.host.log('bot', `${this.bot.name}: 忽略未允许的会话 ${message.chatId}`)
+      return
+    }
+    if (!senderAllowed(this.bot, message.senderOpenId)) {
+      await this.noticeOnce(
+        `${message.chatId}:${message.senderOpenId}`,
+        message,
+        '没有权限',
+        '你不在这个机器人的允许名单里。让机器人的主人把你加进「允许的发送者」。'
+      )
+      return
+    }
+
+    const command = parseCommand(message.text)
+    if (!command && message.chatType === 'group') {
+      const trigger = groupTrigger(this.bot, message, {
+        botOpenId: this.botOpenId,
+        botName: this.botName
+      })
+      if (!trigger.handle) return
+      if (this.host.settings().debugLog) {
+        this.host.log('bot', `${this.bot.name}: 群消息命中 ${trigger.reason}`)
+      }
+    }
+
+    const key = await this.keyFor(message)
+    if (command) {
+      await this.handleCommand(command, message, key)
+      return
+    }
+    if (!message.text.trim() && message.attachments.length === 0) return
+    // Never hold the event acknowledgement for the length of a turn: Feishu retries an event the
+    // app does not answer promptly, and a retry would look like a second question.
+    void this.enqueue(message, key)
+  }
+
+  private async noticeOnce(key: string, message: InboundMessage, title: string, body: string): Promise<void> {
+    const now = Date.now()
+    if (now - (this.notices.get(key) ?? 0) < NOTICE_TTL_MS) return
+    this.notices.set(key, now)
+    if (this.notices.size > 200) {
+      const oldest = this.notices.keys().next()
+      if (!oldest.done) this.notices.delete(oldest.value)
+    }
+    await this.api
+      .sendCard(this.targetFor(message), buildNoticeCard({ title, body, tone: 'orange' }))
+      .catch(() => undefined)
+  }
+
+  private async handleCommand(
+    command: NonNullable<ReturnType<typeof parseCommand>>,
+    message: InboundMessage,
+    key: string
+  ): Promise<void> {
+    const target = this.targetFor(message)
+    const binding = this.host.store.getBinding(key)
+
+    switch (command.name) {
+      case 'help':
+        await this.api.sendCard(target, buildHelpCard('')).catch(() => '')
+        return
+      case 'stop': {
+        const active = this.activeRuns.get(key)
+        const stopped = active ? this.host.turn.stop(active) : false
+        await this.api
+          .sendCard(
+            target,
+            buildNoticeCard({
+              title: stopped ? '已停止跟踪' : '没有在跑的回合',
+              body: stopped
+                ? '这一轮不再往卡片里写内容。Orca 里的会话还在跑，需要的话去 Orca 停止。'
+                : '这个会话当前没有进行中的飞书回合。'
+            })
+          )
+          .catch(() => '')
+        return
+      }
+      case 'new': {
+        await this.host.store.forgetBinding(key)
+        this.activeRuns.delete(key)
+        await this.api
+          .sendCard(
+            target,
+            buildNoticeCard({
+              title: '已新开会话',
+              body: '下一条消息会在同一个工作区里启动新的 Orca 会话，之前的上下文不再带入。'
+            })
+          )
+          .catch(() => '')
+        this.host.changed()
+        return
+      }
+      case 'status': {
+        const lines = [
+          `机器人：**${this.bot.name}**（${this.bot.domain === 'lark' ? 'Lark' : '飞书'}）`,
+          `长连接：${statusLabel(this.status)}`,
+          `会话键：\`${key}\``,
+          binding
+            ? `Orca 会话：\`${binding.orcaSessionId}\`（${binding.turns} 轮）\n工作区：**${workspaceTail(
+                binding.workspacePath
+              )}**\nAgent：${binding.agent}`
+            : '当前还没有绑定 Orca 会话，下一条消息会新建。',
+          this.activeRuns.has(key) ? '状态：正在跑一轮' : '状态：空闲'
+        ]
+        await this.api.sendCard(target, buildNoticeCard({ title: 'Orca · 状态', body: lines.join('\n') })).catch(() => '')
+        return
+      }
+      case 'agent': {
+        const agents = await this.host.cli.listInstalledAgents().catch(() => [])
+        const wanted = command.arg.toLowerCase()
+        const found = agents.find((agent) => agent.id.toLowerCase() === wanted)
+        if (!found) {
+          await this.api
+            .sendCard(
+              target,
+              buildNoticeCard({
+                title: '没有这个 Agent',
+                body: agents.length
+                  ? `本机可用：${agents.map((agent) => `\`${agent.id}\``).join('、')}`
+                  : '读不到本机已安装的 Agent 列表。',
+                tone: 'orange'
+              })
+            )
+            .catch(() => '')
+          return
+        }
+        await this.host.store.saveBot({ ...this.bot, agent: found.id })
+        this.bot = { ...this.bot, agent: found.id }
+        await this.host.store.forgetBinding(key)
+        await this.api
+          .sendCard(
+            target,
+            buildNoticeCard({
+              title: `已切到 ${found.name || found.id}`,
+              body: '下一条消息会新开一个会话。'
+            })
+          )
+          .catch(() => '')
+        this.host.changed()
+        return
+      }
+      case 'workspace': {
+        const workspaces = await this.host.workspaces()
+        const needle = command.arg.toLowerCase()
+        const found = workspaces.find(
+          (workspace) =>
+            workspace.name.toLowerCase() === needle ||
+            workspace.path.toLowerCase() === needle ||
+            workspace.name.toLowerCase().includes(needle)
+        )
+        if (!found) {
+          const sample = workspaces
+            .slice(0, 12)
+            .map((workspace) => `- ${workspace.name}`)
+            .join('\n')
+          await this.api
+            .sendCard(
+              target,
+              buildNoticeCard({
+                title: '没有这个工作区',
+                body: sample ? `可用（部分）：\n${sample}` : 'Orca 里还没有工作区。',
+                tone: 'orange'
+              })
+            )
+            .catch(() => '')
+          return
+        }
+        await this.host.store.saveBot({ ...this.bot, workspaceId: found.id })
+        this.bot = { ...this.bot, workspaceId: found.id }
+        await this.host.store.forgetBinding(key)
+        await this.api
+          .sendCard(
+            target,
+            buildNoticeCard({
+              title: `已切到 ${found.name}`,
+              body: `\`${found.path}\`\n下一条消息会新开会话。`
+            })
+          )
+          .catch(() => '')
+        this.host.changed()
+        return
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- turns
+
+  private enqueue(message: InboundMessage, key: string): Promise<void> {
+    const busy = this.activeRuns.has(key)
+    if (busy) {
+      void this.api
+        .sendCard(
+          this.targetFor(message),
+          buildNoticeCard({
+            title: '排队中',
+            body: '这个会话上一轮还没结束，这条消息排在它后面。发 `/stop` 可以只放弃当前这一轮的跟踪。',
+            tone: 'grey'
+          })
+        )
+        .catch(() => undefined)
+    }
+    const previous = this.queues.get(key) ?? Promise.resolve()
+    const next: Promise<void> = previous
+      .catch(() => undefined)
+      .then(() => this.handleMessage(message, key))
+      .catch((error: unknown) => {
+        this.host.log('bot', `${this.bot.name}: 回合失败 ${describeError(error)}`)
+      })
+      .finally(() => {
+        if (this.queues.get(key) === next) this.queues.delete(key)
+      })
+    this.queues.set(key, next)
+    return next
+  }
+
+  private async handleMessage(message: InboundMessage, key: string): Promise<void> {
+    const target = this.targetFor(message)
+    const workspaces = await this.host.workspaces()
+    const settings = this.host.settings()
+    let binding = this.host.store.getBinding(key)
+
+    const boundPath = binding?.workspacePath
+    let workspace: WorkspaceOption | null = boundPath
+      ? workspaces.find((item) => item.path === boundPath) ?? null
+      : null
+    if (binding && !workspace) {
+      // The bound workspace is gone: start fresh instead of talking to a session in another one.
+      this.host.log('bot', `${this.bot.name}: 绑定的工作区不在了，重开会话`)
+      await this.host.store.forgetBinding(key)
+      binding = null
+    }
+    if (!workspace) {
+      const preferred = this.bot.workspaceId
+        ? workspaces.find((item) => item.id === this.bot.workspaceId)
+        : null
+      workspace = preferred ?? workspaces.find((item) => item.kind === 'folder') ?? workspaces[0] ?? null
+    }
+    if (!workspace) {
+      await this.api
+        .sendCard(
+          target,
+          buildNoticeCard({
+            title: '没有可用的工作区',
+            body: '先在 Orca 里打开一个项目或目录，再到插件面板里给它选个工作区。',
+            tone: 'orange'
+          })
+        )
+        .catch(() => '')
+      return
+    }
+
+    const attachments = await this.saveAttachments(message)
+    const quoted = await this.readQuoted(message)
+    const agent = binding?.agent || this.bot.agent || settings.defaultAgent
+    const prompt = buildPrompt({
+      bot: this.bot,
+      isNewSession: !binding,
+      workspacePath: workspace.path,
+      branch: workspace.branch,
+      question: message.text,
+      senderName: this.senderNameFor(message),
+      attachments,
+      quoted,
+      inGroup: message.chatType === 'group'
+    })
+
+    const release = await this.host.acquireSlot()
+    try {
+      await this.host.turn.run({
+        api: this.api,
+        bot: this.bot,
+        message,
+        key,
+        binding,
+        workspace,
+        agent,
+        prompt,
+        target,
+        quoted,
+        senderName: this.senderNameFor(message),
+        attachments,
+        onRunChange: (run) => this.trackRun(key, run)
+      })
+    } finally {
+      release()
+    }
+  }
+
+  private trackRun(key: string, run: RunRecord): void {
+    const terminal =
+      run.state === 'done' || run.state === 'error' || run.state === 'timeout' || run.state === 'stopped'
+    if (terminal) this.activeRuns.delete(key)
+    else this.activeRuns.set(key, run.id)
+    if (run.state === 'running') this.host.changed()
+  }
+
+  private async saveAttachments(message: InboundMessage): Promise<AttachmentPath[]> {
+    if (message.attachments.length === 0) return []
+    const dir = path.join(os.tmpdir(), 'orca-feishu-bridge', this.bot.id, message.messageId)
+    const saved: AttachmentPath[] = []
+    let total = 0
+    for (const [index, attachment] of message.attachments.slice(0, MAX_ATTACHMENTS).entries()) {
+      try {
+        const type = attachment.kind === 'image' ? 'image' : 'file'
+        const buffer = await this.api.downloadResource(message.messageId, attachment.fileKey, type)
+        if (buffer.byteLength > MAX_ATTACHMENT_BYTES) {
+          this.host.log('bot', `${this.bot.name}: 附件过大，已跳过 ${attachment.fileKey}`)
+          continue
+        }
+        total += buffer.byteLength
+        if (total > MAX_ATTACHMENT_BYTES * 2) {
+          this.host.log('bot', `${this.bot.name}: 附件总量超限，剩余跳过`)
+          break
+        }
+        await mkdir(dir, { recursive: true })
+        const name = safeFileName(attachment.name, attachment.kind, index)
+        const filePath = path.join(dir, name)
+        await writeFile(filePath, Buffer.from(buffer))
+        saved.push({ path: filePath, name, kind: attachment.kind })
+      } catch (error) {
+        this.host.log('bot', `${this.bot.name}: 下载附件失败 ${attachment.fileKey} ${describeError(error)}`)
+      }
+    }
+    return saved
+  }
+
+  private async readQuoted(message: InboundMessage): Promise<{ sender: string | null; text: string } | null> {
+    if (!message.parentId) return null
+    try {
+      const quoted = await this.api.getMessage(message.parentId)
+      if (!quoted) return null
+      const text = extractTextFromContent(quoted.msgType, quoted.content)
+      if (!text.trim()) return null
+      return { sender: null, text: oneLine(text, 800) }
+    } catch (error) {
+      this.host.log('bot', `${this.bot.name}: 读取引用消息失败 ${describeError(error)}`)
+      return null
+    }
+  }
+
+  // ---------------------------------------------------------------- card actions
+
+  private async handleCardAction(raw: unknown): Promise<Record<string, unknown>> {
+    const data = raw as {
+      operator?: { open_id?: string }
+      context?: { open_message_id?: string; open_chat_id?: string }
+      action?: { value?: { action?: string; runId?: string } }
+    }
+    const value = data?.action?.value
+    const operator = data?.operator?.open_id ?? ''
+    if (!value?.action) return {}
+    if (this.bot.allowSenders.length > 0 && !this.bot.allowSenders.includes(operator)) {
+      return { toast: { type: 'error', content: '你没有权限操作这个机器人。' } }
+    }
+    if (value.action === 'stop' && value.runId) {
+      const stopped = this.host.turn.stop(value.runId)
+      return {
+        toast: { type: stopped ? 'info' : 'warning', content: stopped ? '已停止跟踪这一轮' : '这一轮已经结束了' }
+      }
+    }
+    return {}
+  }
+
+  /** Sender names are not in the event; a mention of the sender is the only free source. */
+  private senderNameFor(message: InboundMessage): string | null {
+    const mention = message.mentions.find((item) => item.openId === message.senderOpenId)
+    return mention?.name ?? null
+  }
+}
+
+/** `parseInboundMessage`, imported lazily to keep the module graph flat for tests. */
+function workspaceTail(workspacePath: string): string {
+  return workspacePath.split('/').filter(Boolean).pop() || workspacePath
+}
+
+function statusLabel(status: BotStatus): string {
+  switch (status.state) {
+    case 'connected':
+      return '已连接'
+    case 'connecting':
+      return '连接中'
+    case 'reconnecting':
+      return '重连中'
+    case 'failed':
+      return `失败${status.detail ? `（${status.detail}）` : ''}`
+    default:
+      return '未启动'
+  }
+}
+
+export function safeFileName(name: string | undefined, kind: string, index: number): string {
+  const fallback =
+    kind === 'image'
+      ? `image-${index + 1}.png`
+      : kind === 'audio'
+        ? `audio-${index + 1}.opus`
+        : `file-${index + 1}.bin`
+  if (!name) return fallback
+  const base = path
+    .basename(name)
+    .replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_')
+    .slice(0, 80)
+  return base || fallback
+}
+
+export function describeError(error: unknown): string {
+  if (error instanceof FeishuError) return error.message
+  if (error instanceof Error) return error.message
+  return String(error)
+}

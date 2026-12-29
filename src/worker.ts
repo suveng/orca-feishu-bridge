@@ -1,0 +1,56 @@
+/**
+ * The plugin worker. Orca starts it when the plugin is enabled (it holds a status bar item) and
+ * keeps it running, which is what the Feishu long connections need.
+ */
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { BotDraft } from './shared/types.ts'
+import { BridgeService } from './bridge/service.ts'
+
+let service: BridgeService | null = null
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const bridge = new BridgeService(orca)
+  service = bridge
+
+  orca.commands.register('feishu.status', () => bridge.describe())
+  orca.commands.register('feishu.reconnect', async () => {
+    const result = await bridge.reconnectAll()
+    return `已重连 ${result.restarted} 个机器人`
+  })
+  orca.commands.register('feishu.stopAll', () => {
+    const stopped = bridge.stopAllTurns()
+    return stopped > 0 ? `已停止跟踪 ${stopped} 个回合` : '没有进行中的回合'
+  })
+
+  orca.events.on('agent.status.changed', async (payload) => {
+    await bridge.handleAgentStatus(payload as { sessionId?: string; state?: string }).catch(() => undefined)
+  })
+
+  orca.settings.onDidChange(() => {
+    void bridge.refreshSettings()
+  })
+
+  orca.panels.handle('bridge.snapshot', async () => bridge.snapshot())
+  orca.panels.handle('bot.save', async ({ draft }) => bridge.saveBotDraft(draft as BotDraft))
+  orca.panels.handle('bot.remove', async ({ id }) => bridge.removeBot(id))
+  orca.panels.handle('bot.setEnabled', async ({ id, enabled }) => bridge.setBotEnabled(id, enabled))
+  orca.panels.handle('bot.test', async ({ id }) => bridge.testBot(id))
+  orca.panels.handle('bot.register.start', async ({ name, domain }) => bridge.startRegister({ name, domain }))
+  orca.panels.handle('bot.register.cancel', async () => bridge.cancelRegister())
+  orca.panels.handle('bridge.reconnect', async () => bridge.reconnectAll())
+  orca.panels.handle('bridge.stopAll', async () => ({ stopped: bridge.stopAllTurns() }))
+  orca.panels.handle('binding.forget', async ({ key }) => bridge.forgetBinding(key))
+  orca.panels.handle('run.stop', async ({ runId }) => bridge.stopRun(runId))
+  orca.panels.handle('runs.clear', async () => bridge.clearRuns())
+  orca.panels.handle('logs.clear', async () => bridge.clearLogs())
+
+  void bridge.start().catch((error: unknown) => {
+    orca.log(`启动失败：${error instanceof Error ? error.message : String(error)}`)
+  })
+}
+
+export async function deactivate(): Promise<void> {
+  const current = service
+  service = null
+  await current?.shutdown().catch(() => undefined)
+}

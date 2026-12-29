@@ -1,0 +1,409 @@
+/**
+ * One Feishu message → one Orca chat turn, with a live card.
+ *
+ * The Orca CLI is the only source of truth here: `agent read` is polled for the transcript while
+ * the turn runs, `agent wait` (after `agent send`) tells us the turn ended, and `agent launch`
+ * starts a session for a conversation that has none yet.
+ */
+import { buildRunCard, runFooter, type CardStatus } from '../feishu/card.ts'
+import { CardSession } from '../feishu/card-session.ts'
+import type { FeishuApi, FeishuTarget } from '../feishu/api.ts'
+import type { OrcaCli, OrcaReadResult } from '../orca/cli.ts'
+import { clipMiddle, formatDuration, sleep, CARD_BODY_MAX, ANSWER_FILE_AFTER } from '../shared/text.ts'
+import type { Binding, BotConfig, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
+import { finalAnswer, recentTools, turnAnswer, type AttachmentPath } from './rules.ts'
+import type { BridgeStore } from './store.ts'
+
+export type TurnSettings = {
+  cardStreaming: boolean
+  pollIntervalMs: number
+  turnTimeoutSec: number
+}
+
+export type TurnDeps = {
+  cli: OrcaCli
+  store: BridgeStore
+  settings: () => TurnSettings
+  log: (scope: string, message: string) => void
+  onRunChange?: (run: RunRecord) => void
+}
+
+export type TurnRequest = {
+  api: FeishuApi
+  bot: BotConfig
+  message: InboundMessage
+  key: string
+  binding: Binding | null
+  workspace: WorkspaceOption
+  agent: string
+  prompt: string
+  target: FeishuTarget
+  quoted: { sender: string | null; text: string } | null
+  senderName: string | null
+  attachments: AttachmentPath[]
+  /** Hears every state change of this run, including the ones before it ends. */
+  onRunChange?: (run: RunRecord) => void
+}
+
+const MIN_UPDATE_GAP_MS = 1000
+
+function newRunId(): string {
+  return `r_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+export class TurnRunner {
+  private readonly deps: TurnDeps
+  private readonly controllers = new Map<string, AbortController>()
+
+  constructor(deps: TurnDeps) {
+    this.deps = deps
+  }
+
+  isRunning(id: string): boolean {
+    return this.controllers.has(id)
+  }
+
+  runningIds(): string[] {
+    return [...this.controllers.keys()]
+  }
+
+  /** Stops following a run. The Orca chat itself keeps going: a plugin cannot interrupt it. */
+  stop(id: string): boolean {
+    const controller = this.controllers.get(id)
+    if (!controller) return false
+    controller.abort()
+    return true
+  }
+
+  stopAll(): number {
+    let count = 0
+    for (const controller of this.controllers.values()) {
+      controller.abort()
+      count += 1
+    }
+    return count
+  }
+
+  async run(request: TurnRequest): Promise<RunRecord> {
+    const settings = this.deps.settings()
+    const id = newRunId()
+    const startedAt = Date.now()
+    const controller = new AbortController()
+    this.controllers.set(id, controller)
+    const log = (message: string) => this.deps.log('turn', `[${id}] ${message}`)
+
+    let run: RunRecord = {
+      id,
+      botId: request.bot.id,
+      chatId: request.message.chatId,
+      threadId: request.message.threadId,
+      messageId: request.message.messageId,
+      sessionKey: request.key,
+      question: request.prompt.slice(0, 2000),
+      state: 'launching',
+      startedAt,
+      workspaceName: request.workspace.name,
+      agent: request.agent
+    }
+    await this.persist(run)
+
+    const card = new CardSession({
+      api: request.api,
+      target: request.target,
+      log: (message) => log(message)
+    })
+
+    const streaming = settings.cardStreaming
+    const runningCard = (body: string, progress: string, steps: string[]): Record<string, unknown> =>
+      buildRunCard({
+        status: 'running',
+        body: clipMiddle(body, 5000, 6000),
+        progress,
+        steps,
+        runId: id,
+        streaming,
+        printFrequencyMs: 70
+      })
+
+    let answer = ''
+    let steps: string[] = []
+    let sessionId = request.binding?.orcaSessionId ?? null
+    let status: CardStatus = 'done'
+    let error: string | null = null
+    let needsInput = false
+
+    try {
+      await card.open(runningCard('', '已交给 Orca，等待第一条输出…', []), '已交给 Orca，正在处理…')
+
+      let waiter: Promise<{ ok: boolean; status: string }> | null = null
+      let waiterResult: { ok: boolean; status: string } | null = null
+      // Everything the session already said: `agent read` returns a window of the whole chat.
+      let baseline = ''
+      if (sessionId) {
+        try {
+          baseline = finalAnswer((await this.deps.cli.readSession(sessionId, 100)).entries)
+        } catch (caught) {
+          log(`baseline read failed: ${errorText(caught)}`)
+        }
+      }
+
+      if (sessionId) {
+        run = { ...run, state: 'running', via: 'send', orcaSessionId: sessionId }
+        await this.persist(run)
+        this.report(run, request)
+        const requestId = await this.deps.cli.sendMessage(sessionId, request.prompt, controller.signal)
+        log(`sent to ${sessionId} (request ${requestId})`)
+        waiter = this.deps.cli
+          .waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal })
+          .then((result) => {
+            waiterResult = result
+            return result
+          })
+          .catch((caught: unknown) => {
+            const failed = { ok: false, status: errorText(caught) }
+            waiterResult = failed
+            return failed
+          })
+      } else {
+        const launch = await this.deps.cli.launchChat({
+          workspacePath: request.workspace.path,
+          agent: request.agent,
+          prompt: request.prompt,
+          model: request.bot.model,
+          effort: request.bot.effort,
+          signal: controller.signal
+        })
+        if (!launch.sessionId) {
+          throw new Error(
+            launch.kind === 'terminal'
+              ? 'Orca 这次把 agent 开在了终端里，插件读不到终端会话。请把该 Agent 的界面切成 Chat 后重试。'
+              : 'Orca 没有返回会话 id。'
+          )
+        }
+        sessionId = launch.sessionId
+        run = { ...run, state: 'running', via: 'launch', orcaSessionId: sessionId }
+        await this.persist(run)
+        this.report(run, request)
+        log(`launched ${request.agent} in ${request.workspace.path} → ${sessionId}`)
+      }
+
+      let seenWorking = false
+      let doneReads = 0
+      let lastCardBody = ''
+      let lastCardSteps = ''
+      let lastUpdateAt = 0
+      let readError: string | null = null
+      const deadline = startedAt + settings.turnTimeoutSec * 1000
+
+      const applyRead = (read: OrcaReadResult): void => {
+        const body = turnAnswer(read.entries, baseline)
+        if (body) answer = body
+        steps = recentTools(read.entries)
+        if (read.state === 'working') seenWorking = true
+        if (read.state === 'done' && answer) doneReads += 1
+        else doneReads = 0
+      }
+
+      while (true) {
+        if (controller.signal.aborted) {
+          status = 'stopped'
+          break
+        }
+        const now = Date.now()
+        if (now > deadline) {
+          status = 'timeout'
+          break
+        }
+
+        try {
+          const read = await this.deps.cli.readSession(sessionId, 40)
+          readError = null
+          applyRead(read)
+          if (read.state === 'blocked' || read.state === 'waiting') {
+            needsInput = true
+            break
+          }
+        } catch (caught) {
+          readError = errorText(caught)
+          log(`read failed: ${readError}`)
+        }
+
+        if (waiterResult) {
+          const settled = waiterResult as { ok: boolean; status: string }
+          if (settled.ok) {
+            status = 'done'
+            break
+          }
+          if (settled.status === 'timed_out') {
+            // `agent wait` gives up after 600 s; the turn itself may still be running.
+            if (Date.now() < deadline) {
+              waiter = null
+              waiterResult = null
+            } else {
+              status = 'timeout'
+              break
+            }
+          } else {
+            status = 'error'
+            error = settled.status || '这一轮没有正常结束'
+            break
+          }
+        }
+
+        if (!waiter && (seenWorking || doneReads > 0) && doneReads >= (seenWorking ? 1 : 3)) {
+          status = 'done'
+          break
+        }
+
+        const elapsed = Date.now() - now
+        const progress = `⏳ 已用 ${formatDuration(Date.now() - startedAt)}${
+          readError ? ` · 读取失败：${readError}` : ''
+        }`
+        const stepsKey = steps.slice(-4).join(',')
+        if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
+          lastCardBody = answer
+          lastCardSteps = stepsKey
+          lastUpdateAt = Date.now()
+          await card.update(runningCard(answer, progress, steps))
+        }
+        await sleep(Math.max(250, settings.pollIntervalMs - elapsed), controller.signal)
+      }
+
+      if (controller.signal.aborted) status = 'stopped'
+
+      // One last read for the complete answer: the polled window may have been truncated.
+      try {
+        const read = await this.deps.cli.readSession(sessionId, 100)
+        const complete = turnAnswer(read.entries, baseline)
+        if (complete.length >= answer.length) answer = complete
+        steps = recentTools(read.entries)
+      } catch (caught) {
+        log(`final read failed: ${errorText(caught)}`)
+      }
+
+      const endedAt = Date.now()
+      let body = answer.trim() || '（Orca 没有返回文字内容）'
+      let note = ''
+      if (needsInput) note = 'Agent 正在等待你的确认，请到 Orca 里处理。'
+      if (status === 'timeout') {
+        note = `等了 ${formatDuration(endedAt - startedAt)} 还没结束。会话还在 Orca 里跑，之后可在 Orca 里看结果。`
+      }
+      if (status === 'stopped') {
+        note = '已停止跟踪这一轮（Orca 里的会话还在跑，需要的话去 Orca 停止）。'
+      }
+      if (error) body = `${body}\n\n**出错**：${error}`
+
+      let fileSent = false
+      if (answer.length > ANSWER_FILE_AFTER) {
+        body = `${clipMiddle(answer, 6000, 5000)}\n\n> 正文较长，完整内容见下面的 \`reply.md\`。`
+        fileSent = await this.sendAnswerFile(request, answer).catch((caught: unknown) => {
+          log(`reply.md failed: ${errorText(caught)}`)
+          return false
+        })
+      }
+
+      const finalCard = buildRunCard({
+        status,
+        body: clipMiddle(body, CARD_BODY_MAX, 2000),
+        footer: runFooter({
+          workspaceName: request.workspace.name,
+          agent: request.agent,
+          startedAt,
+          endedAt,
+          sessionId: sessionId ?? undefined
+        }),
+        streaming: false
+      })
+      await card.close(
+        withNote(finalCard, note),
+        `${body.slice(0, 400)}${fileSent ? '（完整内容见 reply.md）' : ''}`
+      )
+
+      if (sessionId) {
+        await this.deps.store.upsertBinding({
+          botId: request.bot.id,
+          key: request.key,
+          chatId: request.message.chatId,
+          threadId: request.message.threadId,
+          workspaceId: request.workspace.id,
+          workspacePath: request.workspace.path,
+          agent: request.agent,
+          orcaSessionId: sessionId,
+          createdAt: request.binding?.createdAt ?? startedAt,
+          lastUsedAt: endedAt,
+          turns: (request.binding?.turns ?? 0) + 1
+        })
+      }
+
+      const finished: RunRecord = {
+        ...run,
+        state:
+          status === 'done'
+            ? 'done'
+            : status === 'timeout'
+              ? 'timeout'
+              : status === 'stopped'
+                ? 'stopped'
+                : 'error',
+        endedAt,
+        answerChars: answer.length,
+        error: error ?? undefined
+      }
+      await this.persist(finished)
+      this.report(finished, request)
+      await this.deps.store.bumpStats({
+        turns: 1,
+        lastTurnAt: endedAt,
+        ...(status === 'error' ? { errors: 1, lastError: error ?? 'error' } : {})
+      })
+      return finished
+    } catch (caught) {
+      const endedAt = Date.now()
+      const message = errorText(caught)
+      log(`turn failed: ${message}`)
+      const failedCard = buildRunCard({
+        status: 'error',
+        body: `**这一轮没有跑起来**\n\n${message}`,
+        footer: runFooter({ workspaceName: request.workspace.name, agent: request.agent, startedAt, endedAt }),
+        streaming: false
+      })
+      await card.close(failedCard, `这一轮没有跑起来：${message}`).catch(() => undefined)
+      const failed: RunRecord = { ...run, state: 'error', endedAt, error: message }
+      await this.persist(failed)
+      this.report(failed, request)
+      await this.deps.store.bumpStats({ turns: 1, errors: 1, lastError: message, lastTurnAt: endedAt })
+      return failed
+    } finally {
+      this.controllers.delete(id)
+    }
+  }
+
+  private async sendAnswerFile(request: TurnRequest, text: string): Promise<boolean> {
+    const bytes = new TextEncoder().encode(text)
+    const fileKey = await request.api.uploadFile(bytes.buffer as ArrayBuffer, 'reply.md')
+    await request.api.sendFile(request.target, fileKey)
+    return true
+  }
+
+  private async persist(run: RunRecord): Promise<void> {
+    await this.deps.store.recordRun(run)
+    this.deps.onRunChange?.(run)
+  }
+
+  private report(run: RunRecord, request: TurnRequest): void {
+    request.onRunChange?.(run)
+  }
+}
+
+/** Cards have no free-text note field; append it as a quiet line instead. */
+function withNote(card: Record<string, unknown>, note: string): Record<string, unknown> {
+  if (!note) return card
+  const body = card.body as { elements?: Record<string, unknown>[] } | undefined
+  if (!body?.elements) return card
+  body.elements.push({ tag: 'markdown', element_id: 'note', content: `<font color='grey'>${note}</font>` })
+  return card
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

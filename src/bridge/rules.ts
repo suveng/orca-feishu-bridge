@@ -1,0 +1,217 @@
+/** Bridge rules that do not need a network: routing, access, triggers, commands and prompts. */
+import { oneLine } from '../shared/text.ts'
+import type { BotConfig, InboundAttachment, InboundMessage } from '../shared/types.ts'
+
+export type SessionKeyInput = {
+  chatType: 'p2p' | 'group'
+  chatId: string
+  threadId?: string
+}
+
+/**
+ * One Feishu conversation maps to one Orca chat:
+ * `p2p:<chat>` · `group:<chat>` · `thread:<chat>:<thread>`.
+ *
+ * `chatMode` is what `im.chat.get` reports: a topic group answers per topic, a normal group
+ * shares one session. `auto` follows that; `chat`/`thread` force one of the two.
+ */
+export function sessionKey(
+  bot: Pick<BotConfig, 'sessionScope'>,
+  message: SessionKeyInput & { messageId?: string },
+  chatMode?: 'group' | 'topic'
+): string {
+  if (message.chatType === 'p2p') return `p2p:${message.chatId}`
+  const topic = chatMode === 'topic'
+  const threadId =
+    message.threadId ?? (bot.sessionScope !== 'chat' && topic ? message.messageId : undefined)
+  if (bot.sessionScope === 'thread') {
+    return threadId ? `thread:${message.chatId}:${threadId}` : `group:${message.chatId}`
+  }
+  if (bot.sessionScope === 'auto' && topic && threadId) {
+    return `thread:${message.chatId}:${threadId}`
+  }
+  return `group:${message.chatId}`
+}
+
+export function senderAllowed(bot: BotConfig, openId: string): boolean {
+  if (bot.allowSenders.length === 0) return true
+  return bot.allowSenders.includes(openId)
+}
+
+export function chatAllowed(bot: BotConfig, chatId: string): boolean {
+  if (bot.allowChats.length === 0) return true
+  return bot.allowChats.includes(chatId)
+}
+
+export function keywordHit(bot: BotConfig, text: string): string | null {
+  const haystack = text.toLowerCase()
+  for (const keyword of bot.keywords) {
+    const needle = keyword.trim().toLowerCase()
+    if (needle && haystack.includes(needle)) return keyword
+  }
+  return null
+}
+
+/**
+ * Whether a group message starts a turn. Mentions are matched against the bot's own open_id,
+ * because Feishu only pushes group traffic the app is allowed to see.
+ */
+export function groupTrigger(
+  bot: BotConfig,
+  message: InboundMessage,
+  context: { botOpenId: string | null; botName: string | null }
+): { handle: boolean; reason: string } {
+  if (bot.groupTrigger === 'open') return { handle: true, reason: 'open' }
+  const mentioned = message.mentions.some((mention) => {
+    if (context.botOpenId) return mention.openId === context.botOpenId
+    return true
+  })
+  if (mentioned) return { handle: true, reason: 'mention' }
+  const keyword = keywordHit(bot, message.text)
+  if (keyword) return { handle: true, reason: `keyword:${keyword}` }
+  if (message.parentId && message.text) {
+    // A reply inside a thread the bot already answers in: Feishu only delivers it when the app
+    // may read group messages, so treat it as a continuation rather than dropping it.
+    return { handle: true, reason: 'thread-reply' }
+  }
+  return { handle: false, reason: 'not-triggered' }
+}
+
+export type ParsedCommand =
+  | { name: 'new' }
+  | { name: 'stop' }
+  | { name: 'status' }
+  | { name: 'help' }
+  | { name: 'agent'; arg: string }
+  | { name: 'workspace'; arg: string }
+  | null
+
+export function parseCommand(text: string): ParsedCommand {
+  const trimmed = text.trim()
+  const match = /^\/([a-zA-Z\u4e00-\u9fa5]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+  if (!match) return null
+  const name = (match[1] ?? '').toLowerCase()
+  const arg = (match[2] ?? '').trim()
+  switch (name) {
+    case 'new':
+    case 'reset':
+      return { name: 'new' }
+    case 'stop':
+    case 'cancel':
+      return { name: 'stop' }
+    case 'status':
+      return { name: 'status' }
+    case 'help':
+      return { name: 'help' }
+    case 'agent':
+      return arg ? { name: 'agent', arg } : { name: 'help' }
+    case 'workspace':
+    case 'ws':
+      return arg ? { name: 'workspace', arg } : { name: 'help' }
+    default:
+      return null
+  }
+}
+
+export type AttachmentPath = { path: string; name: string; kind: InboundAttachment['kind'] }
+
+/**
+ * The prompt an Orca chat receives. The first turn of a session carries the Feishu protocol
+ * preamble and the bot's own instructions; later turns stay to one short line so the context
+ * window is not filled with repeated boilerplate.
+ */
+export function buildPrompt(input: {
+  bot: BotConfig
+  isNewSession: boolean
+  workspacePath: string
+  branch?: string | null
+  question: string
+  senderName?: string | null
+  attachments: AttachmentPath[]
+  quoted?: { sender?: string | null; text: string } | null
+  inGroup: boolean
+  historyNote?: string | null
+}): string {
+  const parts: string[] = []
+  if (input.isNewSession) {
+    const lines = [
+      '[飞书 · Orca 桥接]',
+      '你在和飞书里的用户对话，回答会原样发进飞书卡片。要求：',
+      '- 用简洁的 Markdown；卡片窄，不要用表格，长清单用短项目符号。',
+      '- 代码放进围栏代码块，标明语言。',
+      '- 需要用户看图片或文件时，把本机绝对路径单独写一行。',
+      `- 当前工作区：${input.workspacePath}${input.branch ? `（分支 ${input.branch}）` : ''}`,
+      '- 用户看不到工具调用细节，只说结论和必要依据。'
+    ]
+    if (input.bot.systemPrompt.trim()) {
+      lines.push('', '[机器人附加指令]', input.bot.systemPrompt.trim())
+    }
+    parts.push(lines.join('\n'))
+  } else {
+    parts.push('[飞书] 继续上面的对话。')
+  }
+
+  if (input.historyNote) parts.push(input.historyNote)
+  if (input.quoted?.text) {
+    const who = input.quoted.sender ? `${input.quoted.sender}：` : ''
+    parts.push(`[引用消息]\n> ${who}${oneLine(input.quoted.text, 600)}`)
+  }
+
+  const speaker = input.senderName ? `${input.senderName}` : input.inGroup ? '群成员' : '用户'
+  parts.push(`${speaker}在飞书说：\n${input.question.trim() || '（只发了附件）'}`)
+
+  if (input.attachments.length > 0) {
+    const lines = input.attachments.map((item) => `- ${item.path}${labelForKind(item.kind, item.name)}`)
+    parts.push(`[附件·已下载到本机]\n${lines.join('\n')}`)
+  }
+  return parts.join('\n\n')
+}
+
+function labelForKind(kind: InboundAttachment['kind'], name: string): string {
+  if (kind === 'image') return `（图片 ${name}）`
+  if (kind === 'audio') return '（语音）'
+  if (kind === 'media') return `（视频 ${name}）`
+  return `（文件 ${name}）`
+}
+
+/** Body shown on the card while a turn runs, from the newest conversation entries. */
+export function runningBody(entries: { kind: string; text?: string }[]): string {
+  const messages = entries
+    .filter((entry) => entry.kind === 'message' && typeof entry.text === 'string')
+    .map((entry) => (entry.text as string).trim())
+    .filter(Boolean)
+  return messages.join('\n\n')
+}
+
+export function recentTools(entries: { kind: string; name?: string }[]): string[] {
+  return entries.filter((entry) => entry.kind === 'tool' && entry.name).map((entry) => entry.name as string)
+}
+
+/**
+ * The answer *this* turn produced. `orca agent read` returns a window of the whole transcript, so
+ * the text seen before the turn started is subtracted; when the window has shifted (a long
+ * conversation), the newest assistant message is the safest answer.
+ */
+export function turnAnswer(
+  entries: { kind: string; role?: string; text?: string }[],
+  baseline: string
+): string {
+  const full = finalAnswer(entries)
+  if (!baseline) return full
+  if (full === baseline) return ''
+  if (full.startsWith(baseline)) return full.slice(baseline.length).trim()
+  const messages = entries.filter(
+    (entry) => entry.kind === 'message' && entry.role !== 'user' && typeof entry.text === 'string'
+  )
+  return (messages.at(-1)?.text ?? '').trim()
+}
+
+/** The finished answer: the last assistant message, or everything when it is split. */
+export function finalAnswer(entries: { kind: string; role?: string; text?: string }[]): string {
+  const assistant = entries
+    .filter((entry) => entry.kind === 'message' && entry.role !== 'user' && typeof entry.text === 'string')
+    .map((entry) => (entry.text as string).trim())
+    .filter(Boolean)
+  if (assistant.length === 0) return ''
+  return assistant.join('\n\n')
+}
