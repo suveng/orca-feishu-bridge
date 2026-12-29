@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { BotConfig, InboundMessage } from '../shared/types.ts'
 import {
   buildPrompt,
+  compactSteps,
   finalAnswer,
   groupTrigger,
   parseCommand,
@@ -133,8 +134,19 @@ test('reads the answer and tool names out of a transcript window', () => {
     { kind: 'message', role: 'assistant', text: '都过了。' }
   ]
   assert.equal(finalAnswer(entries), '都过了。')
-  assert.deepEqual(recentTools(entries), ['bash'])
+  assert.deepEqual(recentTools(entries), [{ tool: 'bash', ok: true }])
   assert.equal(finalAnswer([{ kind: 'other' }]), '')
+})
+
+test('repeats collapse and failures keep a mark', () => {
+  const steps = [
+    { tool: 'bash', ok: true },
+    { tool: 'bash', ok: true },
+    { tool: 'bash', ok: false },
+    { tool: 'read', ok: true }
+  ]
+  assert.equal(compactSteps(steps), 'bash ×3 ✗ · read')
+  assert.deepEqual(recentTools([{ kind: 'tool', name: 'bash', state: 'failed' }]), [{ tool: 'bash', ok: false }])
 })
 
 test('a follow-up answer excludes what the session already said', () => {

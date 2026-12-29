@@ -337,10 +337,20 @@ export class FeishuApi {
     return this.send(target, 'file', { file_key: fileKey })
   }
 
-  /** Adds an emoji reaction; failures are the caller's to ignore. */
-  async addReaction(messageId: string, emojiType: string): Promise<void> {
-    await this.request('POST', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
-      body: { reaction_type: { emoji_type: emojiType } }
-    })
+  /** Adds an emoji reaction and returns its id, so it can be taken back later. */
+  async addReaction(messageId: string, emojiType: string): Promise<string | null> {
+    const data = (await this.request(
+      'POST',
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      { body: { reaction_type: { emoji_type: emojiType } } }
+    )) as { reaction_id?: string }
+    return data?.reaction_id ?? null
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    await this.request(
+      'DELETE',
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`
+    )
   }
 }

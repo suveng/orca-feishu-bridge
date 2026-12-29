@@ -183,8 +183,33 @@ export function runningBody(entries: { kind: string; text?: string }[]): string 
   return messages.join('\n\n')
 }
 
-export function recentTools(entries: { kind: string; name?: string }[]): string[] {
-  return entries.filter((entry) => entry.kind === 'tool' && entry.name).map((entry) => entry.name as string)
+export type ToolStep = { tool: string; ok: boolean }
+
+export function recentTools(entries: { kind: string; name?: string; state?: string }[]): ToolStep[] {
+  return entries
+    .filter((entry) => entry.kind === 'tool' && entry.name)
+    .map((entry) => ({ tool: entry.name as string, ok: entry.state !== 'failed' }))
+}
+
+/**
+ * 「bash ×4 · read ×1」: consecutive repeats collapse, failures get a mark. A card that lists the
+ * same tool name four times says nothing; the count and the failure are what a person reads.
+ */
+export function compactSteps(steps: ToolStep[], limit = 4): string {
+  const runs: { tool: string; times: number; failed: number }[] = []
+  for (const step of steps) {
+    const last = runs[runs.length - 1]
+    if (last && last.tool === step.tool) {
+      last.times += 1
+      if (!step.ok) last.failed += 1
+    } else {
+      runs.push({ tool: step.tool, times: 1, failed: step.ok ? 0 : 1 })
+    }
+  }
+  return runs
+    .slice(-limit)
+    .map((run) => `${run.tool}${run.times > 1 ? ` ×${run.times}` : ''}${run.failed ? ' ✗' : ''}`)
+    .join(' · ')
 }
 
 /**

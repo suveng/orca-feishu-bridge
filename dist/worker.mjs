@@ -129221,6 +129221,160 @@ function boolSetting(value, fallback) {
 }
 __name(boolSetting, "boolSetting");
 
+// src/bridge/rules.ts
+function sessionKey(bot, message, chatMode) {
+  if (message.chatType === "p2p") return `p2p:${message.chatId}`;
+  const topic = chatMode === "topic";
+  const threadId = message.threadId ?? (bot.sessionScope !== "chat" && topic ? message.messageId : void 0);
+  if (bot.sessionScope === "thread") {
+    return threadId ? `thread:${message.chatId}:${threadId}` : `group:${message.chatId}`;
+  }
+  if (bot.sessionScope === "auto" && topic && threadId) {
+    return `thread:${message.chatId}:${threadId}`;
+  }
+  return `group:${message.chatId}`;
+}
+__name(sessionKey, "sessionKey");
+function senderAllowed(bot, openId) {
+  if (bot.allowSenders.length === 0) return true;
+  return bot.allowSenders.includes(openId);
+}
+__name(senderAllowed, "senderAllowed");
+function chatAllowed(bot, chatId) {
+  if (bot.allowChats.length === 0) return true;
+  return bot.allowChats.includes(chatId);
+}
+__name(chatAllowed, "chatAllowed");
+function keywordHit(bot, text) {
+  const haystack = text.toLowerCase();
+  for (const keyword of bot.keywords) {
+    const needle = keyword.trim().toLowerCase();
+    if (needle && haystack.includes(needle)) return keyword;
+  }
+  return null;
+}
+__name(keywordHit, "keywordHit");
+function groupTrigger(bot, message, context) {
+  if (bot.groupTrigger === "open") return { handle: true, reason: "open" };
+  const mentioned = message.mentions.some((mention) => {
+    if (context.botOpenId) return mention.openId === context.botOpenId;
+    return true;
+  });
+  if (mentioned) return { handle: true, reason: "mention" };
+  const keyword = keywordHit(bot, message.text);
+  if (keyword) return { handle: true, reason: `keyword:${keyword}` };
+  if (message.parentId && message.text) {
+    return { handle: true, reason: "thread-reply" };
+  }
+  return { handle: false, reason: "not-triggered" };
+}
+__name(groupTrigger, "groupTrigger");
+function parseCommand(text) {
+  const trimmed = text.trim();
+  const match = /^\/([a-zA-Z\u4e00-\u9fa5]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (!match) return null;
+  const name = (match[1] ?? "").toLowerCase();
+  const arg = (match[2] ?? "").trim();
+  switch (name) {
+    case "new":
+    case "reset":
+      return { name: "new" };
+    case "stop":
+    case "cancel":
+      return { name: "stop" };
+    case "status":
+      return { name: "status" };
+    case "help":
+      return { name: "help" };
+    case "agent":
+      return arg ? { name: "agent", arg } : { name: "help" };
+    case "workspace":
+    case "ws":
+      return arg ? { name: "workspace", arg } : { name: "help" };
+    default:
+      return null;
+  }
+}
+__name(parseCommand, "parseCommand");
+function buildPrompt(input) {
+  const parts = [];
+  if (input.isNewSession) {
+    const lines = [
+      "[\u98DE\u4E66 \xB7 Orca \u6865\u63A5]",
+      "\u4F60\u5728\u548C\u98DE\u4E66\u91CC\u7684\u7528\u6237\u5BF9\u8BDD\uFF0C\u56DE\u7B54\u4F1A\u539F\u6837\u53D1\u8FDB\u98DE\u4E66\u5361\u7247\u3002\u8981\u6C42\uFF1A",
+      "- \u7528\u7B80\u6D01\u7684 Markdown\uFF1B\u5361\u7247\u7A84\uFF0C\u4E0D\u8981\u7528\u8868\u683C\uFF0C\u957F\u6E05\u5355\u7528\u77ED\u9879\u76EE\u7B26\u53F7\u3002",
+      "- \u4EE3\u7801\u653E\u8FDB\u56F4\u680F\u4EE3\u7801\u5757\uFF0C\u6807\u660E\u8BED\u8A00\u3002",
+      "- \u9700\u8981\u7528\u6237\u770B\u56FE\u7247\u6216\u6587\u4EF6\u65F6\uFF0C\u628A\u672C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u5355\u72EC\u5199\u4E00\u884C\u3002",
+      `- \u5F53\u524D\u5DE5\u4F5C\u533A\uFF1A${input.workspacePath}${input.branch ? `\uFF08\u5206\u652F ${input.branch}\uFF09` : ""}`,
+      "- \u7528\u6237\u770B\u4E0D\u5230\u5DE5\u5177\u8C03\u7528\u7EC6\u8282\uFF0C\u53EA\u8BF4\u7ED3\u8BBA\u548C\u5FC5\u8981\u4F9D\u636E\u3002"
+    ];
+    if (input.bot.systemPrompt.trim()) {
+      lines.push("", "[\u673A\u5668\u4EBA\u9644\u52A0\u6307\u4EE4]", input.bot.systemPrompt.trim());
+    }
+    parts.push(lines.join("\n"));
+  } else {
+    parts.push("[\u98DE\u4E66] \u7EE7\u7EED\u4E0A\u9762\u7684\u5BF9\u8BDD\u3002");
+  }
+  if (input.historyNote) parts.push(input.historyNote);
+  if (input.quoted?.text) {
+    const who = input.quoted.sender ? `${input.quoted.sender}\uFF1A` : "";
+    parts.push(`[\u5F15\u7528\u6D88\u606F]
+> ${who}${oneLine(input.quoted.text, 600)}`);
+  }
+  const speaker = input.senderName ? `${input.senderName}` : input.inGroup ? "\u7FA4\u6210\u5458" : "\u7528\u6237";
+  parts.push(`${speaker}\u5728\u98DE\u4E66\u8BF4\uFF1A
+${input.question.trim() || "\uFF08\u53EA\u53D1\u4E86\u9644\u4EF6\uFF09"}`);
+  if (input.attachments.length > 0) {
+    const lines = input.attachments.map((item) => `- ${item.path}${labelForKind(item.kind, item.name)}`);
+    parts.push(`[\u9644\u4EF6\xB7\u5DF2\u4E0B\u8F7D\u5230\u672C\u673A]
+${lines.join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+__name(buildPrompt, "buildPrompt");
+function labelForKind(kind, name) {
+  if (kind === "image") return `\uFF08\u56FE\u7247 ${name}\uFF09`;
+  if (kind === "audio") return "\uFF08\u8BED\u97F3\uFF09";
+  if (kind === "media") return `\uFF08\u89C6\u9891 ${name}\uFF09`;
+  return `\uFF08\u6587\u4EF6 ${name}\uFF09`;
+}
+__name(labelForKind, "labelForKind");
+function recentTools(entries) {
+  return entries.filter((entry) => entry.kind === "tool" && entry.name).map((entry) => ({ tool: entry.name, ok: entry.state !== "failed" }));
+}
+__name(recentTools, "recentTools");
+function compactSteps(steps, limit = 4) {
+  const runs = [];
+  for (const step of steps) {
+    const last = runs[runs.length - 1];
+    if (last && last.tool === step.tool) {
+      last.times += 1;
+      if (!step.ok) last.failed += 1;
+    } else {
+      runs.push({ tool: step.tool, times: 1, failed: step.ok ? 0 : 1 });
+    }
+  }
+  return runs.slice(-limit).map((run) => `${run.tool}${run.times > 1 ? ` \xD7${run.times}` : ""}${run.failed ? " \u2717" : ""}`).join(" \xB7 ");
+}
+__name(compactSteps, "compactSteps");
+function turnAnswer(entries, baseline) {
+  const full = finalAnswer(entries);
+  if (!baseline) return full;
+  if (full === baseline) return "";
+  if (full.startsWith(baseline)) return full.slice(baseline.length).trim();
+  const messages = entries.filter(
+    (entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string"
+  );
+  return (messages.at(-1)?.text ?? "").trim();
+}
+__name(turnAnswer, "turnAnswer");
+function finalAnswer(entries) {
+  const assistant = entries.filter((entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string").map((entry) => entry.text.trim()).filter(Boolean);
+  if (assistant.length === 0) return "";
+  return assistant.join("\n\n");
+}
+__name(finalAnswer, "finalAnswer");
+
 // src/feishu/card.ts
 var STATUS_TEMPLATE = {
   running: "blue",
@@ -129241,19 +129395,15 @@ function buildRunCard(input) {
   const body = (input.body ?? "").trim();
   const elements = [];
   if (input.progress && running) {
+    const tools = input.steps && input.steps.length > 0 ? ` \xB7 ${compactSteps(input.steps)}` : "";
     elements.push({
       tag: "markdown",
       element_id: "progress",
-      content: `<font color='grey'>${escapeMarkdown(input.progress)}</font>`
+      content: `<font color='grey'>${escapeMarkdown(`${input.progress}${tools}`)}</font>`
     });
   }
-  if (running && input.steps && input.steps.length > 0) {
-    const steps = input.steps.slice(-4).map((step) => `\`${step}\``).join(" \xB7 ");
-    elements.push({
-      tag: "markdown",
-      element_id: "steps",
-      content: `<font color='grey'>\u6700\u8FD1\u5DE5\u5177\uFF1A${steps}</font>`
-    });
+  if (input.steps && input.steps.length > 0) {
+    elements.push(executionPanel(input.steps, running));
   }
   elements.push({
     tag: "markdown",
@@ -129300,6 +129450,31 @@ function buildRunCard(input) {
   };
 }
 __name(buildRunCard, "buildRunCard");
+function executionPanel(steps, running) {
+  const failed = steps.filter((step) => !step.ok).length;
+  const title = `\u6267\u884C\u8FC7\u7A0B \xB7 ${steps.length} \u6B65${failed ? ` \xB7 ${failed} \u4E2A\u5931\u8D25` : ""}`;
+  const lines = steps.slice(-40).map((step, index) => {
+    const mark = step.ok ? "" : " \u2717";
+    return `${index + 1}. \`${truncate(step.tool, 40)}\`${mark}`;
+  });
+  return {
+    tag: "collapsible_panel",
+    element_id: "steps",
+    expanded: running && steps.length <= 4,
+    header: {
+      title: { tag: "markdown", content: `**${title}**` },
+      vertical_align: "center",
+      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+      icon_position: "right",
+      icon_expanded_angle: -180
+    },
+    border: { color: "grey", corner_radius: "5px" },
+    vertical_spacing: "4px",
+    padding: "4px 8px 4px 8px",
+    elements: [{ tag: "markdown", content: lines.join("\n") }]
+  };
+}
+__name(executionPanel, "executionPanel");
 function buildNoticeCard(input) {
   return {
     schema: "2.0",
@@ -129599,11 +129774,20 @@ var FeishuApi = class {
   async sendFile(target, fileKey) {
     return this.send(target, "file", { file_key: fileKey });
   }
-  /** Adds an emoji reaction; failures are the caller's to ignore. */
+  /** Adds an emoji reaction and returns its id, so it can be taken back later. */
   async addReaction(messageId, emojiType) {
-    await this.request("POST", `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
-      body: { reaction_type: { emoji_type: emojiType } }
-    });
+    const data = await this.request(
+      "POST",
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      { body: { reaction_type: { emoji_type: emojiType } } }
+    );
+    return data?.reaction_id ?? null;
+  }
+  async removeReaction(messageId, reactionId) {
+    await this.request(
+      "DELETE",
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`
+    );
   }
 };
 
@@ -130130,146 +130314,6 @@ function parseInboundMessage(raw, botId) {
 }
 __name(parseInboundMessage, "parseInboundMessage");
 
-// src/bridge/rules.ts
-function sessionKey(bot, message, chatMode) {
-  if (message.chatType === "p2p") return `p2p:${message.chatId}`;
-  const topic = chatMode === "topic";
-  const threadId = message.threadId ?? (bot.sessionScope !== "chat" && topic ? message.messageId : void 0);
-  if (bot.sessionScope === "thread") {
-    return threadId ? `thread:${message.chatId}:${threadId}` : `group:${message.chatId}`;
-  }
-  if (bot.sessionScope === "auto" && topic && threadId) {
-    return `thread:${message.chatId}:${threadId}`;
-  }
-  return `group:${message.chatId}`;
-}
-__name(sessionKey, "sessionKey");
-function senderAllowed(bot, openId) {
-  if (bot.allowSenders.length === 0) return true;
-  return bot.allowSenders.includes(openId);
-}
-__name(senderAllowed, "senderAllowed");
-function chatAllowed(bot, chatId) {
-  if (bot.allowChats.length === 0) return true;
-  return bot.allowChats.includes(chatId);
-}
-__name(chatAllowed, "chatAllowed");
-function keywordHit(bot, text) {
-  const haystack = text.toLowerCase();
-  for (const keyword of bot.keywords) {
-    const needle = keyword.trim().toLowerCase();
-    if (needle && haystack.includes(needle)) return keyword;
-  }
-  return null;
-}
-__name(keywordHit, "keywordHit");
-function groupTrigger(bot, message, context) {
-  if (bot.groupTrigger === "open") return { handle: true, reason: "open" };
-  const mentioned = message.mentions.some((mention) => {
-    if (context.botOpenId) return mention.openId === context.botOpenId;
-    return true;
-  });
-  if (mentioned) return { handle: true, reason: "mention" };
-  const keyword = keywordHit(bot, message.text);
-  if (keyword) return { handle: true, reason: `keyword:${keyword}` };
-  if (message.parentId && message.text) {
-    return { handle: true, reason: "thread-reply" };
-  }
-  return { handle: false, reason: "not-triggered" };
-}
-__name(groupTrigger, "groupTrigger");
-function parseCommand(text) {
-  const trimmed = text.trim();
-  const match = /^\/([a-zA-Z\u4e00-\u9fa5]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-  if (!match) return null;
-  const name = (match[1] ?? "").toLowerCase();
-  const arg = (match[2] ?? "").trim();
-  switch (name) {
-    case "new":
-    case "reset":
-      return { name: "new" };
-    case "stop":
-    case "cancel":
-      return { name: "stop" };
-    case "status":
-      return { name: "status" };
-    case "help":
-      return { name: "help" };
-    case "agent":
-      return arg ? { name: "agent", arg } : { name: "help" };
-    case "workspace":
-    case "ws":
-      return arg ? { name: "workspace", arg } : { name: "help" };
-    default:
-      return null;
-  }
-}
-__name(parseCommand, "parseCommand");
-function buildPrompt(input) {
-  const parts = [];
-  if (input.isNewSession) {
-    const lines = [
-      "[\u98DE\u4E66 \xB7 Orca \u6865\u63A5]",
-      "\u4F60\u5728\u548C\u98DE\u4E66\u91CC\u7684\u7528\u6237\u5BF9\u8BDD\uFF0C\u56DE\u7B54\u4F1A\u539F\u6837\u53D1\u8FDB\u98DE\u4E66\u5361\u7247\u3002\u8981\u6C42\uFF1A",
-      "- \u7528\u7B80\u6D01\u7684 Markdown\uFF1B\u5361\u7247\u7A84\uFF0C\u4E0D\u8981\u7528\u8868\u683C\uFF0C\u957F\u6E05\u5355\u7528\u77ED\u9879\u76EE\u7B26\u53F7\u3002",
-      "- \u4EE3\u7801\u653E\u8FDB\u56F4\u680F\u4EE3\u7801\u5757\uFF0C\u6807\u660E\u8BED\u8A00\u3002",
-      "- \u9700\u8981\u7528\u6237\u770B\u56FE\u7247\u6216\u6587\u4EF6\u65F6\uFF0C\u628A\u672C\u673A\u7EDD\u5BF9\u8DEF\u5F84\u5355\u72EC\u5199\u4E00\u884C\u3002",
-      `- \u5F53\u524D\u5DE5\u4F5C\u533A\uFF1A${input.workspacePath}${input.branch ? `\uFF08\u5206\u652F ${input.branch}\uFF09` : ""}`,
-      "- \u7528\u6237\u770B\u4E0D\u5230\u5DE5\u5177\u8C03\u7528\u7EC6\u8282\uFF0C\u53EA\u8BF4\u7ED3\u8BBA\u548C\u5FC5\u8981\u4F9D\u636E\u3002"
-    ];
-    if (input.bot.systemPrompt.trim()) {
-      lines.push("", "[\u673A\u5668\u4EBA\u9644\u52A0\u6307\u4EE4]", input.bot.systemPrompt.trim());
-    }
-    parts.push(lines.join("\n"));
-  } else {
-    parts.push("[\u98DE\u4E66] \u7EE7\u7EED\u4E0A\u9762\u7684\u5BF9\u8BDD\u3002");
-  }
-  if (input.historyNote) parts.push(input.historyNote);
-  if (input.quoted?.text) {
-    const who = input.quoted.sender ? `${input.quoted.sender}\uFF1A` : "";
-    parts.push(`[\u5F15\u7528\u6D88\u606F]
-> ${who}${oneLine(input.quoted.text, 600)}`);
-  }
-  const speaker = input.senderName ? `${input.senderName}` : input.inGroup ? "\u7FA4\u6210\u5458" : "\u7528\u6237";
-  parts.push(`${speaker}\u5728\u98DE\u4E66\u8BF4\uFF1A
-${input.question.trim() || "\uFF08\u53EA\u53D1\u4E86\u9644\u4EF6\uFF09"}`);
-  if (input.attachments.length > 0) {
-    const lines = input.attachments.map((item) => `- ${item.path}${labelForKind(item.kind, item.name)}`);
-    parts.push(`[\u9644\u4EF6\xB7\u5DF2\u4E0B\u8F7D\u5230\u672C\u673A]
-${lines.join("\n")}`);
-  }
-  return parts.join("\n\n");
-}
-__name(buildPrompt, "buildPrompt");
-function labelForKind(kind, name) {
-  if (kind === "image") return `\uFF08\u56FE\u7247 ${name}\uFF09`;
-  if (kind === "audio") return "\uFF08\u8BED\u97F3\uFF09";
-  if (kind === "media") return `\uFF08\u89C6\u9891 ${name}\uFF09`;
-  return `\uFF08\u6587\u4EF6 ${name}\uFF09`;
-}
-__name(labelForKind, "labelForKind");
-function recentTools(entries) {
-  return entries.filter((entry) => entry.kind === "tool" && entry.name).map((entry) => entry.name);
-}
-__name(recentTools, "recentTools");
-function turnAnswer(entries, baseline) {
-  const full = finalAnswer(entries);
-  if (!baseline) return full;
-  if (full === baseline) return "";
-  if (full.startsWith(baseline)) return full.slice(baseline.length).trim();
-  const messages = entries.filter(
-    (entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string"
-  );
-  return (messages.at(-1)?.text ?? "").trim();
-}
-__name(turnAnswer, "turnAnswer");
-function finalAnswer(entries) {
-  const assistant = entries.filter((entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string").map((entry) => entry.text.trim()).filter(Boolean);
-  if (assistant.length === 0) return "";
-  return assistant.join("\n\n");
-}
-__name(finalAnswer, "finalAnswer");
-
 // src/bridge/bot.ts
 var MAX_ATTACHMENTS = 4;
 var MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -130741,9 +130785,11 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
       "turn",
       `${this.bot.name}: \u7528\u5DE5\u4F5C\u533A ${workspace.path} \xB7 Agent ${agent}${binding ? " \xB7 \u7EED\u63A5\u4F1A\u8BDD" : " \xB7 \u65B0\u4F1A\u8BDD"}`
     );
+    const reactionId = await this.api.addReaction(message.messageId, "OnIt").catch(() => null);
+    let finished = null;
     const release = await this.host.acquireSlot();
     try {
-      await this.host.turn.run({
+      finished = await this.host.turn.run({
         api: this.api,
         bot: this.bot,
         message,
@@ -130761,6 +130807,11 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
       });
     } finally {
       release();
+      if (reactionId) {
+        await this.api.removeReaction(message.messageId, reactionId).catch(() => void 0);
+      }
+      const emoji = finished?.state === "done" ? "DONE" : "ERROR";
+      if (finished) await this.api.addReaction(message.messageId, emoji).catch(() => void 0);
     }
   }
   trackRun(key, run) {
@@ -131376,7 +131427,7 @@ var TurnRunner = class {
         }
         const elapsed = Date.now() - now;
         const progress = `\u23F3 \u5DF2\u7528 ${formatDuration(Date.now() - startedAt)}${readError ? ` \xB7 \u8BFB\u53D6\u5931\u8D25\uFF1A${readError}` : ""}`;
-        const stepsKey = steps.slice(-4).join(",");
+        const stepsKey = steps.map((step) => `${step.tool}:${step.ok}`).join(",");
         if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
           lastCardBody = answer;
           lastCardSteps = stepsKey;
@@ -131984,7 +132035,8 @@ var BridgeService = class {
               "im:message:send_as_bot",
               "im:resource",
               "cardkit:card:write",
-              "contact:user.base:readonly"
+              "contact:user.base:readonly",
+              "im:message.reactions:write_only"
             ]
           },
           events: { items: { tenant: ["im.message.receive_v1"] } },

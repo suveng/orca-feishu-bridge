@@ -1,5 +1,7 @@
 /** Feishu card 2.0 builders. Pure: every function returns the JSON Feishu expects. */
-import { formatDuration, oneLine } from '../shared/text.ts'
+import { formatDuration, oneLine, truncate } from '../shared/text.ts'
+import type { ToolStep } from '../bridge/rules.ts'
+import { compactSteps } from '../bridge/rules.ts'
 
 export type CardStatus = 'running' | 'done' | 'error' | 'timeout' | 'stopped'
 
@@ -14,8 +16,8 @@ export type RunCardInput = {
   /** CardKit streaming print; the caller turns it off when the run ends. */
   streaming?: boolean
   printFrequencyMs?: number
-  /** Recent tool names, shown while running. */
-  steps?: string[]
+  /** Tool calls this turn made, in order. */
+  steps?: ToolStep[]
 }
 
 const STATUS_TEMPLATE: Record<CardStatus, string> = {
@@ -40,19 +42,15 @@ export function buildRunCard(input: RunCardInput): Record<string, unknown> {
   const elements: Record<string, unknown>[] = []
 
   if (input.progress && running) {
+    const tools = input.steps && input.steps.length > 0 ? ` · ${compactSteps(input.steps)}` : ''
     elements.push({
       tag: 'markdown',
       element_id: 'progress',
-      content: `<font color='grey'>${escapeMarkdown(input.progress)}</font>`
+      content: `<font color='grey'>${escapeMarkdown(`${input.progress}${tools}`)}</font>`
     })
   }
-  if (running && input.steps && input.steps.length > 0) {
-    const steps = input.steps.slice(-4).map((step) => `\`${step}\``).join(' · ')
-    elements.push({
-      tag: 'markdown',
-      element_id: 'steps',
-      content: `<font color='grey'>最近工具：${steps}</font>`
-    })
+  if (input.steps && input.steps.length > 0) {
+    elements.push(executionPanel(input.steps, running))
   }
 
   elements.push({
@@ -101,6 +99,32 @@ export function buildRunCard(input: RunCardInput): Record<string, unknown> {
       title: { tag: 'plain_text', content: STATUS_TITLE[input.status] }
     },
     body: { elements }
+  }
+}
+
+/** A collapsed「执行过程」panel: one numbered line per tool call, failures marked. */
+function executionPanel(steps: ToolStep[], running: boolean): Record<string, unknown> {
+  const failed = steps.filter((step) => !step.ok).length
+  const title = `执行过程 · ${steps.length} 步${failed ? ` · ${failed} 个失败` : ''}`
+  const lines = steps.slice(-40).map((step, index) => {
+    const mark = step.ok ? '' : ' ✗'
+    return `${index + 1}. \`${truncate(step.tool, 40)}\`${mark}`
+  })
+  return {
+    tag: 'collapsible_panel',
+    element_id: 'steps',
+    expanded: running && steps.length <= 4,
+    header: {
+      title: { tag: 'markdown', content: `**${title}**` },
+      vertical_align: 'center',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180
+    },
+    border: { color: 'grey', corner_radius: '5px' },
+    vertical_spacing: '4px',
+    padding: '4px 8px 4px 8px',
+    elements: [{ tag: 'markdown', content: lines.join('\n') }]
   }
 }
 

@@ -546,7 +546,8 @@ export class BridgeService implements BotHost {
                 'im:message:send_as_bot',
                 'im:resource',
                 'cardkit:card:write',
-                'contact:user.base:readonly'
+                'contact:user.base:readonly',
+                'im:message.reactions:write_only'
               ]
             },
             events: { items: { tenant: ['im.message.receive_v1'] } },

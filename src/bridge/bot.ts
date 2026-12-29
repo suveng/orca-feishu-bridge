@@ -607,9 +607,11 @@ export class BotRuntime {
       'turn',
       `${this.bot.name}: 用工作区 ${workspace.path} · Agent ${agent}${binding ? ' · 续接会话' : ' · 新会话'}`
     )
+    const reactionId = await this.api.addReaction(message.messageId, 'OnIt').catch(() => null)
+    let finished: RunRecord | null = null
     const release = await this.host.acquireSlot()
     try {
-      await this.host.turn.run({
+      finished = await this.host.turn.run({
         api: this.api,
         bot: this.bot,
         message,
@@ -627,6 +629,12 @@ export class BotRuntime {
       })
     } finally {
       release()
+      if (reactionId) {
+        await this.api.removeReaction(message.messageId, reactionId).catch(() => undefined)
+      }
+      // A finished turn leaves a face on the question, so a glance at the chat says how it went.
+      const emoji = finished?.state === 'done' ? 'DONE' : 'ERROR'
+      if (finished) await this.api.addReaction(message.messageId, emoji).catch(() => undefined)
     }
   }
 

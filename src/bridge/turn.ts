@@ -19,7 +19,7 @@ import {
   RUNNING_BODY_MAX_BYTES
 } from '../shared/text.ts'
 import type { Binding, BotConfig, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
-import { finalAnswer, recentTools, turnAnswer, type AttachmentPath } from './rules.ts'
+import { finalAnswer, recentTools, turnAnswer, type AttachmentPath, type ToolStep } from './rules.ts'
 import type { BridgeStore } from './store.ts'
 
 export type TurnSettings = {
@@ -122,7 +122,7 @@ export class TurnRunner {
     })
 
     const streaming = settings.cardStreaming
-    const runningCard = (body: string, progress: string, steps: string[]): Record<string, unknown> =>
+    const runningCard = (body: string, progress: string, steps: ToolStep[]): Record<string, unknown> =>
       buildRunCard({
         status: 'running',
         body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
@@ -134,7 +134,7 @@ export class TurnRunner {
       })
 
     let answer = ''
-    let steps: string[] = []
+    let steps: ToolStep[] = []
     let sessionId = request.binding?.orcaSessionId ?? null
     let status: CardStatus = 'done'
     let error: string | null = null
@@ -280,7 +280,7 @@ export class TurnRunner {
         const progress = `⏳ 已用 ${formatDuration(Date.now() - startedAt)}${
           readError ? ` · 读取失败：${readError}` : ''
         }`
-        const stepsKey = steps.slice(-4).join(',')
+        const stepsKey = steps.map((step) => `${step.tool}:${step.ok}`).join(',')
         if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
           lastCardBody = answer
           lastCardSteps = stepsKey

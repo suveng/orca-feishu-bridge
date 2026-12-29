@@ -12,7 +12,10 @@ test('a running card streams and offers a stop button', () => {
     status: 'running',
     body: '正在读文件',
     progress: '⏳ 已用 3 秒',
-    steps: ['bash', 'read'],
+    steps: [
+      { tool: 'bash', ok: true },
+      { tool: 'read', ok: false }
+    ],
     runId: 'r_1',
     streaming: true
   }) as Card
@@ -20,6 +23,7 @@ test('a running card streams and offers a stop button', () => {
   assert.ok(card.config?.streaming_config)
   const ids = card.body.elements.map((element) => element.element_id)
   assert.deepEqual(ids, ['progress', 'steps', 'content', 'stop'])
+  assert.equal(card.body.elements[1]?.tag, 'collapsible_panel')
   assert.equal(card.body.elements.at(-1)?.element_id, 'stop')
   assert.deepEqual(card.body.elements.at(-1)?.behaviors, [{ type: 'callback', value: { action: 'stop', runId: 'r_1' } }])
 })

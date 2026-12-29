@@ -32,7 +32,8 @@
 - **扫码或链接创建应用**：面板里点「生成应用创建链接」，浏览器确认后自动带回 App ID / App Secret 并开始连接（免手填）。
 - **会话模型**：私聊一个会话；普通群整群一个会话；话题群按话题分会话（`auto`，也支持强制整群 / 强制按话题）。
 - **群聊触发**：被 `@`、命中关键词、或整群开放三选一；允许发送者 / 允许群双重白名单。
-- **流式卡片**：CardKit `streaming_mode` 逐字打印；运行中显示已用时、最近工具；结束换成常驻卡片，底部带工作区 · Agent · 耗时 · 会话 id。
+- **流式卡片**：CardKit `streaming_mode` 逐字打印；运行中显示 `⏳ 已用 8 秒 · 已执行 5 步 · bash ×3 · read`，并带一个可展开的「执行过程」面板（逐条工具、失败打 ✗，默认折叠）；结束换成常驻卡片，底部带工作区 · Agent · 耗时 · 会话 id。
+- **表情回复**：收到消息先贴 `OnIt`，结束后换成 `DONE` / `ERROR`，扫一眼群就知道哪条还在跑。
 - **停止按钮**：卡片上的「停止」立即停止飞书侧的跟踪与写入。
 - **附件进**：图片 / 文件 / 语音 / 视频 / 富文本（post）里的图片都会下载到本机临时目录，把路径写进 prompt，交给 Agent 自己读。
 - **附件出**：回复超过 20,000 字时，卡片给摘要，完整正文作为 `reply.md` 文件发送。
@@ -83,6 +84,7 @@ orca plugin install suveng/orca-feishu-bridge
    - `im:chat:read`（读群名、判断是不是话题群）
    - `contact:user.base:readonly`（私聊会话显示对方名字；没有也能用，面板里退化成 `私聊 xxxxxx`）
    - `cardkit:card:write`（流式卡片；没有也能用，会自动降级成普通卡片）
+   - `im:message.reactions:write_only`（在你发的消息上贴「处理中 / 完成 / 失败」表情）
    - 想让群里不 @ 也回答：再加敏感权限 `im:message.group_msg`，并把机器人的群聊触发设成「群里所有消息」。
 3. 「事件与回调」→ 订阅方式选 **使用长连接接收事件** → 添加 `im.message.receive_v1`。
 4. 「回调配置」→ 同样选 **长连接** → 添加 `card.action.trigger`（卡片按钮 / 停止）。
@@ -194,6 +196,7 @@ src/orca/cli.ts           orca CLI：launch / send / wait / read / installed
 | 长连接一直「连接中」 | 应用是否开了长连接订阅、是否创建并发布了版本、网络是否能到 open.feishu.cn |
 | 群里不回答 | 触发规则（要不要 @、关键词、是否开了「所有消息」）；白名单；缺 `im:message.group_msg` 时飞书根本不会推送未 @ 的消息 |
 | 卡片不更新、只有一条「已交给 Orca」 | `cardkit:card:write` 权限缺失时已自动降级为普通卡片；再看日志里的 `卡片更新失败` |
+| 执行过程只有工具名、没有命令内容 | 这是宿主边界：`orca agent read` 只给工具名和状态；`agent.tool.*` 钩子只对终端 Agent 触发，Chat 会话不触发（实测）。想看到命令就让 Agent 在回复里写出来 |
 | 「Orca CLI：未找到」 | 命令面板跑 `Feishu Bridge: 连接状态`；或设 `ORCA_CLI_COMMAND=/path/to/orca` |
 | 回合很快「出错：…」 | 绑定工作区被删、Agent 未安装、Agent 被设成终端界面、Agent 的 chat 启动失败（例如 `Codex stopped before it finished starting`）；换一个 Agent：`/agent pi` |
 | 卡片一直「处理中」到 30 分钟超时 | Agent 的 Chat 在 Orca 里没真正开起来；看 Orca 里那个会话，或换 Agent/界面后 `/new` 重来 |
