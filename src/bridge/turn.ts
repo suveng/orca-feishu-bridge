@@ -150,6 +150,14 @@ export class TurnRunner {
       await card.open(runningCard('', '已交给 Orca，等待第一条输出…', []), '已交给 Orca，正在处理…')
       cardOpened = true
 
+      const rememberSession = async (): Promise<void> => {
+        if (!sessionId) return
+        // Before the turn ends: the panel's 会话 list should show the chat it is talking to.
+        await this.deps.store
+          .upsertBinding(this.bindingFor(request, sessionId, startedAt, Date.now(), false))
+          .catch(() => undefined)
+      }
+
       let waiter: Promise<{ ok: boolean; status: string }> | null = null
       let waiterResult: { ok: boolean; status: string } | null = null
       // Everything the session already said: `agent read` returns a window of the whole chat.
@@ -166,6 +174,7 @@ export class TurnRunner {
         run = { ...run, state: 'running', via: 'send', orcaSessionId: sessionId }
         await this.persist(run)
         this.report(run, request)
+        await rememberSession()
         const requestId = await this.deps.cli.sendMessage(sessionId, request.prompt, controller.signal)
         log(`sent to ${sessionId} (request ${requestId})`)
         waiter = this.deps.cli
@@ -196,6 +205,7 @@ export class TurnRunner {
           )
         }
         sessionId = launch.sessionId
+        await rememberSession()
         run = { ...run, state: 'running', via: 'launch', orcaSessionId: sessionId }
         await this.persist(run)
         this.report(run, request)
@@ -407,6 +417,29 @@ export class TurnRunner {
       return failed
     } finally {
       this.controllers.delete(id)
+    }
+  }
+
+  private bindingFor(
+    request: TurnRequest,
+    sessionId: string,
+    startedAt: number,
+    at: number,
+    finished: boolean
+  ): Binding {
+    return {
+      botId: request.bot.id,
+      key: request.key,
+      title: request.title,
+      chatId: request.message.chatId,
+      threadId: request.message.threadId,
+      workspaceId: request.workspace.id,
+      workspacePath: request.workspace.path,
+      agent: request.agent,
+      orcaSessionId: sessionId,
+      createdAt: request.binding?.createdAt ?? startedAt,
+      lastUsedAt: at,
+      turns: finished ? (request.binding?.turns ?? 0) + 1 : (request.binding?.turns ?? 0)
     }
   }
 

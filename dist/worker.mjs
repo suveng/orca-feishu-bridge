@@ -131508,6 +131508,10 @@ var TurnRunner = class {
       await this.persist(run);
       await card.open(runningCard("", "\u5DF2\u4EA4\u7ED9 Orca\uFF0C\u7B49\u5F85\u7B2C\u4E00\u6761\u8F93\u51FA\u2026", []), "\u5DF2\u4EA4\u7ED9 Orca\uFF0C\u6B63\u5728\u5904\u7406\u2026");
       cardOpened = true;
+      const rememberSession = /* @__PURE__ */ __name(async () => {
+        if (!sessionId) return;
+        await this.deps.store.upsertBinding(this.bindingFor(request, sessionId, startedAt, Date.now(), false)).catch(() => void 0);
+      }, "rememberSession");
       let waiter = null;
       let waiterResult = null;
       let baseline = "";
@@ -131522,6 +131526,7 @@ var TurnRunner = class {
         run = { ...run, state: "running", via: "send", orcaSessionId: sessionId };
         await this.persist(run);
         this.report(run, request);
+        await rememberSession();
         const requestId = await this.deps.cli.sendMessage(sessionId, request.prompt, controller.signal);
         log(`sent to ${sessionId} (request ${requestId})`);
         waiter = this.deps.cli.waitTurn(requestId, { timeoutSec: settings.turnTimeoutSec, signal: controller.signal }).then((result) => {
@@ -131547,6 +131552,7 @@ var TurnRunner = class {
           );
         }
         sessionId = launch.sessionId;
+        await rememberSession();
         run = { ...run, state: "running", via: "launch", orcaSessionId: sessionId };
         await this.persist(run);
         this.report(run, request);
@@ -131735,6 +131741,22 @@ ${message}`,
     } finally {
       this.controllers.delete(id);
     }
+  }
+  bindingFor(request, sessionId, startedAt, at, finished) {
+    return {
+      botId: request.bot.id,
+      key: request.key,
+      title: request.title,
+      chatId: request.message.chatId,
+      threadId: request.message.threadId,
+      workspaceId: request.workspace.id,
+      workspacePath: request.workspace.path,
+      agent: request.agent,
+      orcaSessionId: sessionId,
+      createdAt: request.binding?.createdAt ?? startedAt,
+      lastUsedAt: at,
+      turns: finished ? (request.binding?.turns ?? 0) + 1 : request.binding?.turns ?? 0
+    };
   }
   async sendAnswerFile(request, text) {
     const bytes = new TextEncoder().encode(text);
