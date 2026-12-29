@@ -61,8 +61,8 @@ const ready: Snapshot = {
       workspacePath: '/Users/me/code/app',
       agent: 'pi',
       orcaSessionId: 'e570d0c4-a396-44b3-a02b-1b06d8227839',
-      createdAt: 0,
-      lastUsedAt: 0,
+      createdAt: new Date(2026, 11, 29, 17, 28).getTime(),
+      lastUsedAt: new Date(2026, 11, 29, 17, 31).getTime(),
       turns: 4
     }
   ],
@@ -106,5 +106,10 @@ const ready: Snapshot = {
 
 export default defineCheck({
   empty: { requests: { 'bridge.snapshot': () => ({ ...ready, bots: [], bindings: [], runs: [], logs: [], stats: { turns: 0, errors: 0 } }) } },
-  ready: { requests: { 'bridge.snapshot': () => ready } }
+  ready: { requests: { 'bridge.snapshot': () => ready } },
+  // The 会话 tab is where a binding's name, kind and creation stamp show up.
+  conversations: {
+    persisted: { plugin: { tab: 'bindings' } },
+    requests: { 'bridge.snapshot': () => ready }
+  }
 })

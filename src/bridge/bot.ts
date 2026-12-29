@@ -309,11 +309,11 @@ export class BotRuntime {
     if (message.chatType === 'p2p') {
       const cached = this.userNames.get(message.senderOpenId)
       if (cached && Date.now() - cached.at < 60 * 60 * 1000) {
-        return cached.name ?? `私聊 ${tail}`
+        return cached.name ?? `用户 ${tail}`
       }
       const name = await this.api.userName(message.senderOpenId).catch(() => null)
       this.userNames.set(message.senderOpenId, { name, at: Date.now() })
-      return name ?? `私聊 ${tail}`
+      return name ?? `用户 ${tail}`
     }
     await this.chatMode(message.chatId)
     const name = this.chatModes.get(message.chatId)?.name?.trim()

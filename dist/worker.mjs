@@ -130537,11 +130537,11 @@ var BotRuntime = class {
     if (message.chatType === "p2p") {
       const cached = this.userNames.get(message.senderOpenId);
       if (cached && Date.now() - cached.at < 60 * 60 * 1e3) {
-        return cached.name ?? `\u79C1\u804A ${tail}`;
+        return cached.name ?? `\u7528\u6237 ${tail}`;
       }
       const name2 = await this.api.userName(message.senderOpenId).catch(() => null);
       this.userNames.set(message.senderOpenId, { name: name2, at: Date.now() });
-      return name2 ?? `\u79C1\u804A ${tail}`;
+      return name2 ?? `\u7528\u6237 ${tail}`;
     }
     await this.chatMode(message.chatId);
     const name = this.chatModes.get(message.chatId)?.name?.trim();
@@ -131171,7 +131171,8 @@ function normalizeBinding(raw) {
   return {
     botId: str(raw.botId),
     key,
-    title: nullableStr(raw.title) ?? void 0,
+    // Older bindings stored 「私聊 12382c」; the panel now adds the kind itself.
+    title: nullableStr(raw.title)?.replace(/^(私聊|群聊|群|话题)\s+/, "") || void 0,
     chatId: str(raw.chatId),
     threadId: nullableStr(raw.threadId) ?? void 0,
     workspaceId: str(raw.workspaceId),

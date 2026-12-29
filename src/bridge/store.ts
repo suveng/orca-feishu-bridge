@@ -215,7 +215,8 @@ function normalizeBinding(raw: Record<string, unknown>): Binding | null {
   return {
     botId: str(raw.botId),
     key,
-    title: nullableStr(raw.title) ?? undefined,
+    // Older bindings stored 「私聊 12382c」; the panel now adds the kind itself.
+    title: nullableStr(raw.title)?.replace(/^(私聊|群聊|群|话题)\s+/, '') || undefined,
     chatId: str(raw.chatId),
     threadId: nullableStr(raw.threadId) ?? undefined,
     workspaceId: str(raw.workspaceId),

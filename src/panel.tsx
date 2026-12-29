@@ -34,6 +34,7 @@ import {
   type PanelContext
 } from 'orca'
 import { filterModels } from './shared/models.ts'
+import { formatDateTime, formatStamp } from './shared/text.ts'
 import type {
   BotDraft,
   BotView,
@@ -765,23 +766,24 @@ function Bindings({ data }: { data: Snapshot }) {
           : binding.key.startsWith('thread:')
             ? '话题'
             : '群聊'
-        const fallback = `${kind} ${binding.chatId.slice(-6)}`
+        const tail = binding.chatId.slice(-6)
+        const name = binding.title?.trim() || (kind === '私聊' ? `用户 ${tail}` : `群 ${tail}`)
         return (
           <Box key={binding.key} border radius="md" padding="sm">
             <Stack gap="xs">
-              <Row gap="xs" align="center">
+              <Row justify="between" gap="xs" align="center">
                 <Text size="sm" weight="medium" truncate>
-                  {binding.title?.trim() || fallback}
-                </Text>
-                <Text size="xs" muted>
-                  · {kind} ·
+                  {kind} | {name} | {formatStamp(binding.createdAt)}
                 </Text>
                 <RelativeTime at={binding.lastUsedAt} muted />
               </Row>
               <Collapsible title="详情" defaultOpen={false}>
                 <Stack gap="xs">
                   <Text size="xs" muted>
-                    {binding.agent} · {binding.turns} 轮
+                    类型：{kind} · Agent：{binding.agent} · {binding.turns} 轮
+                  </Text>
+                  <Text size="xs" muted>
+                    创建：{formatDateTime(binding.createdAt)} · 最近：{formatDateTime(binding.lastUsedAt)}
                   </Text>
                   <Text size="xs" muted truncate>
                     工作区：{binding.workspacePath}

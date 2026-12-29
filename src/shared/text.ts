@@ -13,6 +13,22 @@ export function clipMiddle(text: string, head: number, tail: number): string {
   return `${text.slice(0, head)}\n\n…（中间省略 ${text.length - head - tail} 字）…\n\n${text.slice(-tail)}`
 }
 
+function pad(value: number, width = 2): string {
+  return String(value).padStart(width, '0')
+}
+
+/** `202612291728`: the compact local stamp the conversation list shows. */
+export function formatStamp(ms: number): string {
+  const at = new Date(ms)
+  return `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}${pad(at.getHours())}${pad(at.getMinutes())}`
+}
+
+/** `2026-12-29 17:28` for a detail row. */
+export function formatDateTime(ms: number): string {
+  const at = new Date(ms)
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
 export function formatDuration(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000))
   const minutes = Math.floor(total / 60)

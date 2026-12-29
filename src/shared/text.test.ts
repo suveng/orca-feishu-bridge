@@ -1,6 +1,8 @@
 import { assert, test } from 'orca/testing'
 import {
   byteLength,
+  formatDateTime,
+  formatStamp,
   clipMiddle,
   clipMiddleBytes,
   formatDuration,
@@ -26,6 +28,12 @@ test('leaves text that already fits untouched', () => {
 test('clips by characters for one-line summaries', () => {
   assert.equal(oneLine('  a   b\nc ', 20), 'a b c')
   assert.equal(oneLine('x'.repeat(30), 5), 'xxxx…')
+})
+
+test('stamps a conversation by local date and minute', () => {
+  const at = new Date(2026, 11, 29, 17, 28, 31).getTime()
+  assert.equal(formatStamp(at), '202612291728')
+  assert.equal(formatDateTime(at), '2026-12-29 17:28')
 })
 
 test('formats durations the way cards show them', () => {
