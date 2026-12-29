@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
 import type { BotConfig, InboundMessage } from '../shared/types.ts'
 import {
+  answerSinceLastPrompt,
   buildPrompt,
   compactSteps,
   finalAnswer,
@@ -136,6 +137,18 @@ test('reads the answer and tool names out of a transcript window', () => {
   assert.equal(finalAnswer(entries), '都过了。')
   assert.deepEqual(recentTools(entries), [{ tool: 'bash', ok: true }])
   assert.equal(finalAnswer([{ kind: 'other' }]), '')
+})
+
+test('only the newest turn counts when a run is picked back up', () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: '第一问' },
+    { kind: 'message', role: 'assistant', text: '第一答' },
+    { kind: 'tool', name: 'bash' },
+    { kind: 'message', role: 'user', text: '第二问' },
+    { kind: 'message', role: 'assistant', text: '第二答' }
+  ]
+  assert.equal(answerSinceLastPrompt(entries), '第二答')
+  assert.equal(answerSinceLastPrompt([{ kind: 'message', role: 'assistant', text: '只有答' }]), '只有答')
 })
 
 test('repeats collapse and failures keep a mark', () => {

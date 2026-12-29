@@ -231,6 +231,19 @@ export function turnAnswer(
   return (messages.at(-1)?.text ?? '').trim()
 }
 
+/**
+ * The answer of the newest turn: everything the assistant said after the last user message. Used
+ * when a turn is picked back up after a worker restart, where no baseline text exists.
+ */
+export function answerSinceLastPrompt(entries: { kind: string; role?: string; text?: string }[]): string {
+  let lastUser = -1
+  entries.forEach((entry, index) => {
+    if (entry.kind === 'message' && entry.role === 'user') lastUser = index
+  })
+  const after = lastUser >= 0 ? entries.slice(lastUser + 1) : entries
+  return finalAnswer(after)
+}
+
 /** The finished answer: the last assistant message, or everything when it is split. */
 export function finalAnswer(entries: { kind: string; role?: string; text?: string }[]): string {
   const assistant = entries

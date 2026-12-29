@@ -129368,6 +129368,15 @@ function turnAnswer(entries, baseline) {
   return (messages.at(-1)?.text ?? "").trim();
 }
 __name(turnAnswer, "turnAnswer");
+function answerSinceLastPrompt(entries) {
+  let lastUser = -1;
+  entries.forEach((entry, index) => {
+    if (entry.kind === "message" && entry.role === "user") lastUser = index;
+  });
+  const after = lastUser >= 0 ? entries.slice(lastUser + 1) : entries;
+  return finalAnswer(after);
+}
+__name(answerSinceLastPrompt, "answerSinceLastPrompt");
 function finalAnswer(entries) {
   const assistant = entries.filter((entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string").map((entry) => entry.text.trim()).filter(Boolean);
   if (assistant.length === 0) return "";
@@ -130314,6 +130323,94 @@ function parseInboundMessage(raw, botId) {
 }
 __name(parseInboundMessage, "parseInboundMessage");
 
+// src/feishu/card-session.ts
+var CardSession = class {
+  static {
+    __name(this, "CardSession");
+  }
+  api;
+  target;
+  log;
+  mode = "text";
+  cardId = null;
+  messageId = null;
+  sequence = 0;
+  constructor(options) {
+    this.api = options.api;
+    this.target = options.target;
+    this.log = options.log;
+  }
+  getMode() {
+    return this.mode;
+  }
+  getMessageId() {
+    return this.messageId;
+  }
+  async open(card, textFallback) {
+    try {
+      this.cardId = await this.api.createCardEntity(card);
+      this.messageId = await this.api.sendCardEntity(this.target, this.cardId);
+      this.mode = "cardkit";
+      return;
+    } catch (error) {
+      this.log(`CardKit \u4E0D\u53EF\u7528\uFF0C\u6539\u7528\u666E\u901A\u5361\u7247\uFF1A${errorText(error)}`);
+      this.cardId = null;
+    }
+    try {
+      this.messageId = await this.api.sendCard(this.target, card);
+      this.mode = "plain";
+      return;
+    } catch (error) {
+      this.log(`\u666E\u901A\u5361\u7247\u4E5F\u53D1\u4E0D\u51FA\u53BB\uFF0C\u6539\u7528\u6587\u672C\uFF1A${errorText(error)}`);
+    }
+    this.mode = "text";
+    this.messageId = await this.api.send(this.target, "text", { text: textFallback });
+  }
+  async update(card) {
+    if (this.mode === "cardkit" && this.cardId) {
+      this.sequence += 1;
+      try {
+        await this.api.updateCardEntity(this.cardId, card, this.sequence);
+        return true;
+      } catch (error) {
+        this.log(`\u5361\u7247\u66F4\u65B0\u5931\u8D25\uFF1A${errorText(error)}`);
+        return false;
+      }
+    }
+    if (this.mode === "plain" && this.messageId) {
+      try {
+        await this.api.updateCardMessage(this.messageId, card);
+        return true;
+      } catch (error) {
+        this.log(`\u5361\u7247\u8865\u4E01\u5931\u8D25\uFF1A${errorText(error)}`);
+        return false;
+      }
+    }
+    return false;
+  }
+  /** Ends the stream (so the client shows the card as final) and writes the last card. */
+  async close(card, summary) {
+    if (this.mode === "cardkit" && this.cardId) {
+      this.sequence += 1;
+      try {
+        await this.api.setCardStreaming(this.cardId, false, summary, this.sequence);
+      } catch (error) {
+        this.log(`\u5173\u95ED\u6D41\u5F0F\u5931\u8D25\uFF1A${errorText(error)}`);
+      }
+      await this.update(card);
+      return;
+    }
+    const updated = await this.update(card);
+    if (!updated && this.mode === "text") {
+      await this.api.send(this.target, "text", { text: summary || "\uFF08Orca \u6CA1\u6709\u8FD4\u56DE\u5185\u5BB9\uFF09" }).catch(() => "");
+    }
+  }
+};
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+__name(errorText, "errorText");
+
 // src/bridge/follow.ts
 var SessionFollower = class {
   static {
@@ -130399,6 +130496,7 @@ var SessionFollower = class {
           if (fresh === entry.lastSent) continue;
           entry.lastSent = fresh;
           await this.deps.deliver(entry, fresh);
+          this.deps.onChange?.();
         } catch (error) {
           this.deps.log?.(`follow ${entry.key} read failed: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -130479,6 +130577,93 @@ var BotRuntime = class {
   }
   getStatus() {
     return { ...this.status };
+  }
+  /**
+   * A worker restart in the middle of a turn used to leave the Feishu card at「处理中」forever
+   * and the answer only in Orca. Resume instead: keep reading the session, then deliver the
+   * final card and write the binding as a normal turn would.
+   */
+  async resumeRun(run) {
+    const sessionId = run.orcaSessionId;
+    if (!sessionId) return;
+    const target = run.threadId ? { replyToMessageId: run.messageId } : { chatId: run.chatId };
+    const startedAt = run.startedAt;
+    const settings = this.host.settings();
+    const card = new CardSession({
+      api: this.api,
+      target,
+      log: /* @__PURE__ */ __name((message) => this.host.log("resume", message), "log")
+    });
+    let answer = "";
+    const runningCard = /* @__PURE__ */ __name((body, progress) => buildRunCard({
+      status: "running",
+      body,
+      progress,
+      runId: run.id,
+      streaming: settings.cardStreaming
+    }), "runningCard");
+    try {
+      await card.open(runningCard("", "\u63D2\u4EF6\u91CD\u542F\u8FC7\uFF0C\u6B63\u5728\u63A5\u56DE\u8FD9\u4E00\u8F6E\u2026"), "\u63D2\u4EF6\u91CD\u542F\u8FC7\uFF0C\u6B63\u5728\u63A5\u56DE\u8FD9\u4E00\u8F6E\u2026");
+      const deadline = Date.now() + settings.turnTimeoutSec * 1e3;
+      while (Date.now() < deadline) {
+        try {
+          const read = await this.host.cli.readSession(sessionId, 40);
+          const fresh = answerSinceLastPrompt(read.entries);
+          if (fresh) answer = fresh;
+          if (read.state === "done" && answer) break;
+          if (read.state === "blocked" || read.state === "waiting") break;
+          await card.update(
+            runningCard(answer, `\u5DF2\u7528 ${formatDuration(Date.now() - startedAt)} \xB7 \u63A5\u56DE\u4E2D`)
+          );
+        } catch {
+        }
+        await sleep(settings.pollIntervalMs);
+      }
+      const endedAt = Date.now();
+      const body = answer.trim() || "\uFF08\u63A5\u56DE\u65F6\u8FD9\u4E00\u8F6E\u5DF2\u7ECF\u7ED3\u675F\uFF0COrca \u91CC\u6CA1\u6709\u65B0\u7684\u6587\u5B57\uFF09";
+      await card.close(
+        buildRunCard({
+          status: "done",
+          body,
+          footer: runFooter({
+            workspaceName: run.workspaceName,
+            agent: run.agent,
+            startedAt,
+            endedAt,
+            sessionId
+          }),
+          streaming: false
+        }),
+        body.slice(0, 400)
+      );
+      const existing = this.host.store.getBinding(run.sessionKey);
+      await this.host.store.upsertBinding({
+        botId: run.botId,
+        key: run.sessionKey,
+        title: existing?.title,
+        chatId: run.chatId,
+        threadId: run.threadId,
+        workspaceId: existing?.workspaceId ?? "",
+        workspacePath: existing?.workspacePath ?? "",
+        agent: run.agent ?? existing?.agent ?? "pi",
+        orcaSessionId: sessionId,
+        createdAt: existing?.createdAt ?? startedAt,
+        lastUsedAt: endedAt,
+        turns: (existing?.turns ?? 0) + 1
+      });
+      await this.host.store.updateRun(run.id, {
+        state: "done",
+        endedAt,
+        answerChars: answer.length,
+        error: void 0
+      });
+      this.host.log("resume", `${this.bot.name}: \u63A5\u56DE ${run.id} \u5E76\u53D1\u51FA\u6536\u5C3E\u5361\u7247`);
+      const finalRead = await this.host.cli.readSession(sessionId, 40).catch(() => null);
+      const baseline = finalRead ? finalAnswer(finalRead.entries) : answer;
+      this.watchSession(run.sessionKey, sessionId, baseline, target);
+    } catch (error) {
+      this.host.log("resume", `${this.bot.name}: \u63A5\u56DE\u5931\u8D25 ${describeError(error)}`);
+    }
   }
   /** Picks up watches persisted before the last worker restart. */
   resumeFollow(entries) {
@@ -131200,11 +131385,12 @@ var BridgeStore = class {
    * A run only lives in the worker that started it. After a restart its record would sit at
    * 「running」 forever and offer a stop button for nothing, so settle them at startup.
    */
-  async settleStaleRuns(reason = "\u63D2\u4EF6\u91CD\u542F\uFF0C\u8FD9\u4E00\u8F6E\u6CA1\u6709\u6536\u5C3E") {
+  async settleStaleRuns(keep = () => false, reason = "\u63D2\u4EF6\u91CD\u542F\uFF0C\u8FD9\u4E00\u8F6E\u6CA1\u6709\u6536\u5C3E") {
     let settled = 0;
     const now = Date.now();
     this.runs = this.runs.map((run) => {
       if (run.state !== "queued" && run.state !== "launching" && run.state !== "running") return run;
+      if (keep(run)) return run;
       settled += 1;
       return { ...run, state: "stopped", endedAt: now, error: reason };
     });
@@ -131337,94 +131523,6 @@ function normalizeRun(raw) {
   };
 }
 __name(normalizeRun, "normalizeRun");
-
-// src/feishu/card-session.ts
-var CardSession = class {
-  static {
-    __name(this, "CardSession");
-  }
-  api;
-  target;
-  log;
-  mode = "text";
-  cardId = null;
-  messageId = null;
-  sequence = 0;
-  constructor(options) {
-    this.api = options.api;
-    this.target = options.target;
-    this.log = options.log;
-  }
-  getMode() {
-    return this.mode;
-  }
-  getMessageId() {
-    return this.messageId;
-  }
-  async open(card, textFallback) {
-    try {
-      this.cardId = await this.api.createCardEntity(card);
-      this.messageId = await this.api.sendCardEntity(this.target, this.cardId);
-      this.mode = "cardkit";
-      return;
-    } catch (error) {
-      this.log(`CardKit \u4E0D\u53EF\u7528\uFF0C\u6539\u7528\u666E\u901A\u5361\u7247\uFF1A${errorText(error)}`);
-      this.cardId = null;
-    }
-    try {
-      this.messageId = await this.api.sendCard(this.target, card);
-      this.mode = "plain";
-      return;
-    } catch (error) {
-      this.log(`\u666E\u901A\u5361\u7247\u4E5F\u53D1\u4E0D\u51FA\u53BB\uFF0C\u6539\u7528\u6587\u672C\uFF1A${errorText(error)}`);
-    }
-    this.mode = "text";
-    this.messageId = await this.api.send(this.target, "text", { text: textFallback });
-  }
-  async update(card) {
-    if (this.mode === "cardkit" && this.cardId) {
-      this.sequence += 1;
-      try {
-        await this.api.updateCardEntity(this.cardId, card, this.sequence);
-        return true;
-      } catch (error) {
-        this.log(`\u5361\u7247\u66F4\u65B0\u5931\u8D25\uFF1A${errorText(error)}`);
-        return false;
-      }
-    }
-    if (this.mode === "plain" && this.messageId) {
-      try {
-        await this.api.updateCardMessage(this.messageId, card);
-        return true;
-      } catch (error) {
-        this.log(`\u5361\u7247\u8865\u4E01\u5931\u8D25\uFF1A${errorText(error)}`);
-        return false;
-      }
-    }
-    return false;
-  }
-  /** Ends the stream (so the client shows the card as final) and writes the last card. */
-  async close(card, summary) {
-    if (this.mode === "cardkit" && this.cardId) {
-      this.sequence += 1;
-      try {
-        await this.api.setCardStreaming(this.cardId, false, summary, this.sequence);
-      } catch (error) {
-        this.log(`\u5173\u95ED\u6D41\u5F0F\u5931\u8D25\uFF1A${errorText(error)}`);
-      }
-      await this.update(card);
-      return;
-    }
-    const updated = await this.update(card);
-    if (!updated && this.mode === "text") {
-      await this.api.send(this.target, "text", { text: summary || "\uFF08Orca \u6CA1\u6709\u8FD4\u56DE\u5185\u5BB9\uFF09" }).catch(() => "");
-    }
-  }
-};
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-__name(errorText, "errorText");
 
 // src/bridge/turn.ts
 var MIN_UPDATE_GAP_MS = 1e3;
@@ -131864,11 +131962,15 @@ var BridgeService = class {
     try {
       await this.store.load();
       this.followState = await this.store.loadFollow().catch(() => ({}));
-      const settled = await this.store.settleStaleRuns();
+      const resumable = this.resumableRuns();
+      const keep = new Set(resumable.map((run) => run.id));
+      const settled = await this.store.settleStaleRuns((run) => keep.has(run.id));
       if (settled > 0) this.log("bridge", `\u5DF2\u628A ${settled} \u6761\u91CD\u542F\u524D\u672A\u6536\u5C3E\u7684\u56DE\u5408\u6807\u8BB0\u4E3A\u4E2D\u65AD`);
       await this.refreshSettings();
       this.orcaVersion = await this.cli.version();
       await pruneAttachments();
+      await this.reconcileBindings();
+      this.pruneFollowState();
       await Promise.all([this.agents(), this.workspaces(), this.focusedWorkspace()]);
       const bots = this.store.listBots();
       for (const bot of bots) {
@@ -131876,9 +131978,69 @@ var BridgeService = class {
         await this.startBot(bot);
       }
       this.log("bridge", `\u5DF2\u542F\u52A8\uFF0C${bots.filter((bot) => bot.enabled).length} \u4E2A\u673A\u5668\u4EBA\u542F\u7528`);
+      for (const run of resumable) {
+        const runtime = this.runtimes.get(run.botId);
+        if (!runtime) continue;
+        this.log("bridge", `\u63A5\u56DE\u91CD\u542F\u524D\u7684\u56DE\u5408 ${run.id}\uFF08${run.orcaSessionId?.slice(0, 8)}\uFF09`);
+        void runtime.resumeRun(run);
+      }
       await this.statusBar();
     } finally {
       this.changed();
+    }
+  }
+  resumableRuns() {
+    const byKey = /* @__PURE__ */ new Map();
+    for (const run of this.store.listRuns()) {
+      const unfinished = run.state === "running" || run.state === "launching" || run.state === "queued";
+      const interrupted = run.state === "stopped" && (run.error ?? "").includes("\u63D2\u4EF6\u91CD\u542F");
+      if (!unfinished && !interrupted) continue;
+      if (!run.orcaSessionId) continue;
+      if (Date.now() - run.startedAt > 30 * 6e4) continue;
+      const current = byKey.get(run.sessionKey);
+      if (!current || run.startedAt > current.startedAt) byKey.set(run.sessionKey, run);
+    }
+    return [...byKey.values()].filter((run) => {
+      const binding = this.store.getBinding(run.sessionKey);
+      return !binding || binding.orcaSessionId === run.orcaSessionId;
+    });
+  }
+  /** A watch only makes sense while its session is the one the conversation is bound to. */
+  pruneFollowState() {
+    let dropped = 0;
+    for (const [botId, entries] of Object.entries(this.followState)) {
+      const kept = entries.filter((entry) => {
+        if (!entry?.key || !entry.sessionId) return false;
+        const binding = this.store.getBinding(entry.key);
+        return binding?.orcaSessionId === entry.sessionId;
+      });
+      dropped += entries.length - kept.length;
+      this.followState[botId] = kept;
+    }
+    if (dropped > 0) {
+      this.log("follow", `\u4E22\u5F03 ${dropped} \u6761\u5DF2\u8FC7\u671F\u7684\u7EED\u62A5\u5173\u6CE8`);
+      void this.store.saveFollow(this.followState).catch(() => void 0);
+    }
+  }
+  /**
+   * The binding follows the newest turn of a conversation. A resumed or interrupted run can be
+   * older than what the person is using now, so this runs once at startup to put it right.
+   */
+  async reconcileBindings() {
+    const runs = this.store.listRuns();
+    for (const binding of this.store.listBindings()) {
+      if (!binding.orcaSessionId) continue;
+      const candidates = runs.filter((run) => run.sessionKey === binding.key && run.orcaSessionId).sort((a, b) => b.startedAt - a.startedAt);
+      const newest = candidates[0];
+      if (!newest?.orcaSessionId || newest.orcaSessionId === binding.orcaSessionId) continue;
+      const turns = candidates.filter((run) => run.orcaSessionId === newest.orcaSessionId).length;
+      await this.store.upsertBinding({
+        ...binding,
+        orcaSessionId: newest.orcaSessionId,
+        turns: Math.max(1, turns),
+        lastUsedAt: newest.endedAt ?? newest.startedAt
+      });
+      this.log("bridge", `\u4F1A\u8BDD\u7ED1\u5B9A\u8DDF\u5230\u6700\u65B0\u4E00\u8F6E\uFF1A${newest.orcaSessionId.slice(0, 8)}`);
     }
   }
   async shutdown() {

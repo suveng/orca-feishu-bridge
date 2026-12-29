@@ -111,11 +111,18 @@ export class BridgeService implements BotHost {
     try {
       await this.store.load()
       this.followState = await this.store.loadFollow().catch(() => ({}))
-      const settled = await this.store.settleStaleRuns()
+      // A turn this process never finished can be picked back up when its session is known — but
+      // only the newest one per conversation, and only if it still is that conversation's session.
+      // Otherwise an old interrupted run would rebind the chat and re-send an answer it already got.
+      const resumable = this.resumableRuns()
+      const keep = new Set(resumable.map((run) => run.id))
+      const settled = await this.store.settleStaleRuns((run) => keep.has(run.id))
       if (settled > 0) this.log('bridge', `已把 ${settled} 条重启前未收尾的回合标记为中断`)
       await this.refreshSettings()
       this.orcaVersion = await this.cli.version()
       await pruneAttachments()
+      await this.reconcileBindings()
+      this.pruneFollowState()
       // Warm the caches a panel's first snapshot reads, so the panel opens on data, not a spinner.
       await Promise.all([this.agents(), this.workspaces(), this.focusedWorkspace()])
       const bots = this.store.listBots()
@@ -124,9 +131,74 @@ export class BridgeService implements BotHost {
         await this.startBot(bot)
       }
       this.log('bridge', `已启动，${bots.filter((bot) => bot.enabled).length} 个机器人启用`)
+      for (const run of resumable) {
+        const runtime = this.runtimes.get(run.botId)
+        if (!runtime) continue
+        this.log('bridge', `接回重启前的回合 ${run.id}（${run.orcaSessionId?.slice(0, 8)}）`)
+        void runtime.resumeRun(run)
+      }
       await this.statusBar()
     } finally {
       this.changed()
+    }
+  }
+
+  private resumableRuns(): RunRecord[] {
+    const byKey = new Map<string, RunRecord>()
+    for (const run of this.store.listRuns()) {
+      const unfinished = run.state === 'running' || run.state === 'launching' || run.state === 'queued'
+      const interrupted = run.state === 'stopped' && (run.error ?? '').includes('插件重启')
+      if (!unfinished && !interrupted) continue
+      if (!run.orcaSessionId) continue
+      if (Date.now() - run.startedAt > 30 * 60_000) continue
+      const current = byKey.get(run.sessionKey)
+      if (!current || run.startedAt > current.startedAt) byKey.set(run.sessionKey, run)
+    }
+    return [...byKey.values()].filter((run) => {
+      const binding = this.store.getBinding(run.sessionKey)
+      return !binding || binding.orcaSessionId === run.orcaSessionId
+    })
+  }
+
+  /** A watch only makes sense while its session is the one the conversation is bound to. */
+  private pruneFollowState(): void {
+    let dropped = 0
+    for (const [botId, entries] of Object.entries(this.followState)) {
+      const kept = (entries as { key?: string; sessionId?: string }[]).filter((entry) => {
+        if (!entry?.key || !entry.sessionId) return false
+        const binding = this.store.getBinding(entry.key)
+        return binding?.orcaSessionId === entry.sessionId
+      })
+      dropped += (entries as unknown[]).length - kept.length
+      this.followState[botId] = kept as unknown[]
+    }
+    if (dropped > 0) {
+      this.log('follow', `丢弃 ${dropped} 条已过期的续报关注`)
+      void this.store.saveFollow(this.followState).catch(() => undefined)
+    }
+  }
+
+  /**
+   * The binding follows the newest turn of a conversation. A resumed or interrupted run can be
+   * older than what the person is using now, so this runs once at startup to put it right.
+   */
+  private async reconcileBindings(): Promise<void> {
+    const runs = this.store.listRuns()
+    for (const binding of this.store.listBindings()) {
+      if (!binding.orcaSessionId) continue
+      const candidates = runs
+        .filter((run) => run.sessionKey === binding.key && run.orcaSessionId)
+        .sort((a, b) => b.startedAt - a.startedAt)
+      const newest = candidates[0]
+      if (!newest?.orcaSessionId || newest.orcaSessionId === binding.orcaSessionId) continue
+      const turns = candidates.filter((run) => run.orcaSessionId === newest.orcaSessionId).length
+      await this.store.upsertBinding({
+        ...binding,
+        orcaSessionId: newest.orcaSessionId,
+        turns: Math.max(1, turns),
+        lastUsedAt: newest.endedAt ?? newest.startedAt
+      })
+      this.log('bridge', `会话绑定跟到最新一轮：${newest.orcaSessionId.slice(0, 8)}`)
     }
   }
 

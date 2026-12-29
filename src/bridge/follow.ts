@@ -127,6 +127,8 @@ export class SessionFollower {
           if (fresh === entry.lastSent) continue
           entry.lastSent = fresh
           await this.deps.deliver(entry, fresh)
+          // Persist `lastSent` too, or a restart would deliver the same text again.
+          this.deps.onChange?.()
         } catch (error) {
           this.deps.log?.(`follow ${entry.key} read failed: ${error instanceof Error ? error.message : String(error)}`)
         }

@@ -144,11 +144,12 @@ export class BridgeStore {
    * A run only lives in the worker that started it. After a restart its record would sit at
    * 「running」 forever and offer a stop button for nothing, so settle them at startup.
    */
-  async settleStaleRuns(reason = '插件重启，这一轮没有收尾'): Promise<number> {
+  async settleStaleRuns(keep: (run: RunRecord) => boolean = () => false, reason = '插件重启，这一轮没有收尾'): Promise<number> {
     let settled = 0
     const now = Date.now()
     this.runs = this.runs.map((run) => {
       if (run.state !== 'queued' && run.state !== 'launching' && run.state !== 'running') return run
+      if (keep(run)) return run
       settled += 1
       return { ...run, state: 'stopped', endedAt: now, error: reason }
     })

@@ -11,9 +11,12 @@ import { FeishuApi, FeishuError, type FeishuTarget } from '../feishu/api.ts'
 import { buildHelpCard, buildNoticeCard } from '../feishu/card.ts'
 import { extractTextFromContent, parseInboundMessage } from '../feishu/parse.ts'
 import type { OrcaCli } from '../orca/cli.ts'
-import { clipMiddleBytes, oneLine, CARD_BODY_MAX_BYTES } from '../shared/text.ts'
+import { buildRunCard, runFooter } from '../feishu/card.ts'
+import { CardSession } from '../feishu/card-session.ts'
+import { clipMiddleBytes, formatDuration, oneLine, sleep, CARD_BODY_MAX_BYTES } from '../shared/text.ts'
 import type { BotConfig, BotStatus, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
 import {
+  answerSinceLastPrompt,
   buildPrompt,
   chatAllowed,
   finalAnswer,
@@ -131,6 +134,98 @@ export class BotRuntime {
 
   getStatus(): BotStatus {
     return { ...this.status }
+  }
+
+  /**
+   * A worker restart in the middle of a turn used to leave the Feishu card at「处理中」forever
+   * and the answer only in Orca. Resume instead: keep reading the session, then deliver the
+   * final card and write the binding as a normal turn would.
+   */
+  async resumeRun(run: RunRecord): Promise<void> {
+    const sessionId = run.orcaSessionId
+    if (!sessionId) return
+    const target: FeishuTarget = run.threadId
+      ? { replyToMessageId: run.messageId }
+      : { chatId: run.chatId }
+    const startedAt = run.startedAt
+    const settings = this.host.settings()
+    const card = new CardSession({
+      api: this.api,
+      target,
+      log: (message) => this.host.log('resume', message)
+    })
+    let answer = ''
+    const runningCard = (body: string, progress: string): Record<string, unknown> =>
+      buildRunCard({
+        status: 'running',
+        body,
+        progress,
+        runId: run.id,
+        streaming: settings.cardStreaming
+      })
+    try {
+      await card.open(runningCard('', '插件重启过，正在接回这一轮…'), '插件重启过，正在接回这一轮…')
+      const deadline = Date.now() + settings.turnTimeoutSec * 1000
+      while (Date.now() < deadline) {
+        try {
+          const read = await this.host.cli.readSession(sessionId, 40)
+          const fresh = answerSinceLastPrompt(read.entries)
+          if (fresh) answer = fresh
+          if (read.state === 'done' && answer) break
+          if (read.state === 'blocked' || read.state === 'waiting') break
+          await card.update(
+            runningCard(answer, `已用 ${formatDuration(Date.now() - startedAt)} · 接回中`)
+          )
+        } catch {
+          // keep trying until the deadline; a restart mid-turn is already an odd state
+        }
+        await sleep(settings.pollIntervalMs)
+      }
+      const endedAt = Date.now()
+      const body = answer.trim() || '（接回时这一轮已经结束，Orca 里没有新的文字）'
+      await card.close(
+        buildRunCard({
+          status: 'done',
+          body,
+          footer: runFooter({
+            workspaceName: run.workspaceName,
+            agent: run.agent,
+            startedAt,
+            endedAt,
+            sessionId
+          }),
+          streaming: false
+        }),
+        body.slice(0, 400)
+      )
+      const existing = this.host.store.getBinding(run.sessionKey)
+      await this.host.store.upsertBinding({
+        botId: run.botId,
+        key: run.sessionKey,
+        title: existing?.title,
+        chatId: run.chatId,
+        threadId: run.threadId,
+        workspaceId: existing?.workspaceId ?? '',
+        workspacePath: existing?.workspacePath ?? '',
+        agent: run.agent ?? existing?.agent ?? 'pi',
+        orcaSessionId: sessionId,
+        createdAt: existing?.createdAt ?? startedAt,
+        lastUsedAt: endedAt,
+        turns: (existing?.turns ?? 0) + 1
+      })
+      await this.host.store.updateRun(run.id, {
+        state: 'done',
+        endedAt,
+        answerChars: answer.length,
+        error: undefined
+      })
+      this.host.log('resume', `${this.bot.name}: 接回 ${run.id} 并发出收尾卡片`)
+      const finalRead = await this.host.cli.readSession(sessionId, 40).catch(() => null)
+      const baseline = finalRead ? finalAnswer(finalRead.entries) : answer
+      this.watchSession(run.sessionKey, sessionId, baseline, target)
+    } catch (error) {
+      this.host.log('resume', `${this.bot.name}: 接回失败 ${describeError(error)}`)
+    }
   }
 
   /** Picks up watches persisted before the last worker restart. */
