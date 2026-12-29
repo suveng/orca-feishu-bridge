@@ -13,6 +13,7 @@ import {
   Collapsible,
   EmptyState,
   Heading,
+  IconButton,
   Input,
   List,
   ListItem,
@@ -27,8 +28,6 @@ import {
   Spinner,
   Stack,
   Switch,
-  Tabs,
-  Tab,
   Text,
   Textarea,
   update,
@@ -67,7 +66,7 @@ const snapshot = atom<Snapshot | null>(null)
 const tab = atom('tab', 'overview', { persist: 'plugin' })
 // Not persisted: a stale draft (say sessionScope 'thread') would contradict the bot it is
 // supposed to describe. Opening the panel starts a blank form; a chip loads a real bot.
-const form = atom<Form>('form', emptyForm())
+const form = atom<Form>('draftForm', emptyForm())
 const busy = atom<string | null>(null)
 const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; title: string; body: string } | null>(null)
 const confirmingDelete = atom<string | null>(null)
@@ -141,16 +140,18 @@ function formFrom(bot: BotView): Form {
   }
 }
 
-async function refresh(): Promise<void> {
+async function refresh(): Promise<Snapshot | null> {
   try {
     const next = await plugin.request('bridge.snapshot')
     set(snapshot, next)
+    return next
   } catch (error) {
     set(notice, {
       tone: 'danger',
       title: '读取插件状态失败',
       body: error instanceof Error ? error.message : String(error)
     })
+    return null
   }
 }
 
@@ -289,9 +290,26 @@ export function setup(ctx: PanelContext): void {
       void refresh()
     })
   )
-  void refresh()
-  void loadModels()
+  // Open on the bot that is already configured; a person who starts typing keeps their draft.
+  void refresh().then((data) => {
+    const draft = read(form)
+    const untouched = !draft.id && !draft.appId && !draft.name
+    if (data && untouched && data.bots[0]) {
+      set(form, formFrom(data.bots[0]))
+      void loadModels(data.bots[0].agent ?? undefined, data.bots[0].workspaceId ?? undefined)
+    } else {
+      void loadModels()
+    }
+  })
 }
+
+const SECTIONS: readonly { value: string; label: string }[] = [
+  { value: 'overview', label: '概览' },
+  { value: 'bots', label: '飞书应用' },
+  { value: 'bindings', label: '会话' },
+  { value: 'runs', label: '回合' },
+  { value: 'logs', label: '日志' }
+]
 
 export default function Panel() {
   const data = read(snapshot)
@@ -305,38 +323,40 @@ export default function Panel() {
   }
   const hint = read(notice)
   return (
-    <Stack gap="md">
+    <Box direction="column" gap="sm" height="100%">
       <Row justify="between" align="center">
         <Heading level={2}>Feishu Agent Bridge</Heading>
-        <Row gap="xs">
-          <Button size="sm" variant="ghost" icon="refresh" onPress={() => void refresh()}>
-            刷新
-          </Button>
-        </Row>
+        <Button size="sm" variant="ghost" icon="refresh" onPress={() => void refresh()}>
+          刷新
+        </Button>
       </Row>
+      <Row gap="xs" wrap>
+        {SECTIONS.map((section) => (
+          <Button
+            key={section.value}
+            size="sm"
+            variant={current === section.value ? 'solid' : 'ghost'}
+            onPress={() => set(tab, section.value)}
+          >
+            {section.label}
+          </Button>
+        ))}
+      </Row>
+      {current === 'bots' ? <AppsHeader data={data} /> : null}
+      <Separator />
+      <Box direction="column" gap="sm" grow scroll="y">
       {hint ? (
         <Callout tone={hint.tone} title={hint.title}>
           <Text size="xs">{hint.body}</Text>
         </Callout>
       ) : null}
-      <Tabs label="Feishu" value={current} onChange={(value) => set(tab, value)}>
-        <Tab value="overview" label="概览">
-          <Overview data={data} />
-        </Tab>
-        <Tab value="bots" label="飞书应用">
-          <Bots data={data} />
-        </Tab>
-        <Tab value="bindings" label="会话">
-          <Bindings data={data} />
-        </Tab>
-        <Tab value="runs" label="回合">
-          <Runs data={data} />
-        </Tab>
-        <Tab value="logs" label="日志">
-          <Logs data={data} />
-        </Tab>
-      </Tabs>
-    </Stack>
+      {current === 'overview' ? <Overview data={data} /> : null}
+      {current === 'bots' ? <Bots data={data} /> : null}
+      {current === 'bindings' ? <Bindings data={data} /> : null}
+      {current === 'runs' ? <Runs data={data} /> : null}
+      {current === 'logs' ? <Logs data={data} /> : null}
+      </Box>
+    </Box>
   )
 }
 
@@ -477,9 +497,63 @@ function Overview({ data }: { data: Snapshot }) {
   )
 }
 
-function Bots({ data }: { data: Snapshot }) {
+function AppsHeader({ data }: { data: Snapshot }) {
   const current = read(form)
   const pending = read(busy)
+  const botOptions = [
+    { value: '__new__', label: '新建（未保存）' },
+    ...data.bots.map((bot) => ({ value: bot.id, label: `${bot.name} · ${bot.appId}` }))
+  ]
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="center">
+        <Text size="xs" muted>
+          正在编辑
+        </Text>
+        <Select
+          label="正在编辑"
+          labelHidden
+          value={current.id ?? '__new__'}
+          options={botOptions}
+          onChange={(value) => {
+            const bot = data.bots.find((item) => item.id === value)
+            set(form, bot ? formFrom(bot) : emptyForm())
+            if (bot) void loadModels(bot.agent ?? undefined, bot.workspaceId ?? undefined)
+          }}
+        />
+        <IconButton icon="add" label="新建" tooltip="新建一个飞书应用" onPress={() => startNewForm()} />
+        <IconButton
+          icon="link"
+          label="生成应用创建链接"
+          tooltip="在浏览器里创建飞书应用，自动带回凭证"
+          onPress={() => void startRegister()}
+        />
+      </Row>
+      <Row gap="xs">
+        <Button size="sm" onPress={() => void save()} disabled={pending === 'save'} icon="check">
+          保存
+        </Button>
+        <Button size="sm" variant="outline" onPress={() => void testConnection()} disabled={pending === 'test'}>
+          测试连接
+        </Button>
+        {current.id ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            tone="danger"
+            onPress={() => void removeBot(current.id as string)}
+            disabled={pending === 'remove'}
+          >
+            删除
+          </Button>
+        ) : null}
+      </Row>
+    </Stack>
+  )
+}
+
+function Bots({ data }: { data: Snapshot }) {
+  const current = read(form)
   const models = read(catalog)
   const modelOptions = [
     { value: NOT_SET, label: '跟随 Agent 默认' },
@@ -495,14 +569,14 @@ function Bots({ data }: { data: Snapshot }) {
     { value: NOT_SET, label: '不设置' },
     ...models.efforts.map((effort) => ({ value: effort, label: effort }))
   ]
-  const workspaces = data.workspaces.filter(
-    (workspace) => workspace.hostId === null || workspace.hostId === 'local'
-  )
   const AUTO = '__auto__'
   const agentOptions = [
     { value: AUTO, label: '跟随插件默认' },
     ...data.agents.filter((agent) => agent.id).map((agent) => ({ value: agent.id, label: agent.name }))
   ]
+  const workspaces = data.workspaces.filter(
+    (workspace) => workspace.hostId === null || workspace.hostId === 'local'
+  )
   const workspaceOptions = [
     { value: AUTO, label: '自动（当前项目）' },
     ...workspaces
@@ -513,168 +587,132 @@ function Bots({ data }: { data: Snapshot }) {
       }))
   ]
   return (
-    <Stack gap="md">
-      <Row gap="xs" wrap>
-        <Button size="sm" icon="add" onPress={() => startNewForm()}>
-          新建
-        </Button>
-        <Button size="sm" variant="outline" icon="link" onPress={() => void startRegister()}>
-          生成应用创建链接
-        </Button>
-        {data.bots.map((bot) => (
-          <Button key={bot.id} size="sm" variant="ghost" onPress={() => set(form, formFrom(bot))}>
-            {bot.name}
-          </Button>
-        ))}
-      </Row>
-      <Separator />
-      <Stack gap="sm">
-        <Input
-          label="显示名称"
-          value={current.name}
-          placeholder="例如 Orca 助手"
-          onChange={(value) => setField('name', value)}
-        />
-        <Input
-          label="App ID"
-          value={current.appId}
-          placeholder="cli_xxxxxxxxxxxx"
-          onChange={(value) => setField('appId', value)}
-        />
-        <Input
-          label="App Secret"
-          type="password"
-          value={current.appSecret}
-          placeholder={current.id ? '留空则不修改已保存的 Secret' : '只存进 Orca 的加密密钥库'}
-          onChange={(value) => setField('appSecret', value)}
-        />
-        <Select
-          label="平台"
-          value={current.domain}
-          options={[
-            { value: 'feishu', label: '飞书（中国大陆）' },
-            { value: 'lark', label: 'Lark（国际版）' }
-          ]}
-          onChange={(value) => setField('domain', value === 'lark' ? 'lark' : 'feishu')}
-        />
-        <Select
-          label="工作区"
-          value={current.workspaceId || '__auto__'}
-          options={workspaceOptions}
-          onChange={(value) => {
-            const workspaceId = value === '__auto__' ? '' : value
-            setField('workspaceId', workspaceId)
-            void loadModels(undefined, workspaceId)
-          }}
-        />
-        <Select
-          label="Agent"
-          value={current.agent || '__auto__'}
-          options={agentOptions}
-          onChange={(value) => {
-            const agent = value === '__auto__' ? '' : value
-            setField('agent', agent)
-            void loadModels(agent)
-          }}
-        />
-        <Select
-          label={`模型（${models.agent || 'Agent'} 可选）`}
-          value={current.model || NOT_SET}
-          options={modelOptions}
-          onChange={(value) => setField('model', value === NOT_SET ? '' : value)}
-        />
-        {models.error ? (
-          <Text size="xs" tone="warning">
-            读不到模型列表：{models.error}
-          </Text>
-        ) : null}
-        {models.efforts.length > 0 ? (
-          <Select
-            label="思考强度（需先选模型）"
-            value={current.effort || NOT_SET}
-            options={effortOptions}
-            disabled={!current.model}
-            onChange={(value) => setField('effort', value === NOT_SET ? '' : value)}
+    <Stack gap="sm">
+      <Input
+        label="显示名称"
+        value={current.name}
+        placeholder="例如 Orca 助手"
+        onChange={(value) => setField('name', value)}
+      />
+      <Input
+        label="App ID"
+        value={current.appId}
+        placeholder="cli_xxxxxxxxxxxx"
+        onChange={(value) => setField('appId', value)}
+      />
+      <Input
+        label="App Secret"
+        type="password"
+        value={current.appSecret}
+        placeholder={current.id ? '留空则不修改已保存的 Secret' : '只存进 Orca 的加密密钥库'}
+        onChange={(value) => setField('appSecret', value)}
+      />
+      <Select
+        label="平台"
+        value={current.domain}
+        options={[
+          { value: 'feishu', label: '飞书（中国大陆）' },
+          { value: 'lark', label: 'Lark（国际版）' }
+        ]}
+        onChange={(value) => setField('domain', value === 'lark' ? 'lark' : 'feishu')}
+      />
+      <Select
+        label="工作区"
+        value={current.workspaceId || '__auto__'}
+        options={workspaceOptions}
+        onChange={(value) => {
+          const workspaceId = value === '__auto__' ? '' : value
+          setField('workspaceId', workspaceId)
+          void loadModels(undefined, workspaceId)
+        }}
+      />
+      <Select
+        label="Agent"
+        value={current.agent || '__auto__'}
+        options={agentOptions}
+        onChange={(value) => {
+          const agent = value === '__auto__' ? '' : value
+          setField('agent', agent)
+          void loadModels(agent)
+        }}
+      />
+      <Select
+        label={`模型（${models.agent || 'Agent'} 可选）`}
+        value={current.model || NOT_SET}
+        options={modelOptions}
+        onChange={(value) => setField('model', value === NOT_SET ? '' : value)}
+      />
+      {models.error ? (
+        <Text size="xs" tone="warning">
+          读不到模型列表：{models.error}
+        </Text>
+      ) : null}
+      <Select
+        label="思考强度（需先选模型）"
+        value={current.effort || NOT_SET}
+        options={effortOptions}
+        disabled={!current.model || models.efforts.length === 0}
+        onChange={(value) => setField('effort', value === NOT_SET ? '' : value)}
+      />
+      <Select
+        label="群聊触发"
+        value={current.groupTrigger}
+        options={[
+          { value: 'mention', label: '被 @ 或命中关键词' },
+          { value: 'open', label: '群里所有消息' }
+        ]}
+        onChange={(value) => setField('groupTrigger', value === 'open' ? 'open' : 'mention')}
+      />
+      <Select
+        label="会话范围"
+        value={current.sessionScope}
+        options={[
+          { value: 'auto', label: '自动（话题群按话题，普通群整群）' },
+          { value: 'chat', label: '整个群共用一个会话' },
+          { value: 'thread', label: '每条话题/回复链一个会话' }
+        ]}
+        onChange={(value) =>
+          setField('sessionScope', value === 'chat' ? 'chat' : value === 'thread' ? 'thread' : 'auto')
+        }
+      />
+      <Switch label="启用" checked={current.enabled} onChange={(checked) => setField('enabled', checked)} />
+      <Collapsible title="高级：关键词、白名单、附加指令" defaultOpen={false}>
+        <Stack gap="sm">
+          <Input
+            label="关键词"
+            value={current.keywords}
+            placeholder="逗号分隔；群里不带 @ 也回答"
+            onChange={(value) => setField('keywords', value)}
           />
-        ) : null}
-        <Select
-          label="群聊触发"
-          value={current.groupTrigger}
-          options={[
-            { value: 'mention', label: '被 @ 或命中关键词' },
-            { value: 'open', label: '群里所有消息' }
-          ]}
-          onChange={(value) => setField('groupTrigger', value === 'open' ? 'open' : 'mention')}
-        />
-        <Input
-          label="关键词"
-          value={current.keywords}
-          placeholder="逗号分隔；群里不带 @ 也回答"
-          onChange={(value) => setField('keywords', value)}
-        />
-        <Select
-          label="会话范围"
-          value={current.sessionScope}
-          options={[
-            { value: 'auto', label: '自动（话题群按话题，普通群整群）' },
-            { value: 'chat', label: '整个群共用一个会话' },
-            { value: 'thread', label: '每条话题/回复链一个会话' }
-          ]}
-          onChange={(value) =>
-            setField('sessionScope', value === 'chat' ? 'chat' : value === 'thread' ? 'thread' : 'auto')
-          }
-        />
-        <Input
-          label="允许的发送者（open_id）"
-          value={current.allowSenders}
-          placeholder="留空 = 所有人；逗号分隔"
-          onChange={(value) => setField('allowSenders', value)}
-        />
-        <Input
-          label="允许的群（chat_id）"
-          value={current.allowChats}
-          placeholder="留空 = 机器人所在的每个群"
-          onChange={(value) => setField('allowChats', value)}
-        />
-        <Textarea
-          label="附加指令（只注入每个会话的第一轮）"
-          rows={4}
-          value={current.systemPrompt}
-          placeholder="例如：这个仓库用 pnpm，不要跑部署脚本。"
-          onChange={(value) => setField('systemPrompt', value)}
-        />
-        <Switch
-          label="启用"
-          checked={current.enabled}
-          onChange={(checked) => setField('enabled', checked)}
-        />
-        <Row gap="xs">
-          <Button onPress={() => void save()} disabled={pending === 'save'} icon="check">
-            保存
-          </Button>
-          <Button variant="outline" onPress={() => void testConnection()} disabled={pending === 'test'}>
-            测试连接
-          </Button>
-          {current.id ? (
-            <Button
-              variant="ghost"
-              tone="danger"
-              onPress={() => void removeBot(current.id as string)}
-              disabled={pending === 'remove'}
-            >
-              删除
-            </Button>
-          ) : null}
-        </Row>
-        <Collapsible title="怎么拿到 App ID / App Secret" defaultOpen={false}>
-          <Text size="xs" muted>
-            打开 open.feishu.cn（国际版 open.larksuite.com）→ 开发者后台 → 创建企业自建应用 → 添加「机器人」能力 →
-            在「凭证与基础信息」里复制 App ID / App Secret → 在「事件与回调」里把订阅方式和回调方式都选成长连接 →
-            添加 im.message.receive_v1 事件和 card.action.trigger 回调 → 「权限管理」开消息收发、资源下载和卡片权限 →
-            创建版本并发布 → 把机器人拉进群或直接私聊。
-          </Text>
-        </Collapsible>
-      </Stack>
+          <Input
+            label="允许的发送者（open_id）"
+            value={current.allowSenders}
+            placeholder="留空 = 所有人；逗号分隔"
+            onChange={(value) => setField('allowSenders', value)}
+          />
+          <Input
+            label="允许的群（chat_id）"
+            value={current.allowChats}
+            placeholder="留空 = 机器人所在的每个群"
+            onChange={(value) => setField('allowChats', value)}
+          />
+          <Textarea
+            label="附加指令（只注入每个会话的第一轮）"
+            rows={4}
+            value={current.systemPrompt}
+            placeholder="例如：这个仓库用 pnpm，不要跑部署脚本。"
+            onChange={(value) => setField('systemPrompt', value)}
+          />
+        </Stack>
+      </Collapsible>
+      <Collapsible title="怎么拿到 App ID / App Secret" defaultOpen={false}>
+        <Text size="xs" muted>
+          打开 open.feishu.cn（国际版 open.larksuite.com）→ 开发者后台 → 创建企业自建应用 → 添加「机器人」能力 →
+          在「凭证与基础信息」里复制 App ID / App Secret → 在「事件与回调」里把订阅方式和回调方式都选成长连接 →
+          添加 im.message.receive_v1 事件和 card.action.trigger 回调 → 「权限管理」开消息收发、资源下载和卡片权限 →
+          创建版本并发布 → 把机器人拉进群或直接私聊。
+        </Text>
+      </Collapsible>
     </Stack>
   )
 }

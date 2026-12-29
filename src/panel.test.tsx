@@ -123,8 +123,8 @@ test('an unnamed app-creation link omits the name instead of sending undefined',
   })
   // The form lives on the apps tab: open it from a bot card, then start a blank one.
   await view.press({ text: '编辑' })
-  await view.press({ text: '新建' })
-  await view.press({ text: '生成应用创建链接' })
+  await view.press({ label: '新建' })
+  await view.press({ label: '生成应用创建链接' })
   assert.equal(inputs.length, 1)
   const sent = inputs[0] as Record<string, unknown>
   assert.deepEqual(Object.keys(sent), ['domain'])
