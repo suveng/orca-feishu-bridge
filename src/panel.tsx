@@ -173,7 +173,12 @@ async function save(): Promise<void> {
     set(notice, { tone: 'danger', title: '保存失败', body: result.error ?? '未知错误' })
     return
   }
-  set(notice, { tone: 'success', title: '已保存', body: result.id ? `机器人 ${result.id}` : '' })
+  const label = current.name.trim() || current.appId.trim()
+  set(notice, {
+    tone: 'success',
+    title: current.id ? '已保存' : '已创建',
+    body: `${label} · ${current.appId.trim()}`
+  })
   set(form, { ...current, id: result.id ?? null, appSecret: '' })
   await refresh()
 }
@@ -454,8 +459,13 @@ function Bots({ data }: { data: Snapshot }) {
     ...data.agents.filter((agent) => agent.id).map((agent) => ({ value: agent.id, label: agent.name }))
   ]
   const workspaceOptions = [
-    { value: AUTO, label: '自动（首个工作区）' },
-    ...workspaces.filter((workspace) => workspace.id).map((workspace) => ({ value: workspace.id, label: workspace.name }))
+    { value: AUTO, label: '自动（当前项目）' },
+    ...workspaces
+      .filter((workspace) => workspace.id)
+      .map((workspace) => ({
+        value: workspace.id,
+        label: `${workspace.name} · ${prettyPath(workspace.path)}`
+      }))
   ]
   return (
     <Stack gap="md">
@@ -781,6 +791,14 @@ function runTone(run: RunRecord): 'neutral' | 'accent' | 'success' | 'warning' |
     default:
       return 'danger'
   }
+}
+
+function prettyPath(path: string): string {
+  if (!path) return '未知路径'
+  // /Users/<someone>/rest and /home/<someone>/rest both read as ~/rest.
+  const match = /^(?:\/Users\/[^/]+|\/home\/[^/]+)(?:\/(.*))?$/.exec(path)
+  if (match) return match[1] ? `~/${match[1]}` : '~'
+  return path
 }
 
 function workspaceName(data: Snapshot, id: string | null): string {

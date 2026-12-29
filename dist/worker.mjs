@@ -131645,7 +131645,7 @@ var BridgeService = class {
     if (this.workspaceCache && now - this.workspaceCache.at < WORKSPACE_TTL_MS) return this.workspaceCache.items;
     try {
       const answer = await this.orca.host.call("workspace.list", {});
-      const items = answer.workspaces.map((workspace) => ({
+      const items = answer.workspaces.filter((workspace) => !workspace.path.includes("/.orca/bots/")).map((workspace) => ({
         id: workspace.id,
         name: workspace.name || workspace.path.split("/").filter(Boolean).pop() || workspace.id,
         path: workspace.path,
@@ -131899,7 +131899,7 @@ var BridgeService = class {
           keywords: [],
           allowSenders: result.user_info?.open_id ? [result.user_info.open_id] : [],
           allowChats: [],
-          sessionScope: "thread",
+          sessionScope: "auto",
           systemPrompt: "",
           createdAt: Date.now()
         };
