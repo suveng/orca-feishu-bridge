@@ -129335,8 +129335,8 @@ function runFooter(input) {
   if (input.agent) parts.push(input.agent);
   parts.push(formatDuration(input.endedAt - input.startedAt));
   const line = parts.join(" \xB7 ");
-  const session = input.sessionId ? oneLine(input.sessionId, 36) : "";
-  return session ? `${line} \xB7 ${session}` : line;
+  const session = input.sessionId ? oneLine(input.sessionId.replace(/^orca_session_id:/, ""), 40).slice(0, 8) : "";
+  return session ? `${line} \xB7 \u4F1A\u8BDD ${session}` : line;
 }
 __name(runFooter, "runFooter");
 function escapeMarkdown(text) {

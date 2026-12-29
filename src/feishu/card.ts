@@ -149,8 +149,10 @@ export function runFooter(input: {
   if (input.agent) parts.push(input.agent)
   parts.push(formatDuration(input.endedAt - input.startedAt))
   const line = parts.join(' · ')
-  const session = input.sessionId ? oneLine(input.sessionId, 36) : ''
-  return session ? `${line} · ${session}` : line
+  const session = input.sessionId
+    ? oneLine(input.sessionId.replace(/^orca_session_id:/, ''), 40).slice(0, 8)
+    : ''
+  return session ? `${line} · 会话 ${session}` : line
 }
 
 /** Feishu markdown treats `*`, `_`, `~` and backticks as formatting; neutralise them in one-liners. */
