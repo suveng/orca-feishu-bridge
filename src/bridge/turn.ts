@@ -9,7 +9,15 @@ import { buildRunCard, runFooter, type CardStatus } from '../feishu/card.ts'
 import { CardSession } from '../feishu/card-session.ts'
 import type { FeishuApi, FeishuTarget } from '../feishu/api.ts'
 import type { OrcaCli, OrcaReadResult } from '../orca/cli.ts'
-import { clipMiddle, formatDuration, sleep, CARD_BODY_MAX, ANSWER_FILE_AFTER } from '../shared/text.ts'
+import {
+  byteLength,
+  clipMiddleBytes,
+  formatDuration,
+  sleep,
+  ANSWER_FILE_AFTER_BYTES,
+  CARD_BODY_MAX_BYTES,
+  RUNNING_BODY_MAX_BYTES
+} from '../shared/text.ts'
 import type { Binding, BotConfig, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
 import { finalAnswer, recentTools, turnAnswer, type AttachmentPath } from './rules.ts'
 import type { BridgeStore } from './store.ts'
@@ -117,7 +125,7 @@ export class TurnRunner {
     const runningCard = (body: string, progress: string, steps: string[]): Record<string, unknown> =>
       buildRunCard({
         status: 'running',
-        body: clipMiddle(body, 5000, 6000),
+        body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
         progress,
         steps,
         runId: id,
@@ -294,8 +302,8 @@ export class TurnRunner {
       if (error) body = `${body}\n\n**出错**：${error}`
 
       let fileSent = false
-      if (answer.length > ANSWER_FILE_AFTER) {
-        body = `${clipMiddle(answer, 6000, 5000)}\n\n> 正文较长，完整内容见下面的 \`reply.md\`。`
+      if (byteLength(answer) > ANSWER_FILE_AFTER_BYTES) {
+        body = `${clipMiddleBytes(answer, CARD_BODY_MAX_BYTES)}\n\n> 正文较长，完整内容见下面的 \`reply.md\`。`
         fileSent = await this.sendAnswerFile(request, answer).catch((caught: unknown) => {
           log(`reply.md failed: ${errorText(caught)}`)
           return false
@@ -304,7 +312,7 @@ export class TurnRunner {
 
       const finalCard = buildRunCard({
         status,
-        body: clipMiddle(body, CARD_BODY_MAX, 2000),
+        body: byteLength(body) > CARD_BODY_MAX_BYTES ? clipMiddleBytes(body, CARD_BODY_MAX_BYTES) : body,
         footer: runFooter({
           workspaceName: request.workspace.name,
           agent: request.agent,

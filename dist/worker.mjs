@@ -24499,24 +24499,24 @@ var require_sender = __commonJS({
        * @public
        */
       ping(data, mask, cb) {
-        let byteLength;
+        let byteLength2;
         let readOnly;
         if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
+          byteLength2 = Buffer.byteLength(data);
           readOnly = false;
         } else if (isBlob(data)) {
-          byteLength = data.size;
+          byteLength2 = data.size;
           readOnly = false;
         } else {
           data = toBuffer(data);
-          byteLength = data.length;
+          byteLength2 = data.length;
           readOnly = toBuffer.readOnly;
         }
-        if (byteLength > 125) {
+        if (byteLength2 > 125) {
           throw new RangeError("The data size must not be greater than 125 bytes");
         }
         const options = {
-          [kByteLength]: byteLength,
+          [kByteLength]: byteLength2,
           fin: true,
           generateMask: this._generateMask,
           mask,
@@ -24546,24 +24546,24 @@ var require_sender = __commonJS({
        * @public
        */
       pong(data, mask, cb) {
-        let byteLength;
+        let byteLength2;
         let readOnly;
         if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
+          byteLength2 = Buffer.byteLength(data);
           readOnly = false;
         } else if (isBlob(data)) {
-          byteLength = data.size;
+          byteLength2 = data.size;
           readOnly = false;
         } else {
           data = toBuffer(data);
-          byteLength = data.length;
+          byteLength2 = data.length;
           readOnly = toBuffer.readOnly;
         }
-        if (byteLength > 125) {
+        if (byteLength2 > 125) {
           throw new RangeError("The data size must not be greater than 125 bytes");
         }
         const options = {
-          [kByteLength]: byteLength,
+          [kByteLength]: byteLength2,
           fin: true,
           generateMask: this._generateMask,
           mask,
@@ -24604,23 +24604,23 @@ var require_sender = __commonJS({
         const perMessageDeflate = this._extensions[PerMessageDeflate.extensionName];
         let opcode = options.binary ? 2 : 1;
         let rsv1 = options.compress;
-        let byteLength;
+        let byteLength2;
         let readOnly;
         if (typeof data === "string") {
-          byteLength = Buffer.byteLength(data);
+          byteLength2 = Buffer.byteLength(data);
           readOnly = false;
         } else if (isBlob(data)) {
-          byteLength = data.size;
+          byteLength2 = data.size;
           readOnly = false;
         } else {
           data = toBuffer(data);
-          byteLength = data.length;
+          byteLength2 = data.length;
           readOnly = toBuffer.readOnly;
         }
         if (this._firstFragment) {
           this._firstFragment = false;
           if (rsv1 && perMessageDeflate && perMessageDeflate.params[perMessageDeflate._isServer ? "server_no_context_takeover" : "client_no_context_takeover"]) {
-            rsv1 = byteLength >= perMessageDeflate._threshold;
+            rsv1 = byteLength2 >= perMessageDeflate._threshold;
           }
           this._compress = rsv1;
         } else {
@@ -24629,7 +24629,7 @@ var require_sender = __commonJS({
         }
         if (options.fin) this._firstFragment = true;
         const opts = {
-          [kByteLength]: byteLength,
+          [kByteLength]: byteLength2,
           fin: options.fin,
           generateMask: this._generateMask,
           mask: options.mask,
@@ -129131,15 +129131,6 @@ function truncate(text, max) {
   return `${text.slice(0, max - 1)}\u2026`;
 }
 __name(truncate, "truncate");
-function clipMiddle(text, head, tail) {
-  if (text.length <= head + tail + 8) return text;
-  return `${text.slice(0, head)}
-
-\u2026\uFF08\u4E2D\u95F4\u7701\u7565 ${text.length - head - tail} \u5B57\uFF09\u2026
-
-${text.slice(-tail)}`;
-}
-__name(clipMiddle, "clipMiddle");
 function formatDuration(ms) {
   const total = Math.max(0, Math.round(ms / 1e3));
   const minutes = Math.floor(total / 60);
@@ -129181,8 +129172,41 @@ function sleep(ms, signal) {
   });
 }
 __name(sleep, "sleep");
-var CARD_BODY_MAX = 18e3;
-var ANSWER_FILE_AFTER = 2e4;
+var CARD_BODY_MAX_BYTES = 16e3;
+var RUNNING_BODY_MAX_BYTES = 9e3;
+var ANSWER_FILE_AFTER_BYTES = 24e3;
+function byteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+__name(byteLength, "byteLength");
+function clipMiddleBytes(text, maxBytes, headShare = 0.6) {
+  if (byteLength(text) <= maxBytes) return text;
+  const headBytes = Math.max(1, Math.floor(maxBytes * Math.min(0.9, Math.max(0.1, headShare))));
+  const tailBytes = Math.max(1, maxBytes - headBytes);
+  const head = sliceByBytes(text, headBytes, true);
+  const tail = sliceByBytes(text, tailBytes, false);
+  const omitted = text.length - head.length - tail.length;
+  return `${head}
+
+\u2026\uFF08\u4E2D\u95F4\u7701\u7565 ${Math.max(0, omitted)} \u5B57\uFF09\u2026
+
+${tail}`;
+}
+__name(clipMiddleBytes, "clipMiddleBytes");
+function sliceByBytes(text, maxBytes, fromStart) {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const slice = fromStart ? text.slice(0, mid) : text.slice(text.length - mid);
+    if (encoder.encode(slice).length <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  return fromStart ? text.slice(0, low) : text.slice(text.length - low);
+}
+__name(sliceByBytes, "sliceByBytes");
 function clampNumber(value, fallback, min, max) {
   const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(parsed)) return fallback;
@@ -131149,7 +131173,7 @@ var TurnRunner = class {
     const streaming = settings.cardStreaming;
     const runningCard = /* @__PURE__ */ __name((body, progress, steps2) => buildRunCard({
       status: "running",
-      body: clipMiddle(body, 5e3, 6e3),
+      body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
       progress,
       steps: steps2,
       runId: id,
@@ -131303,8 +131327,8 @@ var TurnRunner = class {
 
 **\u51FA\u9519**\uFF1A${error}`;
       let fileSent = false;
-      if (answer.length > ANSWER_FILE_AFTER) {
-        body = `${clipMiddle(answer, 6e3, 5e3)}
+      if (byteLength(answer) > ANSWER_FILE_AFTER_BYTES) {
+        body = `${clipMiddleBytes(answer, CARD_BODY_MAX_BYTES)}
 
 > \u6B63\u6587\u8F83\u957F\uFF0C\u5B8C\u6574\u5185\u5BB9\u89C1\u4E0B\u9762\u7684 \`reply.md\`\u3002`;
         fileSent = await this.sendAnswerFile(request, answer).catch((caught) => {
@@ -131314,7 +131338,7 @@ var TurnRunner = class {
       }
       const finalCard = buildRunCard({
         status,
-        body: clipMiddle(body, CARD_BODY_MAX, 2e3),
+        body: byteLength(body) > CARD_BODY_MAX_BYTES ? clipMiddleBytes(body, CARD_BODY_MAX_BYTES) : body,
         footer: runFooter({
           workspaceName: request.workspace.name,
           agent: request.agent,

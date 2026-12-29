@@ -55,10 +55,45 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-/** Feishu caps a card message at roughly 30 KB of JSON; markdown is budgeted well below it. */
-export const CARD_BODY_MAX = 18_000
+/** Feishu caps one card at about 30 KB of JSON, and Chinese is 3 bytes a character. */
+export const CARD_BODY_MAX_BYTES = 16_000
+/** While a turn runs the card is refreshed often, so it carries a smaller window. */
+export const RUNNING_BODY_MAX_BYTES = 9_000
 /** Longer answers go out as a card summary plus a `reply.md` file. */
-export const ANSWER_FILE_AFTER = 20_000
+export const ANSWER_FILE_AFTER_BYTES = 24_000
+
+export function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+/**
+ * Keeps the head and the tail within a byte budget. Cutting by characters would overflow the
+ * card limit for CJK text, so the cut points are found by walking the byte length down.
+ */
+export function clipMiddleBytes(text: string, maxBytes: number, headShare = 0.6): string {
+  if (byteLength(text) <= maxBytes) return text
+  const headBytes = Math.max(1, Math.floor(maxBytes * Math.min(0.9, Math.max(0.1, headShare))))
+  const tailBytes = Math.max(1, maxBytes - headBytes)
+  const head = sliceByBytes(text, headBytes, true)
+  const tail = sliceByBytes(text, tailBytes, false)
+  const omitted = text.length - head.length - tail.length
+  return `${head}\n\n…（中间省略 ${Math.max(0, omitted)} 字）…\n\n${tail}`
+}
+
+function sliceByBytes(text: string, maxBytes: number, fromStart: boolean): string {
+  const encoder = new TextEncoder()
+  if (encoder.encode(text).length <= maxBytes) return text
+  // Binary search the largest slice that fits, so a surrogate pair is never split.
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    const slice = fromStart ? text.slice(0, mid) : text.slice(text.length - mid)
+    if (encoder.encode(slice).length <= maxBytes) low = mid
+    else high = mid - 1
+  }
+  return fromStart ? text.slice(0, low) : text.slice(text.length - low)
+}
 
 export function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
   const parsed = typeof value === 'number' ? value : Number(value)
