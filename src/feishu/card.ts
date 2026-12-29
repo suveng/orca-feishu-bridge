@@ -18,6 +18,8 @@ export type RunCardInput = {
   printFrequencyMs?: number
   /** Tool calls this turn made, in order. */
   steps?: ToolStep[]
+  /** Dispatched orchestration workers, when the agent started any. */
+  workers?: { running: number; done: number; failed: number; total: number }
 }
 
 const STATUS_TEMPLATE: Record<CardStatus, string> = {
@@ -51,6 +53,15 @@ export function buildRunCard(input: RunCardInput): Record<string, unknown> {
   }
   if (input.steps && input.steps.length > 0) {
     elements.push(executionPanel(input.steps, running))
+  }
+  if (input.workers && input.workers.total > 0) {
+    elements.push({
+      tag: 'markdown',
+      element_id: 'workers',
+      content: `<font color='grey'>👷 worker ${input.workers.total}：${input.workers.running} 运行 · ${input.workers.done} 完成${
+        input.workers.failed ? ` · ${input.workers.failed} 失败` : ''
+      }</font>`
+    })
   }
 
   elements.push({

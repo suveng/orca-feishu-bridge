@@ -260,6 +260,33 @@ export class OrcaCli {
     return result.models ?? []
   }
 
+  /** Orchestration runs on this host, newest first, as `orca orchestration run-list` prints them. */
+  async listRuns(): Promise<{ id: string; objective: string }[]> {
+    const result = await this.runJson<{ runs?: { id?: string; objective?: string }[] }>(
+      ['orchestration', 'run-list', '--environment', 'local'],
+      { timeoutMs: 20_000 }
+    )
+    return (result.runs ?? [])
+      .filter((run) => typeof run?.id === 'string')
+      .map((run) => ({ id: run.id as string, objective: run.objective ?? '' }))
+  }
+
+  /** The supervised workers of one Run, which is where a dispatched worker's state shows up. */
+  async listWorkers(runId: string): Promise<{ taskId: string; state: string; liveness: string }[]> {
+    const result = await this.runJson<{
+      workers?: { taskId?: string; state?: string; liveness?: string }[]
+    }>(['orchestration', 'worker-list', '--run', runId, '--environment', 'local'], {
+      timeoutMs: 20_000
+    })
+    return (result.workers ?? [])
+      .filter((worker) => typeof worker?.taskId === 'string')
+      .map((worker) => ({
+        taskId: worker.taskId as string,
+        state: worker.state ?? 'unknown',
+        liveness: worker.liveness ?? ''
+      }))
+  }
+
   async listAgents(): Promise<OrcaAgentSummary[]> {
     const result = await this.runJson<{
       agents?: {

@@ -6,13 +6,16 @@
  * hands every new assistant message to `deliver`, once.
  */
 import type { OrcaReadResult } from '../orca/cli.ts'
-import { finalAnswer, turnAnswer } from './rules.ts'
+import { finalAnswer, turnAnswer, type WorkerCounts } from './rules.ts'
 
 export type FollowTarget = { chatId: string } | { replyToMessageId: string }
 
 export type FollowEntry = {
   botId?: string
   key: string
+  /** Orchestration runs this turn dispatched workers into; their state keeps being reported. */
+  runIds?: string[]
+  lastWorkers?: WorkerCounts
   sessionId: string
   baseline: string
   lastSent: string
@@ -24,6 +27,10 @@ export type FollowEntry = {
 export type SessionFollowerDeps = {
   read: (sessionId: string) => Promise<OrcaReadResult>
   deliver: (entry: FollowEntry, text: string) => Promise<void>
+  /** Reads the worker counts of the runs a turn dispatched into. */
+  readWorkers?: (runIds: string[]) => Promise<WorkerCounts | null>
+  /** Reports a worker start/finish change. */
+  deliverWorkers?: (entry: FollowEntry, counts: WorkerCounts) => Promise<void>
   now?: () => number
   /** Dropped after this long without new output. */
   idleMs?: number
@@ -55,7 +62,13 @@ export class SessionFollower {
     return [...this.entries.keys()]
   }
 
-  watch(input: { key: string; sessionId: string | null; baseline: string; target: FollowTarget }): boolean {
+  watch(input: {
+    key: string
+    sessionId: string | null
+    baseline: string
+    target: FollowTarget
+    runIds?: string[]
+  }): boolean {
     if (!input.sessionId) return false
     const at = this.now()
     this.entries.set(input.key, {
@@ -63,6 +76,7 @@ export class SessionFollower {
       sessionId: input.sessionId,
       baseline: input.baseline,
       lastSent: '',
+      runIds: input.runIds ?? [],
       target: input.target,
       startedAt: at,
       lastOutputAt: at
@@ -117,6 +131,27 @@ export class SessionFollower {
           this.deps.log?.(`follow ${entry.key} expired`)
           this.deps.onChange?.()
           continue
+        }
+        if (entry.runIds && entry.runIds.length > 0 && this.deps.readWorkers) {
+          try {
+            const counts = await this.deps.readWorkers(entry.runIds)
+            if (counts && counts.total > 0) {
+              const before = entry.lastWorkers
+              const changed =
+                !before ||
+                before.running !== counts.running ||
+                before.done !== counts.done ||
+                before.failed !== counts.failed
+              if (changed) {
+                entry.lastWorkers = counts
+                entry.lastOutputAt = this.now()
+                await this.deps.deliverWorkers?.(entry, counts)
+                this.deps.onChange?.()
+              }
+            }
+          } catch (error) {
+            this.deps.log?.(`follow workers failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
         }
         try {
           const read = await this.deps.read(entry.sessionId)

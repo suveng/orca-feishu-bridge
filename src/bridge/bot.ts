@@ -18,6 +18,7 @@ import type { BotConfig, BotStatus, InboundMessage, RunRecord, WorkspaceOption }
 import {
   answerSinceLastPrompt,
   buildPrompt,
+  summarizeWorkers,
   chatAllowed,
   finalAnswer,
   groupTrigger,
@@ -124,6 +125,26 @@ export class BotRuntime {
       idleMs: WATCH_IDLE_MS,
       maxMs: () => Math.max(1, host.settings().followUpMinutes) * 60_000,
       log: (message) => host.log('follow', message),
+      readWorkers: async (runIds) => {
+        const lists = await Promise.all(runIds.slice(0, 3).map((id) => host.cli.listWorkers(id).catch(() => [])))
+        const flat = lists.flat()
+        return flat.length > 0 ? summarizeWorkers(flat) : null
+      },
+      deliverWorkers: async (entry, counts) => {
+        await this.api
+          .sendCard(
+            entry.target,
+            buildNoticeCard({
+              title: `Orca · Worker ${counts.running > 0 ? '进行中' : '已结束'}`,
+              body: `共 ${counts.total} 个：${counts.running} 运行 · ${counts.done} 完成${
+                counts.failed ? ` · ${counts.failed} 失败` : ''
+              }`,
+              tone: counts.failed ? 'orange' : counts.running > 0 ? 'blue' : 'green'
+            })
+          )
+          .catch(() => undefined)
+        host.log('follow', `${bot.name}: worker ${counts.running}/${counts.total} 运行 → ${entry.key}`)
+      },
       onChange: () => {
         host.followChanged(bot.id, this.follower.snapshot())
         this.stopWatchTimerIfIdle()
@@ -769,7 +790,7 @@ export class BotRuntime {
         title,
         attachments,
         onRunChange: (run) => this.trackRun(key, run),
-        onAnswer: (text, sessionId) => this.watchSession(key, sessionId, text, target)
+        onAnswer: (text, sessionId, runIds) => this.watchSession(key, sessionId, text, target, runIds)
       })
     } finally {
       release()
@@ -795,10 +816,16 @@ export class BotRuntime {
    * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
    * the session stays followed for a while and anything new is forwarded as「续报」.
    */
-  private watchSession(key: string, sessionId: string | null, baseline: string, target: FeishuTarget): void {
+  private watchSession(
+    key: string,
+    sessionId: string | null,
+    baseline: string,
+    target: FeishuTarget,
+    runIds: string[] = []
+  ): void {
     const minutes = this.host.settings().followUpMinutes
     if (!sessionId || minutes <= 0) return
-    this.follower.watch({ key, sessionId, baseline, target })
+    this.follower.watch({ key, sessionId, baseline, target, runIds })
     this.ensureWatchTimer()
   }
 

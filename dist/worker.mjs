@@ -129339,6 +129339,17 @@ function labelForKind(kind, name) {
   return `\uFF08\u6587\u4EF6 ${name}\uFF09`;
 }
 __name(labelForKind, "labelForKind");
+function summarizeWorkers(workers) {
+  const counts = { total: workers.length, running: 0, done: 0, failed: 0 };
+  for (const worker of workers) {
+    const state = worker.state.toLowerCase();
+    if (state === "succeeded" || state === "completed" || state === "done") counts.done += 1;
+    else if (state === "failed" || state === "cancelled" || state === "canceled" || state === "abandoned") counts.failed += 1;
+    else counts.running += 1;
+  }
+  return counts;
+}
+__name(summarizeWorkers, "summarizeWorkers");
 function recentTools(entries) {
   return entries.filter((entry) => entry.kind === "tool" && entry.name).map((entry) => ({ tool: entry.name, ok: entry.state !== "failed" }));
 }
@@ -129413,6 +129424,13 @@ function buildRunCard(input) {
   }
   if (input.steps && input.steps.length > 0) {
     elements.push(executionPanel(input.steps, running));
+  }
+  if (input.workers && input.workers.total > 0) {
+    elements.push({
+      tag: "markdown",
+      element_id: "workers",
+      content: `<font color='grey'>\u{1F477} worker ${input.workers.total}\uFF1A${input.workers.running} \u8FD0\u884C \xB7 ${input.workers.done} \u5B8C\u6210${input.workers.failed ? ` \xB7 ${input.workers.failed} \u5931\u8D25` : ""}</font>`
+    });
   }
   elements.push({
     tag: "markdown",
@@ -129995,6 +130013,25 @@ var OrcaCli = class {
     });
     return result.models ?? [];
   }
+  /** Orchestration runs on this host, newest first, as `orca orchestration run-list` prints them. */
+  async listRuns() {
+    const result = await this.runJson(
+      ["orchestration", "run-list", "--environment", "local"],
+      { timeoutMs: 2e4 }
+    );
+    return (result.runs ?? []).filter((run) => typeof run?.id === "string").map((run) => ({ id: run.id, objective: run.objective ?? "" }));
+  }
+  /** The supervised workers of one Run, which is where a dispatched worker's state shows up. */
+  async listWorkers(runId) {
+    const result = await this.runJson(["orchestration", "worker-list", "--run", runId, "--environment", "local"], {
+      timeoutMs: 2e4
+    });
+    return (result.workers ?? []).filter((worker) => typeof worker?.taskId === "string").map((worker) => ({
+      taskId: worker.taskId,
+      state: worker.state ?? "unknown",
+      liveness: worker.liveness ?? ""
+    }));
+  }
   async listAgents() {
     const result = await this.runJson(["agent", "list", "--environment", "local"], { timeoutMs: 2e4 });
     const out = [];
@@ -130439,6 +130476,7 @@ var SessionFollower = class {
       sessionId: input.sessionId,
       baseline: input.baseline,
       lastSent: "",
+      runIds: input.runIds ?? [],
       target: input.target,
       startedAt: at,
       lastOutputAt: at
@@ -130486,6 +130524,23 @@ var SessionFollower = class {
           this.deps.log?.(`follow ${entry.key} expired`);
           this.deps.onChange?.();
           continue;
+        }
+        if (entry.runIds && entry.runIds.length > 0 && this.deps.readWorkers) {
+          try {
+            const counts = await this.deps.readWorkers(entry.runIds);
+            if (counts && counts.total > 0) {
+              const before = entry.lastWorkers;
+              const changed = !before || before.running !== counts.running || before.done !== counts.done || before.failed !== counts.failed;
+              if (changed) {
+                entry.lastWorkers = counts;
+                entry.lastOutputAt = this.now();
+                await this.deps.deliverWorkers?.(entry, counts);
+                this.deps.onChange?.();
+              }
+            }
+          } catch (error) {
+            this.deps.log?.(`follow workers failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
         try {
           const read = await this.deps.read(entry.sessionId);
@@ -130568,6 +130623,22 @@ var BotRuntime = class {
       idleMs: WATCH_IDLE_MS,
       maxMs: /* @__PURE__ */ __name(() => Math.max(1, host.settings().followUpMinutes) * 6e4, "maxMs"),
       log: /* @__PURE__ */ __name((message) => host.log("follow", message), "log"),
+      readWorkers: /* @__PURE__ */ __name(async (runIds) => {
+        const lists = await Promise.all(runIds.slice(0, 3).map((id) => host.cli.listWorkers(id).catch(() => [])));
+        const flat = lists.flat();
+        return flat.length > 0 ? summarizeWorkers(flat) : null;
+      }, "readWorkers"),
+      deliverWorkers: /* @__PURE__ */ __name(async (entry, counts) => {
+        await this.api.sendCard(
+          entry.target,
+          buildNoticeCard({
+            title: `Orca \xB7 Worker ${counts.running > 0 ? "\u8FDB\u884C\u4E2D" : "\u5DF2\u7ED3\u675F"}`,
+            body: `\u5171 ${counts.total} \u4E2A\uFF1A${counts.running} \u8FD0\u884C \xB7 ${counts.done} \u5B8C\u6210${counts.failed ? ` \xB7 ${counts.failed} \u5931\u8D25` : ""}`,
+            tone: counts.failed ? "orange" : counts.running > 0 ? "blue" : "green"
+          })
+        ).catch(() => void 0);
+        host.log("follow", `${bot.name}: worker ${counts.running}/${counts.total} \u8FD0\u884C \u2192 ${entry.key}`);
+      }, "deliverWorkers"),
       onChange: /* @__PURE__ */ __name(() => {
         host.followChanged(bot.id, this.follower.snapshot());
         this.stopWatchTimerIfIdle();
@@ -131120,7 +131191,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
         title,
         attachments,
         onRunChange: /* @__PURE__ */ __name((run) => this.trackRun(key, run), "onRunChange"),
-        onAnswer: /* @__PURE__ */ __name((text, sessionId) => this.watchSession(key, sessionId, text, target), "onAnswer")
+        onAnswer: /* @__PURE__ */ __name((text, sessionId, runIds) => this.watchSession(key, sessionId, text, target, runIds), "onAnswer")
       });
     } finally {
       release();
@@ -131142,10 +131213,10 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
    * worker reports back, a reminder fires). Those later messages belong in the same Feishu chat, so
    * the session stays followed for a while and anything new is forwarded as「续报」.
    */
-  watchSession(key, sessionId, baseline, target) {
+  watchSession(key, sessionId, baseline, target, runIds = []) {
     const minutes = this.host.settings().followUpMinutes;
     if (!sessionId || minutes <= 0) return;
-    this.follower.watch({ key, sessionId, baseline, target });
+    this.follower.watch({ key, sessionId, baseline, target, runIds });
     this.ensureWatchTimer();
   }
   closeWatcher(key) {
@@ -131586,17 +131657,21 @@ var TurnRunner = class {
       log: /* @__PURE__ */ __name((message) => log(message), "log")
     });
     const streaming = settings.cardStreaming;
-    const runningCard = /* @__PURE__ */ __name((body, progress, steps2) => buildRunCard({
+    const runningCard = /* @__PURE__ */ __name((body, progress, steps2, workerCounts = workers) => buildRunCard({
       status: "running",
       body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
       progress,
       steps: steps2,
+      workers: workerCounts ?? void 0,
       runId: id,
       streaming,
       printFrequencyMs: 70
     }), "runningCard");
     let answer = "";
     let steps = [];
+    let workers = null;
+    const dispatchedRuns = /* @__PURE__ */ new Set();
+    const runsBefore = new Set((await this.deps.cli.listRuns().catch(() => [])).map((run2) => run2.id));
     let sessionId = request.binding?.orcaSessionId ?? null;
     let status = "done";
     let error = null;
@@ -131672,7 +131747,19 @@ var TurnRunner = class {
         if (read.state === "done" && answer) doneReads += 1;
         else doneReads = 0;
       }, "applyRead");
+      let pollCount = 0;
       while (true) {
+        pollCount += 1;
+        if (pollCount % 3 === 1) {
+          void this.deps.cli.listRuns().then(async (runs) => {
+            const fresh = runs.filter((run2) => !runsBefore.has(run2.id)).slice(0, 3);
+            if (fresh.length === 0) return;
+            for (const run2 of fresh) dispatchedRuns.add(run2.id);
+            const all = await Promise.all(fresh.map((run2) => this.deps.cli.listWorkers(run2.id).catch(() => [])));
+            const flat = all.flat();
+            if (flat.length > 0) workers = summarizeWorkers(flat);
+          }).catch(() => void 0);
+        }
         if (controller.signal.aborted) {
           status = "stopped";
           break;

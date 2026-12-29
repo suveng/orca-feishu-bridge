@@ -183,6 +183,20 @@ export function runningBody(entries: { kind: string; text?: string }[]): string 
   return messages.join('\n\n')
 }
 
+export type WorkerCounts = { total: number; running: number; done: number; failed: number }
+
+/** Counts workers the way a person reads them: how many are still working, finished, failed. */
+export function summarizeWorkers(workers: { state: string }[]): WorkerCounts {
+  const counts: WorkerCounts = { total: workers.length, running: 0, done: 0, failed: 0 }
+  for (const worker of workers) {
+    const state = worker.state.toLowerCase()
+    if (state === 'succeeded' || state === 'completed' || state === 'done') counts.done += 1
+    else if (state === 'failed' || state === 'cancelled' || state === 'canceled' || state === 'abandoned') counts.failed += 1
+    else counts.running += 1
+  }
+  return counts
+}
+
 export type ToolStep = { tool: string; ok: boolean }
 
 export function recentTools(entries: { kind: string; name?: string; state?: string }[]): ToolStep[] {

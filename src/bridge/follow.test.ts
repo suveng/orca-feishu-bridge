@@ -49,6 +49,25 @@ test('a chat without a session is not followed', async () => {
   assert.equal(follower.size, 0)
 })
 
+test('worker state changes are reported and stable state is not repeated', async () => {
+  const reports: string[] = []
+  let counts = { total: 3, running: 3, done: 0, failed: 0 }
+  const follower = new SessionFollower({
+    read: readOf([]),
+    deliver: async () => undefined,
+    readWorkers: async () => counts,
+    deliverWorkers: async (_entry, value) => void reports.push(`${value.running}/${value.total}`),
+    now: () => 0
+  })
+  follower.watch({ key: 'k', sessionId: 's1', baseline: '', target: { chatId: 'c' }, runIds: ['run_1'] })
+  await follower.tick()
+  await follower.tick()
+  assert.deepEqual(reports, ['3/3'])
+  counts = { total: 3, running: 1, done: 2, failed: 0 }
+  await follower.tick()
+  assert.deepEqual(reports, ['3/3', '1/3'])
+})
+
 test('a persisted watch list is picked up again after a restart', async () => {
   const follower = new SessionFollower({
     read: readOf([message('a')]),

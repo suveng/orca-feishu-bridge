@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { BotConfig, InboundMessage } from '../shared/types.ts'
 import {
   answerSinceLastPrompt,
+  summarizeWorkers,
   buildPrompt,
   compactSteps,
   finalAnswer,
@@ -149,6 +150,19 @@ test('only the newest turn counts when a run is picked back up', () => {
   ]
   assert.equal(answerSinceLastPrompt(entries), '第二答')
   assert.equal(answerSinceLastPrompt([{ kind: 'message', role: 'assistant', text: '只有答' }]), '只有答')
+})
+
+test('workers are counted as running, done or failed', () => {
+  assert.deepEqual(
+    summarizeWorkers([
+      { state: 'running' },
+      { state: 'succeeded' },
+      { state: 'failed' },
+      { state: 'queued' }
+    ]),
+    { total: 4, running: 2, done: 1, failed: 1 }
+  )
+  assert.deepEqual(summarizeWorkers([]), { total: 0, running: 0, done: 0, failed: 0 })
 })
 
 test('repeats collapse and failures keep a mark', () => {

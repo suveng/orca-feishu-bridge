@@ -19,7 +19,15 @@ import {
   RUNNING_BODY_MAX_BYTES
 } from '../shared/text.ts'
 import type { Binding, BotConfig, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
-import { finalAnswer, recentTools, turnAnswer, type AttachmentPath, type ToolStep } from './rules.ts'
+import {
+  finalAnswer,
+  recentTools,
+  summarizeWorkers,
+  turnAnswer,
+  type AttachmentPath,
+  type ToolStep,
+  type WorkerCounts
+} from './rules.ts'
 import type { BridgeStore } from './store.ts'
 
 export type TurnSettings = {
@@ -54,7 +62,7 @@ export type TurnRequest = {
   /** Hears every state change of this run, including the ones before it ends. */
   onRunChange?: (run: RunRecord) => void
   /** The answer this turn produced, so the chat can keep watching for later output. */
-  onAnswer?: (text: string, sessionId: string | null) => void
+  onAnswer?: (text: string, sessionId: string | null, runIds: string[]) => void
 }
 
 const MIN_UPDATE_GAP_MS = 1000
@@ -126,12 +134,18 @@ export class TurnRunner {
     })
 
     const streaming = settings.cardStreaming
-    const runningCard = (body: string, progress: string, steps: ToolStep[]): Record<string, unknown> =>
+    const runningCard = (
+      body: string,
+      progress: string,
+      steps: ToolStep[],
+      workerCounts: WorkerCounts | null = workers
+    ): Record<string, unknown> =>
       buildRunCard({
         status: 'running',
         body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
         progress,
         steps,
+        workers: workerCounts ?? undefined,
         runId: id,
         streaming,
         printFrequencyMs: 70
@@ -139,6 +153,10 @@ export class TurnRunner {
 
     let answer = ''
     let steps: ToolStep[] = []
+    let workers: WorkerCounts | null = null
+    const dispatchedRuns = new Set<string>()
+    // Runs that already existed before this message are somebody else's work.
+    const runsBefore = new Set((await this.deps.cli.listRuns().catch(() => [])).map((run) => run.id))
     let sessionId = request.binding?.orcaSessionId ?? null
     let status: CardStatus = 'done'
     let error: string | null = null
@@ -230,7 +248,22 @@ export class TurnRunner {
         else doneReads = 0
       }
 
+      let pollCount = 0
       while (true) {
+        pollCount += 1
+        if (pollCount % 3 === 1) {
+          void this.deps.cli
+            .listRuns()
+            .then(async (runs) => {
+              const fresh = runs.filter((run) => !runsBefore.has(run.id)).slice(0, 3)
+              if (fresh.length === 0) return
+              for (const run of fresh) dispatchedRuns.add(run.id)
+              const all = await Promise.all(fresh.map((run) => this.deps.cli.listWorkers(run.id).catch(() => [])))
+              const flat = all.flat()
+              if (flat.length > 0) workers = summarizeWorkers(flat)
+            })
+            .catch(() => undefined)
+        }
         if (controller.signal.aborted) {
           status = 'stopped'
           break
