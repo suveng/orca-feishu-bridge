@@ -128,6 +128,17 @@ orca plugin install suveng/orca-feishu-bridge
 | `preamble` | `off` | 发给 Orca 时附加多少说明：`off` 只发你的原话；`compact` 加一行卡片格式提示；`full` 额外带工作区和详细规则。这些东西在 Orca 里会显示成你说的话，所以默认不加 |
 | `debugLog` | `false` | 把触发原因等细节写进插件日志 |
 
+## 让飞书会话不打扰 Orca 的标签栏
+
+Orca 没有「无标签的 chat」：`orca agent launch` 一定会开一个标签页，CLI 也没有隐藏或关闭 chat 的开关。但**标签是按工作区布局存的**，所以推荐：
+
+1. 在 Orca 里新建一个目录工作区，比如 `~/orca-feishu`（专门给飞书会话用）；
+2. 面板 →「飞书应用」→ 工作区选它。之后飞书发起的会话标签都在那个工作区里，你切回自己的项目就看不到它们了。
+
+每个飞书会话只对应**一个** Orca chat（私聊/群/话题各自一个），不会每问一句开一个新标签；插件也从不抢焦点（launch 不带 `--focus`）。
+
+真要完全不在 Orca 出现，只能另跑一个 `orca serve` 独立 profile（`--environment` 指过去），代价是那个 runtime 有自己的一套工作区，而且你在桌面端完全看不到会话——一般不值得。
+
 ## 会话模型
 
 会话键（面板「会话」页能看到）：
