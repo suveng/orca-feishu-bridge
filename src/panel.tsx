@@ -711,11 +711,15 @@ function Bots({ data }: { data: Snapshot }) {
       <Collapsible title="高级：关键词、白名单、附加指令" defaultOpen={false}>
         <Stack gap="sm">
           <Input
-            label="关键词"
+            label="群里触发关键词"
             value={current.keywords}
-            placeholder="逗号分隔；群里不带 @ 也回答"
+            placeholder="逗号分隔，例如：日报, 部署, 看一下"
             onChange={(value) => setField('keywords', value)}
           />
+          <Text size="xs" muted>
+            群聊里命中这些词就不需要 @ 机器人；私聊永远不看关键词。前提是飞书应用有「获取群组中所有消息」权限（im:message.group_msg），
+            否则飞书根本不会把没 @ 的群消息推给机器人。
+          </Text>
           <Input
             label="允许的发送者（open_id）"
             value={current.allowSenders}
