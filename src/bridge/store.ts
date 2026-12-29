@@ -215,6 +215,7 @@ function normalizeBinding(raw: Record<string, unknown>): Binding | null {
   return {
     botId: str(raw.botId),
     key,
+    title: nullableStr(raw.title) ?? undefined,
     chatId: str(raw.chatId),
     threadId: nullableStr(raw.threadId) ?? undefined,
     workspaceId: str(raw.workspaceId),

@@ -81,7 +81,8 @@ export class BotRuntime {
   private readonly notices = new Map<string, number>()
   private readonly activeRuns = new Map<string, string>()
   private readonly queues = new Map<string, Promise<void>>()
-  private readonly chatModes = new Map<string, { mode: 'group' | 'topic'; at: number }>()
+  private readonly chatModes = new Map<string, { mode: 'group' | 'topic'; at: number; name: string | null }>()
+  private readonly userNames = new Map<string, { name: string | null; at: number }>()
   private starting: Promise<void> | null = null
 
   constructor(bot: BotConfig, host: BotHost, api: FeishuApi, secret: string) {
@@ -275,12 +276,30 @@ export class BotRuntime {
       const info = await this.api.chatInfo(chatId)
       const mode: 'group' | 'topic' =
         info.chatMode === 'topic' || info.groupMessageType === 'thread' ? 'topic' : 'group'
-      this.chatModes.set(chatId, { mode, at: Date.now() })
+      this.chatModes.set(chatId, { mode, at: Date.now(), name: info.name })
       return mode
     } catch (error) {
       this.host.log('bot', `${this.bot.name}: 读取群类型失败，按普通群处理 ${describeError(error)}`)
       return null
     }
+  }
+
+  /** What the panel calls this conversation: a person for a DM, the group's name for a group. */
+  private async conversationTitle(message: InboundMessage): Promise<string> {
+    const tail = message.chatId.slice(-6)
+    if (message.chatType === 'p2p') {
+      const cached = this.userNames.get(message.senderOpenId)
+      if (cached && Date.now() - cached.at < 60 * 60 * 1000) {
+        return cached.name ?? `私聊 ${tail}`
+      }
+      const name = await this.api.userName(message.senderOpenId).catch(() => null)
+      this.userNames.set(message.senderOpenId, { name, at: Date.now() })
+      return name ?? `私聊 ${tail}`
+    }
+    await this.chatMode(message.chatId)
+    const name = this.chatModes.get(message.chatId)?.name?.trim()
+    if (!name) return `群 ${tail}`
+    return message.threadId ? `${name} · ${message.threadId.slice(-6)}` : name
   }
 
   private async handleRawMessage(raw: unknown): Promise<void> {
@@ -568,6 +587,7 @@ export class BotRuntime {
         .catch(() => undefined)
     }
 
+    const title = await this.conversationTitle(message)
     const attachments = await this.saveAttachments(message)
     const quoted = await this.readQuoted(message)
     const agent = binding?.agent || (await this.host.resolveAgent(this.bot))
@@ -601,6 +621,7 @@ export class BotRuntime {
         target,
         quoted,
         senderName: this.senderNameFor(message),
+        title,
         attachments,
         onRunChange: (run) => this.trackRun(key, run)
       })

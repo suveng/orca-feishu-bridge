@@ -58,6 +58,8 @@ export type Binding = {
   botId: string
   /** `p2p:<chatId>` · `group:<chatId>` · `thread:<chatId>:<threadId>` */
   key: string
+  /** What the panel shows outside: the person's name, the group's name, or the topic. */
+  title?: string
   chatId: string
   threadId?: string
   workspaceId: string

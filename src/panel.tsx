@@ -759,34 +759,56 @@ function Bindings({ data }: { data: Snapshot }) {
   }
   return (
     <Stack gap="xs">
-      {data.bindings.map((binding) => (
-        <Box key={binding.key} border radius="md" padding="sm">
-          <Stack gap="xs">
-            <Text size="sm" weight="medium" truncate>
-              {binding.key}
-            </Text>
-            <Text size="xs" muted truncate>
-              {binding.workspacePath} · {binding.agent} · {binding.turns} 轮
-            </Text>
-            <Text size="xs" muted truncate>
-              {binding.orcaSessionId}
-            </Text>
-            <Row gap="xs" align="center">
-              <RelativeTime at={binding.lastUsedAt} muted />
-              <Button
-                size="sm"
-                variant="ghost"
-                onPress={async () => {
-                  await act(`forget:${binding.key}`, () => plugin.request('binding.forget', { key: binding.key }))
-                  await refresh()
-                }}
-              >
-                忘记
-              </Button>
-            </Row>
-          </Stack>
-        </Box>
-      ))}
+      {data.bindings.map((binding) => {
+        const kind = binding.key.startsWith('p2p:')
+          ? '私聊'
+          : binding.key.startsWith('thread:')
+            ? '话题'
+            : '群聊'
+        const fallback = `${kind} ${binding.chatId.slice(-6)}`
+        return (
+          <Box key={binding.key} border radius="md" padding="sm">
+            <Stack gap="xs">
+              <Row justify="between" align="center" gap="xs">
+                <Text size="sm" weight="medium" truncate>
+                  {binding.title?.trim() || fallback}
+                </Text>
+                <RelativeTime at={binding.lastUsedAt} muted />
+              </Row>
+              <Text size="xs" muted>
+                {kind} · {binding.agent} · {binding.turns} 轮
+              </Text>
+              <Collapsible title="详情" defaultOpen={false}>
+                <Stack gap="xs">
+                  <Text size="xs" muted truncate>
+                    工作区：{binding.workspacePath}
+                  </Text>
+                  <Text size="xs" muted truncate>
+                    Orca 会话：{binding.orcaSessionId}
+                  </Text>
+                  <Text size="xs" muted truncate>
+                    会话键：{binding.key}
+                  </Text>
+                  <Row>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={async () => {
+                        await act(`forget:${binding.key}`, () =>
+                          plugin.request('binding.forget', { key: binding.key })
+                        )
+                        await refresh()
+                      }}
+                    >
+                      忘记这个会话
+                    </Button>
+                  </Row>
+                </Stack>
+              </Collapsible>
+            </Stack>
+          </Box>
+        )
+      })}
     </Stack>
   )
 }

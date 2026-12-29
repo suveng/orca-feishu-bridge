@@ -48,6 +48,8 @@ export type TurnRequest = {
   target: FeishuTarget
   quoted: { sender: string | null; text: string } | null
   senderName: string | null
+  /** Human label for the conversation: a person's name, a group name, or a topic. */
+  title: string
   attachments: AttachmentPath[]
   /** Hears every state change of this run, including the ones before it ends. */
   onRunChange?: (run: RunRecord) => void

@@ -204,6 +204,20 @@ export class FeishuApi {
     }
   }
 
+  /** The person's display name, or null when the app lacks the contact scope. */
+  async userName(openId: string): Promise<string | null> {
+    try {
+      const data = (await this.request(
+        'GET',
+        `/open-apis/contact/v3/users/${encodeURIComponent(openId)}?user_id_type=open_id`
+      )) as { user?: { name?: string } }
+      const name = data?.user?.name?.trim()
+      return name || null
+    } catch {
+      return null
+    }
+  }
+
   async getMessage(messageId: string): Promise<FeishuMessageInfo | null> {
     const data = (await this.request(
       'GET',

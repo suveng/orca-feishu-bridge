@@ -129488,6 +129488,19 @@ var FeishuApi = class {
       groupMessageType: data?.group_message_type ?? null
     };
   }
+  /** The person's display name, or null when the app lacks the contact scope. */
+  async userName(openId) {
+    try {
+      const data = await this.request(
+        "GET",
+        `/open-apis/contact/v3/users/${encodeURIComponent(openId)}?user_id_type=open_id`
+      );
+      const name = data?.user?.name?.trim();
+      return name || null;
+    } catch {
+      return null;
+    }
+  }
   async getMessage(messageId) {
     const data = await this.request(
       "GET",
@@ -130291,6 +130304,7 @@ var BotRuntime = class {
   activeRuns = /* @__PURE__ */ new Map();
   queues = /* @__PURE__ */ new Map();
   chatModes = /* @__PURE__ */ new Map();
+  userNames = /* @__PURE__ */ new Map();
   starting = null;
   constructor(bot, host, api, secret) {
     this.bot = bot;
@@ -130461,12 +130475,29 @@ var BotRuntime = class {
     try {
       const info = await this.api.chatInfo(chatId);
       const mode = info.chatMode === "topic" || info.groupMessageType === "thread" ? "topic" : "group";
-      this.chatModes.set(chatId, { mode, at: Date.now() });
+      this.chatModes.set(chatId, { mode, at: Date.now(), name: info.name });
       return mode;
     } catch (error) {
       this.host.log("bot", `${this.bot.name}: \u8BFB\u53D6\u7FA4\u7C7B\u578B\u5931\u8D25\uFF0C\u6309\u666E\u901A\u7FA4\u5904\u7406 ${describeError(error)}`);
       return null;
     }
+  }
+  /** What the panel calls this conversation: a person for a DM, the group's name for a group. */
+  async conversationTitle(message) {
+    const tail = message.chatId.slice(-6);
+    if (message.chatType === "p2p") {
+      const cached = this.userNames.get(message.senderOpenId);
+      if (cached && Date.now() - cached.at < 60 * 60 * 1e3) {
+        return cached.name ?? `\u79C1\u804A ${tail}`;
+      }
+      const name2 = await this.api.userName(message.senderOpenId).catch(() => null);
+      this.userNames.set(message.senderOpenId, { name: name2, at: Date.now() });
+      return name2 ?? `\u79C1\u804A ${tail}`;
+    }
+    await this.chatMode(message.chatId);
+    const name = this.chatModes.get(message.chatId)?.name?.trim();
+    if (!name) return `\u7FA4 ${tail}`;
+    return message.threadId ? `${name} \xB7 ${message.threadId.slice(-6)}` : name;
   }
   async handleRawMessage(raw) {
     const message = parseInboundMessage(raw, this.bot.id);
@@ -130691,6 +130722,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
         })
       ).catch(() => void 0);
     }
+    const title = await this.conversationTitle(message);
     const attachments = await this.saveAttachments(message);
     const quoted = await this.readQuoted(message);
     const agent = binding?.agent || await this.host.resolveAgent(this.bot);
@@ -130723,6 +130755,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
         target,
         quoted,
         senderName: this.senderNameFor(message),
+        title,
         attachments,
         onRunChange: /* @__PURE__ */ __name((run) => this.trackRun(key, run), "onRunChange")
       });
@@ -131019,6 +131052,7 @@ function normalizeBinding(raw) {
   return {
     botId: str(raw.botId),
     key,
+    title: nullableStr(raw.title) ?? void 0,
     chatId: str(raw.chatId),
     threadId: nullableStr(raw.threadId) ?? void 0,
     workspaceId: str(raw.workspaceId),
@@ -131949,7 +131983,8 @@ var BridgeService = class {
               "im:message.group_at_msg:readonly",
               "im:message:send_as_bot",
               "im:resource",
-              "cardkit:card:write"
+              "cardkit:card:write",
+              "contact:user.base:readonly"
             ]
           },
           events: { items: { tenant: ["im.message.receive_v1"] } },

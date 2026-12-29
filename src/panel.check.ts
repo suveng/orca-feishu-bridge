@@ -54,6 +54,7 @@ const ready: Snapshot = {
     {
       botId: 'b1',
       key: 'thread:oc_1:omt_9',
+      title: '运营&项目沟通 · omt_9',
       chatId: 'oc_1',
       threadId: 'omt_9',
       workspaceId: 'folder:1',
