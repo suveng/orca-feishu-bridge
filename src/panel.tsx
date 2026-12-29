@@ -824,7 +824,10 @@ function Runs({ data }: { data: Snapshot }) {
   }
   return (
     <Stack gap="xs">
-      <Row justify="end">
+      <Row justify="between" align="center">
+        <Text size="xs" muted>
+          每条飞书提问一条记录：状态、工作区、Agent、走的是新会话还是续聊、回复字数。running 的可以停止跟踪。
+        </Text>
         <Button
           size="sm"
           variant="ghost"
@@ -850,7 +853,7 @@ function RunRow({ run }: { run: RunRecord }) {
       <Stack gap="xs">
         <Row justify="between" align="center" gap="xs">
           <Text size="sm" truncate>
-            {run.question.split('\n')[0]}
+            {run.question.split('\n')[0] || '（空消息）'}
           </Text>
           <Badge tone={runTone(run)}>{run.state}</Badge>
         </Row>

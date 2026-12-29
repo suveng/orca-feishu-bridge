@@ -139,6 +139,22 @@ export class BridgeStore {
     return next
   }
 
+  /**
+   * A run only lives in the worker that started it. After a restart its record would sit at
+   * 「running」 forever and offer a stop button for nothing, so settle them at startup.
+   */
+  async settleStaleRuns(reason = '插件重启，这一轮没有收尾'): Promise<number> {
+    let settled = 0
+    const now = Date.now()
+    this.runs = this.runs.map((run) => {
+      if (run.state !== 'queued' && run.state !== 'launching' && run.state !== 'running') return run
+      settled += 1
+      return { ...run, state: 'stopped', endedAt: now, error: reason }
+    })
+    if (settled > 0) await this.write(KEY_RUNS, this.runs)
+    return settled
+  }
+
   async clearRuns(): Promise<void> {
     this.runs = []
     await this.write(KEY_RUNS, this.runs)
@@ -229,6 +245,17 @@ function normalizeBinding(raw: Record<string, unknown>): Binding | null {
   }
 }
 
+/**
+ * Old records kept the whole injected prompt. The ledger should read as the person's question,
+ * so the protocol preamble and「用户在飞书说：」marker are cut away.
+ */
+export function cleanQuestion(text: string): string {
+  const marker = '用户在飞书说：'
+  const index = text.lastIndexOf(marker)
+  const tail = index >= 0 ? text.slice(index + marker.length) : text
+  return tail.trim().slice(0, 200)
+}
+
 function normalizeRun(raw: Record<string, unknown>): RunRecord | null {
   const id = str(raw.id)
   const sessionKey = str(raw.sessionKey)
@@ -241,7 +268,7 @@ function normalizeRun(raw: Record<string, unknown>): RunRecord | null {
     threadId: nullableStr(raw.threadId) ?? undefined,
     messageId: str(raw.messageId),
     sessionKey,
-    question: str(raw.question),
+    question: cleanQuestion(str(raw.question)),
     state: (
       ['queued', 'launching', 'running', 'done', 'error', 'timeout', 'stopped'] as const
     ).includes(state as never)

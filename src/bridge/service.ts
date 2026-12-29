@@ -108,6 +108,8 @@ export class BridgeService implements BotHost {
   async start(): Promise<void> {
     try {
       await this.store.load()
+      const settled = await this.store.settleStaleRuns()
+      if (settled > 0) this.log('bridge', `已把 ${settled} 条重启前未收尾的回合标记为中断`)
       await this.refreshSettings()
       this.orcaVersion = await this.cli.version()
       await pruneAttachments()

@@ -131099,6 +131099,21 @@ var BridgeStore = class {
     await this.write(KEY_RUNS, this.runs);
     return next;
   }
+  /**
+   * A run only lives in the worker that started it. After a restart its record would sit at
+   * 「running」 forever and offer a stop button for nothing, so settle them at startup.
+   */
+  async settleStaleRuns(reason = "\u63D2\u4EF6\u91CD\u542F\uFF0C\u8FD9\u4E00\u8F6E\u6CA1\u6709\u6536\u5C3E") {
+    let settled = 0;
+    const now = Date.now();
+    this.runs = this.runs.map((run) => {
+      if (run.state !== "queued" && run.state !== "launching" && run.state !== "running") return run;
+      settled += 1;
+      return { ...run, state: "stopped", endedAt: now, error: reason };
+    });
+    if (settled > 0) await this.write(KEY_RUNS, this.runs);
+    return settled;
+  }
   async clearRuns() {
     this.runs = [];
     await this.write(KEY_RUNS, this.runs);
@@ -131185,6 +131200,13 @@ function normalizeBinding(raw) {
   };
 }
 __name(normalizeBinding, "normalizeBinding");
+function cleanQuestion(text) {
+  const marker = "\u7528\u6237\u5728\u98DE\u4E66\u8BF4\uFF1A";
+  const index = text.lastIndexOf(marker);
+  const tail = index >= 0 ? text.slice(index + marker.length) : text;
+  return tail.trim().slice(0, 200);
+}
+__name(cleanQuestion, "cleanQuestion");
 function normalizeRun(raw) {
   const id = str(raw.id);
   const sessionKey2 = str(raw.sessionKey);
@@ -131197,7 +131219,7 @@ function normalizeRun(raw) {
     threadId: nullableStr(raw.threadId) ?? void 0,
     messageId: str(raw.messageId),
     sessionKey: sessionKey2,
-    question: str(raw.question),
+    question: cleanQuestion(str(raw.question)),
     state: ["queued", "launching", "running", "done", "error", "timeout", "stopped"].includes(state) ? state : "done",
     startedAt: typeof raw.startedAt === "number" ? raw.startedAt : Date.now(),
     endedAt: typeof raw.endedAt === "number" ? raw.endedAt : void 0,
@@ -131349,7 +131371,7 @@ var TurnRunner = class {
       threadId: request.message.threadId,
       messageId: request.message.messageId,
       sessionKey: request.key,
-      question: request.prompt.slice(0, 2e3),
+      question: request.message.text.trim().slice(0, 200) || (request.attachments.length > 0 ? `\uFF08${request.attachments.length} \u4E2A\u9644\u4EF6\uFF09` : "\uFF08\u7A7A\u6D88\u606F\uFF09"),
       state: "launching",
       startedAt,
       workspaceName: request.workspace.name,
@@ -131712,6 +131734,8 @@ var BridgeService = class {
   async start() {
     try {
       await this.store.load();
+      const settled = await this.store.settleStaleRuns();
+      if (settled > 0) this.log("bridge", `\u5DF2\u628A ${settled} \u6761\u91CD\u542F\u524D\u672A\u6536\u5C3E\u7684\u56DE\u5408\u6807\u8BB0\u4E3A\u4E2D\u65AD`);
       await this.refreshSettings();
       this.orcaVersion = await this.cli.version();
       await pruneAttachments();

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { BridgeStore } from './store.ts'
+import { BridgeStore, cleanQuestion } from './store.ts'
 import type { RunRecord } from '../shared/types.ts'
 
 /** A stand-in host that refuses any storage value that is not plain JSON, as Orca does. */
@@ -52,6 +52,25 @@ test('a run record with optional fields unset is still storable', async () => {
   assert.equal(stored[0]?.id, 'r_1')
   assert.equal('threadId' in (stored[0] ?? {}), false)
   assert.deepEqual(JSON.parse(JSON.stringify(stored)), stored)
+})
+
+test('a stored question loses the injected preamble', () => {
+  const prompt = '[飞书 · Orca 桥接]\n你在和飞书里的用户对话…\n\n用户在飞书说：\n开下 worker'
+  assert.equal(cleanQuestion(prompt), '开下 worker')
+  assert.equal(cleanQuestion('直接的问题'), '直接的问题')
+})
+
+test('a run left running by a restart is settled, not kept as running', async () => {
+  const { orca, data } = fakeOrca()
+  const store = new BridgeStore(orca)
+  await store.load()
+  await store.recordRun(run)
+  await store.recordRun({ ...run, id: 'r_2', state: 'done', endedAt: 2 })
+  assert.equal(await store.settleStaleRuns(), 1)
+  const stored = data.get('runs') as RunRecord[]
+  assert.equal(stored.find((item) => item.id === 'r_1')?.state, 'stopped')
+  assert.equal(stored.find((item) => item.id === 'r_1')?.error, '插件重启，这一轮没有收尾')
+  assert.equal(stored.find((item) => item.id === 'r_2')?.state, 'done')
 })
 
 test('bindings drop unset thread ids the same way', async () => {

@@ -111,7 +111,9 @@ export class TurnRunner {
       threadId: request.message.threadId,
       messageId: request.message.messageId,
       sessionKey: request.key,
-      question: request.prompt.slice(0, 2000),
+      question:
+        request.message.text.trim().slice(0, 200) ||
+        (request.attachments.length > 0 ? `（${request.attachments.length} 个附件）` : '（空消息）'),
       state: 'launching',
       startedAt,
       workspaceName: request.workspace.name,
