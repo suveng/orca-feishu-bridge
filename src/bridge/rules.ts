@@ -117,7 +117,8 @@ export type AttachmentPath = { path: string; name: string; kind: InboundAttachme
 
 export type PreambleMode = 'off' | 'compact' | 'full'
 
-const COMPACT_HINT = '[飞书] 回复会发进飞书卡片：简洁 Markdown，不要用表格，代码用围栏代码块。'
+const COMPACT_HINT =
+  '[飞书] 回复会发进飞书卡片：简洁 Markdown，不要用表格，代码用围栏代码块。想让用户拿到图片或文件时，把本机绝对路径单独写一行（每条回复最多 3 个，会自动作为附件发到飞书）。'
 
 /**
  * What the Orca chat receives. By default it is just the person's words: anything prepended shows
@@ -145,7 +146,7 @@ export function buildPrompt(input: {
       '你在和飞书里的用户对话，回答会原样发进飞书卡片。要求：',
       '- 用简洁的 Markdown；卡片窄，不要用表格，长清单用短项目符号。',
       '- 代码放进围栏代码块，标明语言。',
-      '- 需要用户看图片或文件时，把本机绝对路径单独写一行。',
+      '- 需要用户看图片或文件时，把本机绝对路径单独写一行（最多 3 个，会自动作为附件发到飞书；图片直接显示，其它作为文件）。',
       `- 当前工作区：${input.workspacePath}${input.branch ? `（分支 ${input.branch}）` : ''}`,
       '- 用户看不到工具调用细节，只说结论和必要依据。'
     ]

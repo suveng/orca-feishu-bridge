@@ -5,9 +5,11 @@
  * the turn runs, `agent wait` (after `agent send`) tells us the turn ended, and `agent launch`
  * starts a session for a conversation that has none yet.
  */
+import os from 'node:os'
 import { buildRunCard, runFooter, type CardStatus } from '../feishu/card.ts'
 import { CardSession } from '../feishu/card-session.ts'
 import type { FeishuApi, FeishuTarget } from '../feishu/api.ts'
+import { outboundNote, resolveOutbound, sendOutbound } from './files.ts'
 import type { OrcaCli, OrcaReadResult } from '../orca/cli.ts'
 import {
   byteLength,
@@ -398,6 +400,13 @@ export class TurnRunner {
       }
       if (error) body = `${body}\n\n**出错**：${error}`
 
+      // Files the answer points at, fenced to the workspace and the OS temp dir.
+      const files = await resolveOutbound(answer, [request.workspace.path, os.tmpdir()]).catch((caught: unknown) => {
+        log(`outbound paths failed: ${errorText(caught)}`)
+        return []
+      })
+      if (files.length > 0) note = `${note} ${outboundNote(files.length)}`.trim()
+
       let fileSent = false
       if (byteLength(answer) > ANSWER_FILE_AFTER_BYTES) {
         body = `${clipMiddleBytes(answer, CARD_BODY_MAX_BYTES)}\n\n> 正文较长，完整内容见下面的 \`reply.md\`。`
@@ -428,6 +437,10 @@ export class TurnRunner {
         withNote(finalCard, note),
         `${body.slice(0, 400)}${fileSent ? '（完整内容见 reply.md）' : ''}`
       )
+
+      if (files.length > 0) {
+        await sendOutbound(request.api, request.target, files, (message) => log(message))
+      }
 
       if (sessionId) {
         await this.deps.store.upsertBinding({

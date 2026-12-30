@@ -29,6 +29,7 @@ import {
   type AttachmentPath
 } from './rules.ts'
 import { SessionFollower } from './follow.ts'
+import { outboundNote, resolveOutbound, sendOutbound } from './files.ts'
 import type { BridgeStore } from './store.ts'
 import type { TurnRunner, TurnSettings } from './turn.ts'
 
@@ -111,16 +112,20 @@ export class BotRuntime {
     this.follower = new SessionFollower({
       read: (sessionId) => host.cli.readSession(sessionId, 20),
       deliver: async (entry, text) => {
+        // Files the agent points at in a follow-up belong in this chat too (workspace + temp dir only).
+        const roots = [this.host.store.getBinding(entry.key)?.workspacePath ?? '', os.tmpdir()]
+        const files = await resolveOutbound(text, roots).catch(() => [])
         await this.api
           .sendCard(
             entry.target,
             buildNoticeCard({
               title: 'Orca · 续报',
-              body: clipMiddleBytes(text, CARD_BODY_MAX_BYTES),
+              body: `${clipMiddleBytes(text, CARD_BODY_MAX_BYTES)}${files.length > 0 ? `\n\n<font color='grey'>${outboundNote(files.length)}</font>` : ''}`,
               tone: 'blue'
             })
           )
           .catch(() => undefined)
+        if (files.length > 0) await sendOutbound(this.api, entry.target, files, (message) => host.log('follow', message))
         host.log('follow', `${bot.name}: 续报 ${text.length} 字 → ${entry.key}`)
       },
       idleMs: WATCH_IDLE_MS,
