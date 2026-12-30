@@ -32,6 +32,9 @@ export class BridgeStore {
   private stats: BridgeStats = { turns: 0, errors: 0 }
   private writeChain: Promise<void> = Promise.resolve()
 
+  /** Set by the service so binding changes land in the plugin log. */
+  audit?: (message: string) => void
+
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
   }
@@ -114,11 +117,16 @@ export class BridgeStore {
     const index = this.bindings.findIndex((item) => item.key === binding.key)
     if (index >= 0) this.bindings[index] = binding
     else this.bindings.push(binding)
+    this.audit?.(`binding + ${binding.key} → ${binding.orcaSessionId.slice(0, 8)}（共 ${this.bindings.length} 条）`)
     await this.write(KEY_BINDINGS, this.bindings)
   }
 
   async forgetBinding(key: string): Promise<void> {
+    const before = this.bindings.length
     this.bindings = this.bindings.filter((binding) => binding.key !== key)
+    if (before !== this.bindings.length) {
+      this.audit?.(`binding - ${key}（剩 ${this.bindings.length} 条）`)
+    }
     await this.write(KEY_BINDINGS, this.bindings)
   }
 

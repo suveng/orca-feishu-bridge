@@ -113,3 +113,72 @@ test('a watch can be stopped by key', async () => {
   follower.stop('k')
   assert.equal(follower.size, 0)
 })
+
+test('keeps following while a Run still has running workers, past every limit', async () => {
+  let now = 0
+  const follower = new SessionFollower({
+    read: readOf([]),
+    deliver: async () => undefined,
+    readWorkers: async () => ({ total: 2, running: 1, done: 1, failed: 0 }),
+    deliverWorkers: async () => undefined,
+    now: () => now,
+    idleMs: 1000,
+    maxMs: 2000
+  })
+  follower.watch({ key: 'k', sessionId: 's1', baseline: '', target: { chatId: 'c' }, runIds: ['run_1'] })
+  await follower.tick()
+  now = 60 * 60_000
+  await follower.tick()
+  assert.equal(follower.size, 1)
+})
+
+test('after the last worker stops the lifetime limit counts from that moment', async () => {
+  let now = 0
+  let counts = { total: 2, running: 1, done: 1, failed: 0 }
+  const follower = new SessionFollower({
+    read: readOf([]),
+    deliver: async () => undefined,
+    readWorkers: async () => counts,
+    deliverWorkers: async () => undefined,
+    now: () => now,
+    idleMs: 60 * 60_000,
+    maxMs: 5000
+  })
+  follower.watch({ key: 'k', sessionId: 's1', baseline: '', target: { chatId: 'c' }, runIds: ['run_1'] })
+  now = 60 * 60_000
+  await follower.tick()
+  assert.equal(follower.size, 1)
+
+  counts = { total: 2, running: 0, done: 2, failed: 0 }
+  await follower.tick()
+  now += 4000
+  await follower.tick()
+  assert.equal(follower.size, 1)
+  now += 2000
+  await follower.tick()
+  assert.equal(follower.size, 0)
+})
+
+test('a restored watch with running workers survives the restart', async () => {
+  const follower = new SessionFollower({
+    read: readOf([]),
+    deliver: async () => undefined,
+    now: () => 60 * 60_000,
+    idleMs: 1000,
+    maxMs: 2000
+  })
+  const restored = follower.restore([
+    {
+      key: 'k',
+      sessionId: 's1',
+      baseline: '',
+      lastSent: '',
+      target: { chatId: 'c' },
+      runIds: ['run_1'],
+      lastWorkers: { total: 2, running: 1, done: 1, failed: 0 },
+      startedAt: 0,
+      lastOutputAt: 0
+    }
+  ])
+  assert.equal(restored, 1)
+})

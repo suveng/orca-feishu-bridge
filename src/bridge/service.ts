@@ -95,6 +95,7 @@ export class BridgeService implements BotHost {
   constructor(orca: OrcaWorkerApi) {
     this.orca = orca
     this.store = new BridgeStore(orca)
+    this.store.audit = (message) => this.log('store', message)
     this.cli = new OrcaCli((message) => this.log('cli', message))
     this.turn = new TurnRunner({
       cli: this.cli,

@@ -115,7 +115,7 @@
       {
         "key": "followUpMinutes",
         "title": "续报分钟数",
-        "description": "一轮结束后，Agent 在后台继续产出的内容还要转发到飞书多久；0 = 不转发。",
+        "description": "Worker 还在跑就一直续报，等它们全部结束后再转发 N 分钟；0 = 不转发。",
         "type": "integer",
         "default": 10,
         "minimum": 0,

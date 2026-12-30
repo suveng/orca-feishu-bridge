@@ -273,10 +273,14 @@ export class TurnRunner {
             .then(async (runs) => {
               const fresh = runs.filter((run) => !runsBefore.has(run.id)).slice(0, 3)
               if (fresh.length === 0) return
+              log(`new runs: ${fresh.map((run) => run.id).join(',')}`)
               for (const run of fresh) dispatchedRuns.add(run.id)
               const all = await Promise.all(fresh.map((run) => this.deps.cli.listWorkers(run.id).catch(() => [])))
               const flat = all.flat()
-              if (flat.length > 0) workers = summarizeWorkers(flat)
+              if (flat.length > 0) {
+                workers = summarizeWorkers(flat)
+                log(`workers ${workers.running}/${workers.total} running, ${workers.done} done`)
+              }
             })
             .catch(() => undefined)
         }
@@ -343,7 +347,8 @@ export class TurnRunner {
         const progress = `⏳ 已用 ${formatDuration(Date.now() - startedAt)}${
           readError ? ` · 读取失败：${readError}` : ''
         }`
-        const stepsKey = steps.map((step) => `${step.tool}:${step.ok}`).join(',')
+        const counts = workers as WorkerCounts | null
+        const stepsKey = `${steps.map((step) => `${step.tool}:${step.ok}`).join(',')}|${counts?.running ?? -1}/${counts?.done ?? -1}/${counts?.failed ?? -1}`
         if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
           lastCardBody = answer
           lastCardSteps = stepsKey
@@ -363,6 +368,22 @@ export class TurnRunner {
         steps = recentTools(read.entries)
       } catch (caught) {
         log(`final read failed: ${errorText(caught)}`)
+      }
+
+      // A dispatch that landed just before the turn ended still belongs to it.
+      try {
+        const runs = await this.deps.cli.listRuns()
+        const fresh = runs.filter((run) => !runsBefore.has(run.id)).slice(0, 3)
+        for (const run of fresh) dispatchedRuns.add(run.id)
+        if (fresh.length > 0) {
+          const flat = (await Promise.all(fresh.map((run) => this.deps.cli.listWorkers(run.id).catch(() => [])))).flat()
+          if (flat.length > 0) {
+            workers = summarizeWorkers(flat)
+            log(`workers at end ${workers.running}/${workers.total} running, ${workers.done} done`)
+          }
+        }
+      } catch (caught) {
+        log(`final run discovery failed: ${errorText(caught)}`)
       }
 
       const endedAt = Date.now()
@@ -386,9 +407,14 @@ export class TurnRunner {
         })
       }
 
+      // Hand the answer and the Runs this turn dispatched to the watcher that follows the chat.
+      request.onAnswer?.(answer, sessionId, [...dispatchedRuns])
+
       const finalCard = buildRunCard({
         status,
         body: byteLength(body) > CARD_BODY_MAX_BYTES ? clipMiddleBytes(body, CARD_BODY_MAX_BYTES) : body,
+        steps,
+        workers: workers ?? undefined,
         footer: runFooter({
           workspaceName: request.workspace.name,
           agent: request.agent,
