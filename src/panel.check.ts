@@ -100,6 +100,8 @@ const ready: Snapshot = {
     debugLog: false
   },
   orcaVersion: '1.4.324',
+  pluginVersion: '0.1.0',
+  pluginCommit: 'abc1234',
   focusedWorkspace: { id: 'folder:1', name: 'app', path: '/Users/me/code/app', remote: false },
   register: null
 }

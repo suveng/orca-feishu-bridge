@@ -70,6 +70,15 @@ class Slots {
   }
 }
 
+/**
+ * Filled by `npm run build`: the manifest version plus the commit the bundle was built from. A
+ * Git install keeps the same version for many commits, so the commit is what tells two builds apart.
+ */
+const PLUGIN_BUILD = {
+  version: typeof __PLUGIN_VERSION__ === 'string' ? __PLUGIN_VERSION__ : 'dev',
+  commit: typeof __PLUGIN_COMMIT__ === 'string' ? __PLUGIN_COMMIT__ : 'dev'
+}
+
 export class BridgeService implements BotHost {
   readonly store: BridgeStore
   readonly cli: OrcaCli
@@ -534,6 +543,8 @@ export class BridgeService implements BotHost {
       agents,
       settings: { ...this.settings() },
       orcaVersion: this.orcaVersion,
+      pluginVersion: PLUGIN_BUILD.version,
+      pluginCommit: PLUGIN_BUILD.commit,
       focusedWorkspace,
       register: this.registerUrl
     }

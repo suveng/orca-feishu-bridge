@@ -35,6 +35,8 @@ function fixture(overrides: Partial<Snapshot> = {}): Snapshot {
     runs: [],
     logs: [],
     stats: { turns: 3, errors: 0 },
+    pluginVersion: '0.1.0',
+    pluginCommit: 'abc1234',
     workspaces: [{ id: 'folder:1', name: 'app', path: '/code/app', branch: 'main', kind: 'folder', hostId: 'local' }],
     agents: [{ id: 'pi', name: 'Pi' }],
     settings: {

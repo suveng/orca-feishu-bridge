@@ -132283,6 +132283,10 @@ var Slots = class {
     if (next) next();
   }, "release");
 };
+var PLUGIN_BUILD = {
+  version: true ? "0.1.0" : "dev",
+  commit: true ? "b5c5d04" : "dev"
+};
 var BridgeService = class {
   static {
     __name(this, "BridgeService");
@@ -132697,6 +132701,8 @@ var BridgeService = class {
       agents,
       settings: { ...this.settings() },
       orcaVersion: this.orcaVersion,
+      pluginVersion: PLUGIN_BUILD.version,
+      pluginCommit: PLUGIN_BUILD.commit,
       focusedWorkspace,
       register: this.registerUrl
     };

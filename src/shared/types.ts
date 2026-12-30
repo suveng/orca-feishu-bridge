@@ -155,6 +155,9 @@ export type Snapshot = {
   agents: AgentOption[]
   settings: Record<string, number | string | boolean>
   orcaVersion: string | null
+  /** Version and commit this bundle was built from — a Git install keeps the version for many commits. */
+  pluginVersion: string
+  pluginCommit: string
   /**
    * The Orca workspace the person is looking at, so the panel can point at 「this project」.
    * `remote` is true when it lives on another host; a turn can only run in a local one.
