@@ -132284,8 +132284,8 @@ var Slots = class {
   }, "release");
 };
 var PLUGIN_BUILD = {
-  version: true ? "0.2.0" : "dev",
-  commit: true ? "5cf2804" : "dev"
+  version: true ? "0.2.1" : "dev",
+  commit: true ? "400c10d" : "dev"
 };
 var BridgeService = class {
   static {
