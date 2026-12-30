@@ -180,7 +180,7 @@ npm run build      # esbuild → dist/worker.mjs（提交到仓库，安装方�
 npm test           # orca plugin test .（纯逻辑 + 面板单测）
 npm run check      # orca plugin check .（渲染面板、跑 worker 一次）
 npm run dev        # build + orca plugin dev watch . --check
-npm run update-plugin             # 查 Git 安装的插件要装哪个提交、指纹是多少（退出码 3 = 等你确认）
+npm run update-plugin             # 沿用已有授权就直接装；需要新授权时打印指纹并以退出码 3 停下
 npm run update-plugin -- ap1-xxx  # 用确认过的指纹更新已安装的插件
 ```
 

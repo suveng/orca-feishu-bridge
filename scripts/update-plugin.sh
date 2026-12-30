@@ -122,7 +122,8 @@ status="$(sed -n 1p <<<"$result")"
 
 case "$status" in
   ok)
-    echo "✅ 已经是最新的：$(sed -n 4p <<<"$result")"
+    # install 在没有新指纹时会直接装（授权沿用），所以这条路径也可能真的更新了代码。
+    echo "✅ 已安装 $(sed -n 4p <<<"$result")（$(sed -n 3p <<<"$result")）"
     ;;
   approval)
     echo "这个提交要重新授权：$(sed -n 4p <<<"$result")"
