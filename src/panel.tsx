@@ -494,7 +494,7 @@ function Overview({ data }: { data: Snapshot }) {
       </Callout>
 
       <Text size="xs" muted>
-        插件 v{data.pluginVersion} · {data.pluginCommit} · Orca CLI：{data.orcaVersion ?? '未找到（会话无法启动）'}
+        插件 v{data.pluginVersion} · 构建于 {data.pluginCommit} · Orca CLI：{data.orcaVersion ?? '未找到（会话无法启动）'}
       </Text>
     </Stack>
   )
