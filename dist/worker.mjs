@@ -132285,7 +132285,7 @@ var Slots = class {
 };
 var PLUGIN_BUILD = {
   version: true ? "0.2.0" : "dev",
-  commit: true ? "9253151" : "dev"
+  commit: true ? "5cf2804" : "dev"
 };
 var BridgeService = class {
   static {

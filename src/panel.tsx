@@ -532,25 +532,28 @@ function AppsHeader({ data }: { data: Snapshot }) {
           onPress={() => void startRegister()}
         />
       </Row>
-      <Row gap="xs">
-        <Button size="sm" onPress={() => void save()} disabled={pending === 'save'} icon="check">
-          保存
-        </Button>
-        <Button size="sm" variant="outline" onPress={() => void testConnection()} disabled={pending === 'test'}>
-          测试连接
-        </Button>
-        {current.id ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            tone="danger"
-            onPress={() => void removeBot(current.id as string)}
-            disabled={pending === 'remove'}
-          >
-            删除
+      <Row gap="xs" justify="between" align="center">
+        <Row gap="xs">
+          <Button size="sm" onPress={() => void save()} disabled={pending === 'save'} icon="check">
+            保存
           </Button>
-        ) : null}
-      </Row>
+          <Button size="sm" variant="outline" onPress={() => void testConnection()} disabled={pending === 'test'}>
+            测试连接
+          </Button>
+          {current.id ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              tone="danger"
+              onPress={() => void removeBot(current.id as string)}
+              disabled={pending === 'remove'}
+            >
+              删除
+            </Button>
+          ) : null}
+        </Row>
+        {/* 启用放在顶部：它决定这个应用此刻连不连飞书，和「保存」一起写在最上面最不容易漏。 */}
+        </Row>
     </Stack>
   )
 }
@@ -708,7 +711,6 @@ function Bots({ data }: { data: Snapshot }) {
           setField('sessionScope', value === 'chat' ? 'chat' : value === 'thread' ? 'thread' : 'auto')
         }
       />
-      <Switch label="启用" checked={current.enabled} onChange={(checked) => setField('enabled', checked)} />
       <Collapsible title="高级：关键词、白名单、附加指令" defaultOpen={false}>
         <Stack gap="sm">
           <Input
