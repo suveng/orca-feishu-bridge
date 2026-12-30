@@ -130286,6 +130286,13 @@ function extractAttachments(messageType, rawContent) {
   }
   if (messageType === "post") {
     const out = [];
+    const files = Array.isArray(content.files) ? content.files : [];
+    for (const item of files) {
+      const record = asRecord(item);
+      const key = asString(record?.file_key);
+      if (!record || !key || record.is_folder === true) continue;
+      out.push({ kind: "file", fileKey: key, name: asString(record.file_name) });
+    }
     const rows = Array.isArray(content.content) ? content.content : [];
     for (const row of rows) {
       if (!Array.isArray(row)) continue;
@@ -130293,7 +130300,7 @@ function extractAttachments(messageType, rawContent) {
         const record = asRecord(node);
         if (!record) continue;
         const imageKey = asString(record.image_key);
-        if (imageKey) {
+        if (imageKey && asString(record.tag) !== "media") {
           out.push({ kind: "image", fileKey: imageKey });
           continue;
         }
@@ -132285,7 +132292,7 @@ var Slots = class {
 };
 var PLUGIN_BUILD = {
   version: true ? "0.2.1" : "dev",
-  commit: true ? "400c10d" : "dev"
+  commit: true ? "52f22b5" : "dev"
 };
 var BridgeService = class {
   static {

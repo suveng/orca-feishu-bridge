@@ -125,6 +125,16 @@ export function extractAttachments(messageType: string, rawContent: string | und
     // A rich post can carry more than an `img` node: a file or a video dropped into the composer
     // arrives with its own `file_key`, and dropping it runs the turn without the attachment.
     const out: InboundAttachment[] = []
+    // A caption on a file is a post too, and Feishu keeps those files at the top level of the
+    // body (`files[]`), never in a paragraph: `{"content":[[{"tag":"text"…}]],"files":[…]}``.
+    const files = Array.isArray(content.files) ? (content.files as unknown[]) : []
+    for (const item of files) {
+      const record = asRecord(item)
+      const key = asString(record?.file_key)
+      // A folder has no download; letting it through only logs a failure.
+      if (!record || !key || record.is_folder === true) continue
+      out.push({ kind: 'file', fileKey: key, name: asString(record.file_name) })
+    }
     const rows = Array.isArray(content.content) ? (content.content as unknown[]) : []
     for (const row of rows) {
       if (!Array.isArray(row)) continue
@@ -132,7 +142,7 @@ export function extractAttachments(messageType: string, rawContent: string | und
         const record = asRecord(node)
         if (!record) continue
         const imageKey = asString(record.image_key)
-        if (imageKey) {
+        if (imageKey && asString(record.tag) !== 'media') {
           out.push({ kind: 'image', fileKey: imageKey })
           continue
         }

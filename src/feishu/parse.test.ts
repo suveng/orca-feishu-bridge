@@ -110,6 +110,23 @@ test('collects a file or video dropped into a rich post, next to its text', () =
   assert.equal(extractTextFromContent('post', post), '看下这个\na.csv\n[视频]')
 })
 
+test('collects the files Feishu keeps at the top level of a captioned post', () => {
+  // Feishu encodes「文字 + 文件」as a post whose files live in `files[]`, not in a paragraph.
+  const content = JSON.stringify({
+    title: '',
+    content: [[{ tag: 'text', text: '文件+文字' }]],
+    content_v2: [[{ tag: 'text', text: '文件+文字' }]],
+    files: [
+      { file_key: 'file_v3_abc', file_name: 'default.txt', is_folder: false },
+      { file_key: 'file_v3_dir', file_name: 'logs', is_folder: true }
+    ]
+  })
+  assert.deepEqual(extractAttachments('post', content), [
+    { kind: 'file', fileKey: 'file_v3_abc', name: 'default.txt' }
+  ])
+  assert.equal(extractTextFromContent('post', content), '文件+文字')
+})
+
 test('describes an inbound event without echoing its content', () => {
   const post = event({
     messageType: 'post',

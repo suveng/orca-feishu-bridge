@@ -552,8 +552,9 @@ function AppsHeader({ data }: { data: Snapshot }) {
             </Button>
           ) : null}
         </Row>
-        {/* 启用放在顶部：它决定这个应用此刻连不连飞书，和「保存」一起写在最上面最不容易漏。 */}
-        </Row>
+        {/* 启用放在顶部：它决定这个应用此刻连不连飞书，和「保存」写在一起最不容易漏。 */}
+        <Switch label="启用" checked={current.enabled} onChange={(checked) => setField('enabled', checked)} />
+      </Row>
     </Stack>
   )
 }
