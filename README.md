@@ -187,7 +187,19 @@ npm run update-plugin -- ap1-xxx  # 用确认过的指纹更新已安装的插�
 插件可以两种方式跑：
 
 - **dev 插件**：`npm run dev` 或 `orca plugin dev load .`，改完 `orca plugin reload`/直接 reload，数据在 `plugins-data/local.feishu-bridge`；
-- **Git 安装**：`orca plugin install https://github.com/suveng/orca-feishu-bridge`，装成 `suveng.feishu-bridge`，数据在 `plugins-data/suveng.feishu-bridge`。更新走 `npm run update-plugin`，指纹每次提交都会变，所以脚本不会替你 `--approve`。
+- **Git 安装**：`orca plugin install https://github.com/suveng/orca-feishu-bridge`，装成 `suveng.feishu-bridge`，数据在 `plugins-data/suveng.feishu-bridge`。有仓库副本的机器用 `npm run update-plugin`；只有插件、没有仓库的机器用 `orca plugin update suveng.feishu-bridge`（同样会问指纹时脚本/命令都不替你 `--approve`）。
+
+  更新只对**按 tag 或按分支跟踪**的安装生效：
+
+  ```bash
+  orca plugin update suveng.feishu-bridge    # 从 vX.Y.Z tag 装 → 取最新 tag；分支装 → 取最新提交
+  ```
+
+  `v0.1.0` 时期装的插件被**钉在某个提交**上（当时仓库还没有 tag），这种 pin 不会动、详情页也没有「检查更新」入口，只能重装一次：
+
+  ```bash
+  orca plugin install https://github.com/suveng/orca-feishu-bridge   # 取最新 vX.Y.Z tag，授权沿用
+  ```
 
 两边数据目录不同，切之前把 `storage.json` / `secrets.json.enc` / `panel-state.json` 拷过去，否则就是空白插件。
 
