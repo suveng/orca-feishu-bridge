@@ -16,7 +16,8 @@
     "test": "orca plugin test .",
     "check": "orca plugin check .",
     "validate": "orca plugin validate .",
-    "dev": "npm run build && orca plugin dev watch . --check --json"
+    "dev": "npm run build && orca plugin dev watch . --check --json",
+    "update-plugin": "bash scripts/update-plugin.sh"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.74.0"

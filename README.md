@@ -180,7 +180,16 @@ npm run build      # esbuild → dist/worker.mjs（提交到仓库，安装方�
 npm test           # orca plugin test .（纯逻辑 + 面板单测）
 npm run check      # orca plugin check .（渲染面板、跑 worker 一次）
 npm run dev        # build + orca plugin dev watch . --check
+npm run update-plugin             # 查 Git 安装的插件要装哪个提交、指纹是多少（退出码 3 = 等你确认）
+npm run update-plugin -- ap1-xxx  # 用确认过的指纹更新已安装的插件
 ```
+
+插件可以两种方式跑：
+
+- **dev 插件**：`npm run dev` 或 `orca plugin dev load .`，改完 `orca plugin reload`/直接 reload，数据在 `plugins-data/local.feishu-bridge`；
+- **Git 安装**：`orca plugin install https://github.com/suveng/orca-feishu-bridge`，装成 `suveng.feishu-bridge`，数据在 `plugins-data/suveng.feishu-bridge`。更新走 `npm run update-plugin`，指纹每次提交都会变，所以脚本不会替你 `--approve`。
+
+两边数据目录不同，切之前把 `storage.json` / `secrets.json.enc` / `panel-state.json` 拷过去，否则就是空白插件。
 
 代码结构：
 
