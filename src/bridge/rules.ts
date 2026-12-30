@@ -189,12 +189,17 @@ export function runningBody(entries: { kind: string; text?: string }[]): string 
 export type WorkerCounts = { total: number; running: number; done: number; failed: number }
 
 /** Counts workers the way a person reads them: how many are still working, finished, failed. */
-export function summarizeWorkers(workers: { state: string }[]): WorkerCounts {
+export function summarizeWorkers(workers: { state: string; liveness?: string }[]): WorkerCounts {
   const counts: WorkerCounts = { total: workers.length, running: 0, done: 0, failed: 0 }
   for (const worker of workers) {
     const state = worker.state.toLowerCase()
+    const ended = (worker.liveness ?? '').toLowerCase() === 'exited'
+    // A stopped / cancelled worker keeps its last state while its terminal is already gone; the
+    // liveness field is the fact, the state is only how it was classified on the way out.
     if (state === 'succeeded' || state === 'completed' || state === 'done') counts.done += 1
-    else if (state === 'failed' || state === 'cancelled' || state === 'canceled' || state === 'abandoned') counts.failed += 1
+    else if (state === 'failed' || state === 'cancelled' || state === 'canceled' || state === 'abandoned') {
+      counts.failed += 1
+    } else if (state === 'stopped' || ended) counts.done += 1
     else counts.running += 1
   }
   return counts

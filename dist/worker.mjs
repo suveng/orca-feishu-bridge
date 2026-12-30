@@ -129340,8 +129340,11 @@ function summarizeWorkers(workers) {
   const counts = { total: workers.length, running: 0, done: 0, failed: 0 };
   for (const worker of workers) {
     const state = worker.state.toLowerCase();
+    const ended = (worker.liveness ?? "").toLowerCase() === "exited";
     if (state === "succeeded" || state === "completed" || state === "done") counts.done += 1;
-    else if (state === "failed" || state === "cancelled" || state === "canceled" || state === "abandoned") counts.failed += 1;
+    else if (state === "failed" || state === "cancelled" || state === "canceled" || state === "abandoned") {
+      counts.failed += 1;
+    } else if (state === "stopped" || ended) counts.done += 1;
     else counts.running += 1;
   }
   return counts;
@@ -130446,6 +130449,8 @@ function errorText(error) {
 __name(errorText, "errorText");
 
 // src/bridge/follow.ts
+var ATTRIBUTION_MS = 15e3;
+var MAX_RUNS = 6;
 var SessionFollower = class {
   static {
     __name(this, "SessionFollower");
@@ -130453,6 +130458,9 @@ var SessionFollower = class {
   entries = /* @__PURE__ */ new Map();
   deps;
   ticking = false;
+  ticks = 0;
+  /** Every Run id seen so far; filled on the first read so old Runs are never attributed. */
+  knownRuns = null;
   constructor(deps) {
     this.deps = deps;
   }
@@ -130496,17 +130504,23 @@ var SessionFollower = class {
   maxMs() {
     return typeof this.deps.maxMs === "function" ? this.deps.maxMs() : this.deps.maxMs ?? 30 * 6e4;
   }
-  /** A Run that still has workers running is alive: no idle or lifetime limit applies to it. */
+  hardMaxMs() {
+    if (typeof this.deps.hardMaxMs === "function") return this.deps.hardMaxMs();
+    if (this.deps.hardMaxMs !== void 0) return this.deps.hardMaxMs;
+    return 3 * this.maxMs();
+  }
+  /** A Run that still has workers running is alive: no idle or tail limit applies to it. */
   runningWorkers(entry) {
     return (entry.runIds?.length ?? 0) > 0 && (entry.lastWorkers?.running ?? 0) > 0;
   }
   /** Why this entry is done, or null while it should keep being watched. */
   expired(entry, now) {
-    if (this.runningWorkers(entry)) return null;
-    const idleMs = this.deps.idleMs ?? 4 * 6e4;
-    if (now - entry.lastOutputAt > idleMs) return "idle";
-    if (now - (entry.workersEndedAt ?? entry.startedAt) > this.maxMs()) return "max";
-    return null;
+    if (this.runningWorkers(entry)) {
+      const since = entry.workersChangedAt ?? entry.startedAt;
+      return now - since > this.hardMaxMs() ? "stuck" : null;
+    }
+    const silenceMs = Math.max(this.deps.idleMs ?? 4 * 6e4, this.maxMs());
+    return now - entry.lastOutputAt > silenceMs ? "idle" : null;
   }
   /** Picks a persisted watch list back up after the worker restarted. */
   restore(entries) {
@@ -130514,33 +130528,78 @@ var SessionFollower = class {
     let restored = 0;
     for (const entry of entries) {
       if (!entry?.sessionId || !entry.key) continue;
-      if (this.expired(entry, now)) continue;
-      this.entries.set(entry.key, { ...entry });
+      const copy = { ...entry };
+      if (this.runningWorkers(copy)) copy.workersChangedAt = now;
+      if (this.expired(copy, now)) continue;
+      this.entries.set(copy.key, copy);
       restored += 1;
     }
     return restored;
+  }
+  /**
+   * Picks up a Run the chat started after its turn ended (a finished worker woke the agent, it
+   * dispatched more). Orca fences per-session Run lookup (`run-current --from` refuses a foreign
+   * caller) and `run-list` carries no coordinator, so the only attribution available is activity:
+   * a Run that appears while exactly one watched chat is writing belongs to that chat.
+   */
+  async discoverRuns() {
+    const listRuns = this.deps.listRuns;
+    if (!listRuns) return;
+    const every = Math.max(1, this.deps.runsEveryTicks ?? 5);
+    if (this.knownRuns && this.ticks % every !== 0) return;
+    let ids;
+    try {
+      ids = (await listRuns()).map((run) => run.id).filter((id) => Boolean(id));
+    } catch (error) {
+      this.deps.log?.(`follow run-list failed: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (!this.knownRuns) {
+      this.knownRuns = new Set(ids);
+      this.deps.log?.(`follow runs baseline ${ids.length}`);
+      return;
+    }
+    const fresh = ids.filter((id) => !this.knownRuns?.has(id));
+    for (const id of ids) this.knownRuns.add(id);
+    if (fresh.length === 0) return;
+    const now = this.now();
+    const active = [...this.entries.values()].filter((entry2) => now - entry2.lastOutputAt <= ATTRIBUTION_MS);
+    if (active.length !== 1) {
+      this.deps.log?.(`follow runs ${fresh.join(",")} unattributed (${active.length} active chats)`);
+      return;
+    }
+    const entry = active[0];
+    entry.runIds = [.../* @__PURE__ */ new Set([...entry.runIds ?? [], ...fresh])].slice(-MAX_RUNS);
+    entry.workersChangedAt = now;
+    entry.lastOutputAt = now;
+    this.deps.log?.(`follow ${entry.key} \u7EB3\u5165 ${fresh.join(",")}`);
+    this.deps.onChange?.();
   }
   /** One poll round; the caller owns the timer so the worker controls its cadence. */
   async tick() {
     if (this.ticking || this.entries.size === 0) return;
     this.ticking = true;
     try {
+      this.ticks += 1;
+      await this.discoverRuns();
       const now = this.now();
       for (const entry of [...this.entries.values()]) {
         if (entry.runIds && entry.runIds.length > 0 && this.deps.readWorkers) {
           try {
-            const counts = await this.deps.readWorkers(entry.runIds);
-            if (counts && counts.total > 0) {
-              const before = entry.lastWorkers;
-              const changed = !before || before.running !== counts.running || before.done !== counts.done || before.failed !== counts.failed;
-              if (changed) {
-                entry.lastWorkers = counts;
-                if (counts.running > 0) delete entry.workersEndedAt;
-                else if (entry.workersEndedAt === void 0) entry.workersEndedAt = this.now();
-                entry.lastOutputAt = this.now();
-                await this.deps.deliverWorkers?.(entry, counts);
-                this.deps.onChange?.();
-              }
+            const counts = await this.deps.readWorkers(entry.runIds) ?? {
+              total: entry.lastWorkers?.total ?? 0,
+              running: 0,
+              done: entry.lastWorkers?.done ?? 0,
+              failed: entry.lastWorkers?.failed ?? 0
+            };
+            const before = entry.lastWorkers;
+            const changed = !before || before.running !== counts.running || before.done !== counts.done || before.failed !== counts.failed || before.total !== counts.total;
+            if (changed) {
+              entry.lastWorkers = counts;
+              entry.workersChangedAt = this.now();
+              entry.lastOutputAt = this.now();
+              await this.deps.deliverWorkers?.(entry, counts);
+              this.deps.onChange?.();
             }
           } catch (error) {
             this.deps.log?.(`follow workers failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -130551,6 +130610,11 @@ var SessionFollower = class {
           this.entries.delete(entry.key);
           this.deps.log?.(`follow ${entry.key} expired (${expired})`);
           this.deps.onChange?.();
+          if (expired === "stuck") {
+            await this.deps.giveUp?.(entry, Math.round(this.hardMaxMs() / 6e4)).catch(
+              (error) => this.deps.log?.(`follow give-up card failed: ${error instanceof Error ? error.message : String(error)}`)
+            );
+          }
           continue;
         }
         try {
@@ -130633,12 +130697,25 @@ var BotRuntime = class {
       }, "deliver"),
       idleMs: WATCH_IDLE_MS,
       maxMs: /* @__PURE__ */ __name(() => Math.max(1, host.settings().followUpMinutes) * 6e4, "maxMs"),
+      hardMaxMs: /* @__PURE__ */ __name(() => Math.max(1, host.settings().followUpMinutes) * 3 * 6e4, "hardMaxMs"),
+      listRuns: /* @__PURE__ */ __name(() => host.cli.listRuns(), "listRuns"),
       log: /* @__PURE__ */ __name((message) => host.log("follow", message), "log"),
       readWorkers: /* @__PURE__ */ __name(async (runIds) => {
-        const lists = await Promise.all(runIds.slice(0, 3).map((id) => host.cli.listWorkers(id).catch(() => [])));
+        const lists = await Promise.all(runIds.slice(-3).map((id) => host.cli.listWorkers(id).catch(() => [])));
         const flat = lists.flat();
         return flat.length > 0 ? summarizeWorkers(flat) : null;
       }, "readWorkers"),
+      giveUp: /* @__PURE__ */ __name(async (entry, minutes) => {
+        await this.api.sendCard(
+          entry.target,
+          buildNoticeCard({
+            title: "Orca \xB7 \u505C\u6B62\u7EED\u62A5",
+            body: `Worker \u5DF2\u7ECF ${minutes} \u5206\u949F\u6CA1\u6709\u4EFB\u4F55\u72B6\u6001\u53D8\u5316\uFF0C\u5148\u505C\u6B62\u8DDF\u8E2A\u3002Orca \u91CC\u7684\u56DE\u5408\u4E0D\u53D7\u5F71\u54CD\uFF0C\u7ED3\u679C\u53EF\u4EE5\u5728\u4F1A\u8BDD\u91CC\u770B\u3002`,
+            tone: "grey"
+          })
+        ).catch(() => void 0);
+        host.log("follow", `${bot.name}: Worker \u957F\u65F6\u95F4\u65E0\u53D8\u5316\uFF0C\u505C\u6B62\u7EED\u62A5 \u2192 ${entry.key}`);
+      }, "giveUp"),
       deliverWorkers: /* @__PURE__ */ __name(async (entry, counts) => {
         await this.api.sendCard(
           entry.target,
@@ -131357,7 +131434,7 @@ var KEY_BINDINGS = "bindings";
 var KEY_RUNS = "runs";
 var KEY_STATS = "stats";
 var KEY_FOLLOW = "follow";
-var MAX_RUNS = 60;
+var MAX_RUNS2 = 60;
 var SECRET_PREFIX = "bot.appSecret.";
 var STORAGE_VERSION = 1;
 function isRecord(value) {
@@ -131461,7 +131538,7 @@ var BridgeStore = class {
     return this.runs.map((run) => ({ ...run }));
   }
   async recordRun(run) {
-    this.runs = [run, ...this.runs.filter((item) => item.id !== run.id)].slice(0, MAX_RUNS);
+    this.runs = [run, ...this.runs.filter((item) => item.id !== run.id)].slice(0, MAX_RUNS2);
     await this.write(KEY_RUNS, this.runs);
   }
   async updateRun(id, patch) {

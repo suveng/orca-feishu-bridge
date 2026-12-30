@@ -115,7 +115,7 @@
       {
         "key": "followUpMinutes",
         "title": "续报分钟数",
-        "description": "Worker 还在跑就一直续报，等它们全部结束后再转发 N 分钟；0 = 不转发。",
+        "description": "最后一次活动之后还跟随多久；Worker 在跑时一直跟，只有长时间没有任何变化才收尾；0 = 不转发。",
         "type": "integer",
         "default": 10,
         "minimum": 0,

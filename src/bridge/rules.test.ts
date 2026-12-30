@@ -182,6 +182,19 @@ test('workers are counted as running, done or failed', () => {
   assert.deepEqual(summarizeWorkers([]), { total: 0, running: 0, done: 0, failed: 0 })
 })
 
+test('a stopped or exited worker is not counted as running', () => {
+  assert.deepEqual(
+    summarizeWorkers([
+      { state: 'stopped', liveness: 'exited' },
+      { state: 'running', liveness: 'exited' },
+      { state: 'blocked', liveness: 'live' }
+    ]),
+    { total: 3, running: 1, done: 2, failed: 0 }
+  )
+  // Without a liveness field the state decides, as before.
+  assert.deepEqual(summarizeWorkers([{ state: 'stopped' }]), { total: 1, running: 0, done: 1, failed: 0 })
+})
+
 test('repeats collapse and failures keep a mark', () => {
   const steps = [
     { tool: 'bash', ok: true },

@@ -13,7 +13,7 @@ export type FollowTarget = { chatId: string } | { replyToMessageId: string }
 export type FollowEntry = {
   botId?: string
   key: string
-  /** Orchestration runs this turn dispatched workers into; their state keeps being reported. */
+  /** Orchestration runs this turn dispatched into, plus the ones the chat started afterwards. */
   runIds?: string[]
   lastWorkers?: WorkerCounts
   sessionId: string
@@ -22,8 +22,8 @@ export type FollowEntry = {
   target: FollowTarget
   startedAt: number
   lastOutputAt: number
-  /** When every worker of the followed Runs stopped; the max lifetime is measured from here. */
-  workersEndedAt?: number
+  /** Last time the worker counts moved; a Run that never moves goes stale from here. */
+  workersChangedAt?: number
 }
 
 export type SessionFollowerDeps = {
@@ -36,17 +36,33 @@ export type SessionFollowerDeps = {
   now?: () => number
   /** Dropped after this long without new output. */
   idleMs?: number
-  /** Never followed for longer than this, even while output keeps coming. */
+  /** How long after the last output the follow ends (the width of the tail). */
   maxMs?: number | (() => number)
+  /** Lists every orchestration Run, so a Run the chat starts after the turn is picked up too. */
+  listRuns?: () => Promise<{ id: string }[]>
+  /** Ticks between Run discoveries; 5 by default (one `run-list` every few seconds). */
+  runsEveryTicks?: number
+  /** A Run whose workers never move is dropped after this long. */
+  hardMaxMs?: number | (() => number)
+  /** Told once when a watch is dropped while its workers still claimed to run. */
+  giveUp?: (entry: FollowEntry, minutes: number) => Promise<void>
   log?: (message: string) => void
   /** Called whenever the watch list changes, so the caller can persist it. */
   onChange?: () => void
 }
 
+/** How recent a chat's activity must be for a brand new Run to be attributed to it. */
+const ATTRIBUTION_MS = 15_000
+/** Keep the run list bounded: a long chat can dispatch many Runs. */
+export const MAX_RUNS = 6
+
 export class SessionFollower {
   private readonly entries = new Map<string, FollowEntry>()
   private readonly deps: SessionFollowerDeps
   private ticking = false
+  private ticks = 0
+  /** Every Run id seen so far; filled on the first read so old Runs are never attributed. */
+  private knownRuns: Set<string> | null = null
 
   constructor(deps: SessionFollowerDeps) {
     this.deps = deps
@@ -106,18 +122,27 @@ export class SessionFollower {
     return typeof this.deps.maxMs === 'function' ? this.deps.maxMs() : (this.deps.maxMs ?? 30 * 60_000)
   }
 
-  /** A Run that still has workers running is alive: no idle or lifetime limit applies to it. */
+  private hardMaxMs(): number {
+    if (typeof this.deps.hardMaxMs === 'function') return this.deps.hardMaxMs()
+    if (this.deps.hardMaxMs !== undefined) return this.deps.hardMaxMs
+    return 3 * this.maxMs()
+  }
+
+  /** A Run that still has workers running is alive: no idle or tail limit applies to it. */
   private runningWorkers(entry: FollowEntry): boolean {
     return (entry.runIds?.length ?? 0) > 0 && (entry.lastWorkers?.running ?? 0) > 0
   }
 
   /** Why this entry is done, or null while it should keep being watched. */
-  private expired(entry: FollowEntry, now: number): string | null {
-    if (this.runningWorkers(entry)) return null
-    const idleMs = this.deps.idleMs ?? 4 * 60_000
-    if (now - entry.lastOutputAt > idleMs) return 'idle'
-    if (now - (entry.workersEndedAt ?? entry.startedAt) > this.maxMs()) return 'max'
-    return null
+  private expired(entry: FollowEntry, now: number): 'idle' | 'stuck' | null {
+    if (this.runningWorkers(entry)) {
+      // Workers still claim to run. That is fine as long as the counts move at all: a Run whose
+      // counts never change for a long time is not coming back, and would otherwise be watched forever.
+      const since = entry.workersChangedAt ?? entry.startedAt
+      return now - since > this.hardMaxMs() ? 'stuck' : null
+    }
+    const silenceMs = Math.max(this.deps.idleMs ?? 4 * 60_000, this.maxMs())
+    return now - entry.lastOutputAt > silenceMs ? 'idle' : null
   }
 
   /** Picks a persisted watch list back up after the worker restarted. */
@@ -126,11 +151,54 @@ export class SessionFollower {
     let restored = 0
     for (const entry of entries) {
       if (!entry?.sessionId || !entry.key) continue
-      if (this.expired(entry, now)) continue
-      this.entries.set(entry.key, { ...entry })
+      // A restored watch gets a fresh staleness window: it was alive when it was persisted.
+      const copy = { ...entry }
+      if (this.runningWorkers(copy)) copy.workersChangedAt = now
+      if (this.expired(copy, now)) continue
+      this.entries.set(copy.key, copy)
       restored += 1
     }
     return restored
+  }
+
+  /**
+   * Picks up a Run the chat started after its turn ended (a finished worker woke the agent, it
+   * dispatched more). Orca fences per-session Run lookup (`run-current --from` refuses a foreign
+   * caller) and `run-list` carries no coordinator, so the only attribution available is activity:
+   * a Run that appears while exactly one watched chat is writing belongs to that chat.
+   */
+  private async discoverRuns(): Promise<void> {
+    const listRuns = this.deps.listRuns
+    if (!listRuns) return
+    const every = Math.max(1, this.deps.runsEveryTicks ?? 5)
+    if (this.knownRuns && this.ticks % every !== 0) return
+    let ids: string[]
+    try {
+      ids = (await listRuns()).map((run) => run.id).filter((id): id is string => Boolean(id))
+    } catch (error) {
+      this.deps.log?.(`follow run-list failed: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    if (!this.knownRuns) {
+      this.knownRuns = new Set(ids)
+      this.deps.log?.(`follow runs baseline ${ids.length}`)
+      return
+    }
+    const fresh = ids.filter((id) => !this.knownRuns?.has(id))
+    for (const id of ids) this.knownRuns.add(id)
+    if (fresh.length === 0) return
+    const now = this.now()
+    const active = [...this.entries.values()].filter((entry) => now - entry.lastOutputAt <= ATTRIBUTION_MS)
+    if (active.length !== 1) {
+      this.deps.log?.(`follow runs ${fresh.join(',')} unattributed (${active.length} active chats)`)
+      return
+    }
+    const entry = active[0]
+    entry.runIds = [...new Set([...(entry.runIds ?? []), ...fresh])].slice(-MAX_RUNS)
+    entry.workersChangedAt = now
+    entry.lastOutputAt = now
+    this.deps.log?.(`follow ${entry.key} 纳入 ${fresh.join(',')}`)
+    this.deps.onChange?.()
   }
 
   /** One poll round; the caller owns the timer so the worker controls its cadence. */
@@ -138,29 +206,35 @@ export class SessionFollower {
     if (this.ticking || this.entries.size === 0) return
     this.ticking = true
     try {
+      this.ticks += 1
+      await this.discoverRuns()
       const now = this.now()
       for (const entry of [...this.entries.values()]) {
         // Read the workers first: a Run that is still running outlives every follow limit, and on
         // the first tick after a turn ends the worker counts are not known yet.
         if (entry.runIds && entry.runIds.length > 0 && this.deps.readWorkers) {
           try {
-            const counts = await this.deps.readWorkers(entry.runIds)
-            if (counts && counts.total > 0) {
-              const before = entry.lastWorkers
-              const changed =
-                !before ||
-                before.running !== counts.running ||
-                before.done !== counts.done ||
-                before.failed !== counts.failed
-              if (changed) {
-                entry.lastWorkers = counts
-                // The lifetime limit starts when the last worker stops, not when the turn ended.
-                if (counts.running > 0) delete entry.workersEndedAt
-                else if (entry.workersEndedAt === undefined) entry.workersEndedAt = this.now()
-                entry.lastOutputAt = this.now()
-                await this.deps.deliverWorkers?.(entry, counts)
-                this.deps.onChange?.()
-              }
+            // A Run that cannot be read is gone (deleted, or its environment moved): stop counting
+            // it as running, or the watch would never end.
+            const counts = (await this.deps.readWorkers(entry.runIds)) ?? {
+              total: entry.lastWorkers?.total ?? 0,
+              running: 0,
+              done: entry.lastWorkers?.done ?? 0,
+              failed: entry.lastWorkers?.failed ?? 0
+            }
+            const before = entry.lastWorkers
+            const changed =
+              !before ||
+              before.running !== counts.running ||
+              before.done !== counts.done ||
+              before.failed !== counts.failed ||
+              before.total !== counts.total
+            if (changed) {
+              entry.lastWorkers = counts
+              entry.workersChangedAt = this.now()
+              entry.lastOutputAt = this.now()
+              await this.deps.deliverWorkers?.(entry, counts)
+              this.deps.onChange?.()
             }
           } catch (error) {
             this.deps.log?.(`follow workers failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -171,6 +245,13 @@ export class SessionFollower {
           this.entries.delete(entry.key)
           this.deps.log?.(`follow ${entry.key} expired (${expired})`)
           this.deps.onChange?.()
+          if (expired === 'stuck') {
+            await this.deps
+              .giveUp?.(entry, Math.round(this.hardMaxMs() / 60_000))
+              .catch((error: unknown) =>
+                this.deps.log?.(`follow give-up card failed: ${error instanceof Error ? error.message : String(error)}`)
+              )
+          }
           continue
         }
         try {

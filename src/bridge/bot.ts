@@ -125,11 +125,26 @@ export class BotRuntime {
       },
       idleMs: WATCH_IDLE_MS,
       maxMs: () => Math.max(1, host.settings().followUpMinutes) * 60_000,
+      hardMaxMs: () => Math.max(1, host.settings().followUpMinutes) * 3 * 60_000,
+      listRuns: () => host.cli.listRuns(),
       log: (message) => host.log('follow', message),
       readWorkers: async (runIds) => {
-        const lists = await Promise.all(runIds.slice(0, 3).map((id) => host.cli.listWorkers(id).catch(() => [])))
+        const lists = await Promise.all(runIds.slice(-3).map((id) => host.cli.listWorkers(id).catch(() => [])))
         const flat = lists.flat()
         return flat.length > 0 ? summarizeWorkers(flat) : null
+      },
+      giveUp: async (entry, minutes) => {
+        await this.api
+          .sendCard(
+            entry.target,
+            buildNoticeCard({
+              title: 'Orca · 停止续报',
+              body: `Worker 已经 ${minutes} 分钟没有任何状态变化，先停止跟踪。Orca 里的回合不受影响，结果可以在会话里看。`,
+              tone: 'grey'
+            })
+          )
+          .catch(() => undefined)
+        host.log('follow', `${bot.name}: Worker 长时间无变化，停止续报 → ${entry.key}`)
       },
       deliverWorkers: async (entry, counts) => {
         await this.api
