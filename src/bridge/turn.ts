@@ -22,11 +22,15 @@ import {
 } from '../shared/text.ts'
 import type { Binding, BotConfig, InboundMessage, RunRecord, WorkspaceOption } from '../shared/types.ts'
 import {
+  attachmentTitle,
   finalAnswer,
   recentTools,
+  slowCalls,
   summarizeWorkers,
+  trackTools,
   turnAnswer,
   type AttachmentPath,
+  type ToolCall,
   type ToolStep,
   type WorkerCounts
 } from './rules.ts'
@@ -36,6 +40,8 @@ export type TurnSettings = {
   cardStreaming: boolean
   pollIntervalMs: number
   turnTimeoutSec: number
+  /** A tool call slower than this counts as a slow call; the card lists the 6 slowest. */
+  slowCallMs: number
 }
 
 export type TurnDeps = {
@@ -68,6 +74,8 @@ export type TurnRequest = {
 }
 
 const MIN_UPDATE_GAP_MS = 1000
+/** How often a running card re-renders just to move 已用 / 最近活动, even with no new output. */
+const PROGRESS_REFRESH_MS = 5000
 
 function newRunId(): string {
   return `r_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -121,9 +129,7 @@ export class TurnRunner {
       threadId: request.message.threadId,
       messageId: request.message.messageId,
       sessionKey: request.key,
-      question:
-        request.message.text.trim().slice(0, 200) ||
-        (request.attachments.length > 0 ? `（${request.attachments.length} 个附件）` : '（空消息）'),
+      question: request.message.text.trim().slice(0, 200) || attachmentTitle(request.attachments),
       state: 'launching',
       startedAt,
       workspaceName: request.workspace.name,
@@ -147,6 +153,12 @@ export class TurnRunner {
         body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
         progress,
         steps,
+        tools: {
+          count: steps.length,
+          failed: steps.filter((step) => !step.ok).length,
+          slow: slowCalls(calls, settings.slowCallMs),
+          minMs: settings.slowCallMs
+        },
         workers: workerCounts ?? undefined,
         runId: id,
         streaming,
@@ -155,6 +167,9 @@ export class TurnRunner {
 
     let answer = ''
     let steps: ToolStep[] = []
+    // Durations come from our own polls: `agent read` carries no timing.
+    let calls: ToolCall[] = []
+    let lastActivityAt = startedAt
     let workers: WorkerCounts | null = null
     const dispatchedRuns = new Set<string>()
     // Runs that already existed before this message are somebody else's work.
@@ -257,10 +272,14 @@ export class TurnRunner {
       let readErrorStreak = 0
       const deadline = startedAt + settings.turnTimeoutSec * 1000
 
-      const applyRead = (read: OrcaReadResult): void => {
+      const applyRead = (read: OrcaReadResult, now: number): void => {
         const body = turnAnswer(read.entries, baseline)
         if (body) answer = body
-        steps = recentTools(read.entries)
+        const fresh = recentTools(read.entries, request.prompt)
+        const grew = fresh.length !== steps.length || fresh.some((step, index) => step.running !== steps[index]?.running)
+        if (grew || body) lastActivityAt = now
+        steps = fresh
+        calls = trackTools(calls, steps, now)
         if (read.state === 'working') seenWorking = true
         if (read.state === 'done' && answer) doneReads += 1
         else doneReads = 0
@@ -299,7 +318,7 @@ export class TurnRunner {
         try {
           const read = await this.deps.cli.readSession(sessionId, 40)
           readError = null
-          applyRead(read)
+          applyRead(read, Date.now())
           if (read.state === 'blocked' || read.state === 'waiting') {
             needsInput = true
             break
@@ -346,12 +365,17 @@ export class TurnRunner {
         }
 
         const elapsed = Date.now() - now
-        const progress = `⏳ 已用 ${formatDuration(Date.now() - startedAt)}${
-          readError ? ` · 读取失败：${readError}` : ''
-        }`
+        const idle = Date.now() - lastActivityAt
+        const progress = `⏳ 已用 ${formatDuration(Date.now() - startedAt)} · 最近活动 ${formatDuration(idle)}前${
+          steps.length > 0 ? ` · 本回合 ${steps.length} 步` : ''
+        }${readError ? ` · 读取失败：${readError}` : ''}`
         const counts = workers as WorkerCounts | null
-        const stepsKey = `${steps.map((step) => `${step.tool}:${step.ok}`).join(',')}|${counts?.running ?? -1}/${counts?.done ?? -1}/${counts?.failed ?? -1}`
-        if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
+        const stepsKey = `${steps.map((step) => `${step.tool}:${step.ok}:${step.running ? 1 : 0}`).join(',')}|${counts?.running ?? -1}/${counts?.done ?? -1}/${counts?.failed ?? -1}`
+        // While a turn is running the card also re-renders on a timer: 已用/最近活动 has to move
+        // even when nothing new was said, which is exactly what「还在跑」looks like.
+        const changed = answer !== lastCardBody || stepsKey !== lastCardSteps
+        const due = changed ? Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS : Date.now() - lastUpdateAt >= PROGRESS_REFRESH_MS
+        if (due) {
           lastCardBody = answer
           lastCardSteps = stepsKey
           lastUpdateAt = Date.now()
@@ -367,7 +391,8 @@ export class TurnRunner {
         const read = await this.deps.cli.readSession(sessionId, 100)
         const complete = turnAnswer(read.entries, baseline)
         if (complete.length >= answer.length) answer = complete
-        steps = recentTools(read.entries)
+        steps = recentTools(read.entries, request.prompt)
+        calls = trackTools(calls, steps, Date.now())
       } catch (caught) {
         log(`final read failed: ${errorText(caught)}`)
       }
@@ -423,6 +448,12 @@ export class TurnRunner {
         status,
         body: byteLength(body) > CARD_BODY_MAX_BYTES ? clipMiddleBytes(body, CARD_BODY_MAX_BYTES) : body,
         steps,
+        tools: {
+          count: steps.length,
+          failed: steps.filter((step) => !step.ok).length,
+          slow: slowCalls(calls, settings.slowCallMs),
+          minMs: settings.slowCallMs
+        },
         workers: workers ?? undefined,
         footer: runFooter({
           workspaceName: request.workspace.name,

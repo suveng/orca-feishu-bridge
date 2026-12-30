@@ -309,6 +309,7 @@ export class BridgeService implements BotHost {
       cardStreaming: boolSetting(raw.cardStreaming, true),
       pollIntervalMs: clampNumber(raw.pollIntervalMs, 1500, 800, 6000),
       turnTimeoutSec: clampNumber(raw.turnTimeoutSec, 1800, 60, 7200),
+      slowCallMs: clampNumber(raw.slowCallMs, 3000, 500, 60_000),
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
       notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),

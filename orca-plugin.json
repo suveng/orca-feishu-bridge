@@ -99,6 +99,15 @@
         "default": true
       },
       {
+        "key": "slowCallMs",
+        "title": "慢调用阈值（毫秒）",
+        "description": "执行过程只列本回合耗时超过这个值的工具调用，按耗时排序取前 6 条；默认 3000。",
+        "type": "integer",
+        "default": 3000,
+        "minimum": 500,
+        "maximum": 60000
+      },
+      {
         "key": "notifyNeedsInput",
         "title": "Agent 需要人时提醒",
         "description": "Orca 里 agent 进入 blocked/waiting 时在飞书发一张提醒卡。",

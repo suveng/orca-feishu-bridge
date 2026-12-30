@@ -16,6 +16,12 @@ test('a running card streams and offers a stop button', () => {
       { tool: 'bash', ok: true },
       { tool: 'read', ok: false }
     ],
+    tools: {
+      count: 2,
+      failed: 1,
+      minMs: 3000,
+      slow: [{ tool: 'bash', ok: true, ms: 8000, running: false }]
+    },
     runId: 'r_1',
     streaming: true
   }) as Card
@@ -26,6 +32,30 @@ test('a running card streams and offers a stop button', () => {
   assert.equal(card.body.elements[1]?.tag, 'collapsible_panel')
   assert.equal(card.body.elements.at(-1)?.element_id, 'stop')
   assert.deepEqual(card.body.elements.at(-1)?.behaviors, [{ type: 'callback', value: { action: 'stop', runId: 'r_1' } }])
+})
+
+test('execution panel counts this turn and lists the slow calls', () => {
+  const browser = (slow: { tool: string; ok: boolean; ms: number; running: boolean }[]) => {
+    const card = buildRunCard({
+      status: 'running',
+      progress: '⏳ 已用 20 秒',
+      steps: [{ tool: 'bash', ok: true }],
+      tools: { count: 7, failed: 2, slow, minMs: 3000 },
+      runId: 'r_2',
+      streaming: false
+    }) as Card & { body: { elements: { element_id?: string; header?: { title?: { content?: string } }; elements?: { content?: string }[] }[] } }
+    const panel = card.body.elements.find((element) => element.element_id === 'steps')
+    return panel as { header?: { title?: { content?: string } }; elements?: { content?: string }[] }
+  }
+  const panel = browser([
+    { tool: 'bash', ok: true, ms: 12_000, running: false },
+    { tool: 'grep', ok: false, ms: 4000, running: true }
+  ])
+  assert.equal(panel.header?.title?.content, '**执行过程 · 本回合 7 步 · 2 个失败 · 慢调用 2 条**')
+  assert.equal(panel.elements?.[0]?.content, '1. `bash` · 12 秒\n2. `grep` · 4 秒 · 进行中 ✗')
+  const quiet = browser([])
+  assert.equal(quiet.header?.title?.content, '**执行过程 · 本回合 7 步 · 2 个失败**')
+  assert.equal(quiet.elements?.[0]?.content, '本回合没有超过 3 秒 的调用')
 })
 
 test('a finished card stops streaming and drops the button', () => {

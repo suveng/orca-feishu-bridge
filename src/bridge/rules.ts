@@ -206,12 +206,88 @@ export function summarizeWorkers(workers: { state: string; liveness?: string }[]
   return counts
 }
 
-export type ToolStep = { tool: string; ok: boolean }
+export type ToolStep = { tool: string; ok: boolean; running?: boolean }
 
-export function recentTools(entries: { kind: string; name?: string; state?: string }[]): ToolStep[] {
+/**
+ * The tool calls *this turn* made. `agent read` returns a window of the whole chat, so everything
+ * before this turn's own message belongs to an earlier turn; counting it makes a card say「12 步」
+ * when this turn ran two.
+ */
+export function recentTools(
+  entries: { kind: string; role?: string; text?: string; name?: string; state?: string }[],
+  prompt?: string
+): ToolStep[] {
+  let start = 0
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry.kind !== 'message' || entry.role !== 'user') continue
+    // Our own prompt when we can recognize it: a later user message is a turn that is not this one.
+    if (prompt && entry.text && entry.text.trim() !== prompt.trim()) continue
+    start = index + 1
+    break
+  }
   return entries
+    .slice(start)
     .filter((entry) => entry.kind === 'tool' && entry.name)
-    .map((entry) => ({ tool: entry.name as string, ok: entry.state !== 'failed' }))
+    .map((entry) => ({
+      tool: entry.name as string,
+      ok: entry.state !== 'failed',
+      ...(entry.state === 'running' ? { running: true } : {})
+    }))
+}
+
+/** One tool call with the only timing the bridge can know: the polls that saw it start and end. */
+export type ToolCall = { tool: string; ok: boolean; startedAt: number; endedAt?: number }
+
+/**
+ * Folds a fresh `recentTools` reading into the calls seen so far. The transcript only appends, so
+ * the two lists line up index by index; a tool that is no longer `running` was ended by this poll.
+ */
+export function trackTools(calls: ToolCall[], steps: ToolStep[], now: number): ToolCall[] {
+  const next = calls.slice(0, steps.length)
+  for (const [index, step] of steps.entries()) {
+    const known = next[index]
+    if (known && known.tool === step.tool) {
+      if (known.endedAt === undefined && !step.running) known.endedAt = now
+      known.ok = step.ok
+      continue
+    }
+    // A new call, or the window moved and the list no longer lines up: start counting here.
+    next[index] = { tool: step.tool, ok: step.ok, startedAt: now }
+  }
+  return next
+}
+
+export type SlowCall = { tool: string; ok: boolean; ms: number; running: boolean }
+
+/**
+ * The slowest calls of this turn, longest first. A call still running counts with its time so far:
+ * that is exactly the「已经卡了 20 秒」a person watching the card wants to see.
+ */
+export function slowCalls(calls: ToolCall[], minMs: number, limit = 6, now = Date.now()): SlowCall[] {
+  return calls
+    .map((call) => ({
+      tool: call.tool,
+      ok: call.ok,
+      ms: (call.endedAt ?? now) - call.startedAt,
+      running: call.endedAt === undefined
+    }))
+    .filter((call) => call.ms >= minMs)
+    .sort((left, right) => right.ms - left.ms)
+    .slice(0, limit)
+}
+
+/** What the panel calls an attachment-only message: its file, not「（1 个附件）」. */
+export function attachmentTitle(
+  attachments: { name: string; kind: string }[],
+  declared = attachments.length
+): string {
+  if (attachments.length === 0) return declared > 0 ? `（${declared} 个附件）` : '（空消息）'
+  const icon = (kind: string): string =>
+    kind === 'image' ? '🖼' : kind === 'audio' ? '🎤' : kind === 'media' ? '🎬' : '📎'
+  const first = attachments[0]
+  const more = attachments.length > 1 ? ` 等 ${attachments.length} 个` : ''
+  return `${icon(first.kind)} ${first.name}${more}`
 }
 
 /**

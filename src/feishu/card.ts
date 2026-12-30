@@ -1,6 +1,6 @@
 /** Feishu card 2.0 builders. Pure: every function returns the JSON Feishu expects. */
 import { formatDuration, oneLine, truncate } from '../shared/text.ts'
-import type { ToolStep } from '../bridge/rules.ts'
+import type { SlowCall, ToolStep } from '../bridge/rules.ts'
 import { compactSteps } from '../bridge/rules.ts'
 
 export type CardStatus = 'running' | 'done' | 'error' | 'timeout' | 'stopped'
@@ -18,6 +18,8 @@ export type RunCardInput = {
   printFrequencyMs?: number
   /** Tool calls this turn made, in order. */
   steps?: ToolStep[]
+  /** This turn's tool total, and its slowest calls (slowest first). */
+  tools?: { count: number; failed: number; slow: SlowCall[]; minMs: number }
   /** Dispatched orchestration workers, when the agent started any. */
   workers?: { running: number; done: number; failed: number; total: number }
 }
@@ -51,8 +53,8 @@ export function buildRunCard(input: RunCardInput): Record<string, unknown> {
       content: `<font color='grey'>${escapeMarkdown(`${input.progress}${tools}`)}</font>`
     })
   }
-  if (input.steps && input.steps.length > 0) {
-    elements.push(executionPanel(input.steps, running))
+  if (input.tools && input.tools.count > 0) {
+    elements.push(executionPanel(input.tools, running))
   }
   if (input.workers && input.workers.total > 0) {
     elements.push({
@@ -113,18 +115,29 @@ export function buildRunCard(input: RunCardInput): Record<string, unknown> {
   }
 }
 
-/** A collapsed「执行过程」panel: one numbered line per tool call, failures marked. */
-function executionPanel(steps: ToolStep[], running: boolean): Record<string, unknown> {
-  const failed = steps.filter((step) => !step.ok).length
-  const title = `执行过程 · ${steps.length} 步${failed ? ` · ${failed} 个失败` : ''}`
-  const lines = steps.slice(-40).map((step, index) => {
-    const mark = step.ok ? '' : ' ✗'
-    return `${index + 1}. \`${truncate(step.tool, 40)}\`${mark}`
-  })
+/**
+ * A collapsed「执行过程」panel: this turn's step count, then the slowest calls, longest first.
+ * The count is per turn — a chat's earlier turns are somebody else's steps.
+ */
+function executionPanel(
+  tools: { count: number; failed: number; slow: SlowCall[]; minMs: number },
+  running: boolean
+): Record<string, unknown> {
+  const failed = tools.failed > 0 ? ` · ${tools.failed} 个失败` : ''
+  const slow = tools.slow.length > 0 ? ` · 慢调用 ${tools.slow.length} 条` : ''
+  const title = `执行过程 · 本回合 ${tools.count} 步${failed}${slow}`
+  const lines =
+    tools.slow.length > 0
+      ? tools.slow.map((call, index) => {
+          const mark = call.ok ? '' : ' ✗'
+          const tail = call.running ? ' · 进行中' : ''
+          return `${index + 1}. \`${truncate(call.tool, 40)}\` · ${formatDuration(call.ms)}${tail}${mark}`
+        })
+      : [`本回合没有超过 ${formatDuration(tools.minMs)} 的调用`]
   return {
     tag: 'collapsible_panel',
     element_id: 'steps',
-    expanded: running && steps.length <= 4,
+    expanded: running && tools.slow.length <= 4,
     header: {
       title: { tag: 'markdown', content: `**${title}**` },
       vertical_align: 'center',

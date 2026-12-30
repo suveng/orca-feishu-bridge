@@ -2,6 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { BotConfig, InboundMessage } from '../shared/types.ts'
 import {
   answerSinceLastPrompt,
+  attachmentTitle,
   summarizeWorkers,
   buildPrompt,
   compactSteps,
@@ -10,6 +11,8 @@ import {
   parseCommand,
   recentTools,
   sessionKey,
+  slowCalls,
+  trackTools,
   turnAnswer
 } from './rules.ts'
 
@@ -204,6 +207,62 @@ test('repeats collapse and failures keep a mark', () => {
   ]
   assert.equal(compactSteps(steps), 'bash ×3 ✗ · read')
   assert.deepEqual(recentTools([{ kind: 'tool', name: 'bash', state: 'failed' }]), [{ tool: 'bash', ok: false }])
+})
+
+test('steps are counted per turn, not per chat', () => {
+  // Ten steps in the first ask and two in the second: the second card must not say 12.
+  const entries = [
+    { kind: 'message', role: 'user', text: '消息 1' },
+    ...Array.from({ length: 10 }, () => ({ kind: 'tool', name: 'bash', state: 'completed' })),
+    { kind: 'message', role: 'assistant', text: '好了' },
+    { kind: 'message', role: 'user', text: '消息 2' },
+    { kind: 'tool', name: 'read', state: 'completed' },
+    { kind: 'tool', name: 'bash', state: 'running' }
+  ]
+  assert.equal(recentTools(entries).length, 2)
+  assert.deepEqual(recentTools(entries, '消息 2'), [
+    { tool: 'read', ok: true },
+    { tool: 'bash', ok: true, running: true }
+  ])
+  // A later message from somebody else does not steal this turn's steps.
+  assert.equal(recentTools([...entries, { kind: 'message', role: 'user', text: '消息 3' }], '消息 2').length, 2)
+})
+
+test('slow calls are the longest first, and a running call counts its time so far', () => {
+  let calls = trackTools([], [{ tool: 'bash', ok: true, running: true }], 0)
+  calls = trackTools(calls, [{ tool: 'bash', ok: true }], 8000)
+  calls = trackTools(calls, [{ tool: 'bash', ok: true }, { tool: 'grep', ok: true, running: true }], 9000)
+  calls = trackTools(calls, [{ tool: 'bash', ok: true }, { tool: 'grep', ok: false }], 16_000)
+  calls = trackTools(
+    calls,
+    [{ tool: 'bash', ok: true }, { tool: 'grep', ok: false }, { tool: 'node', ok: true }],
+    16_500
+  )
+  // 16.9 s is when the card would be drawn: the still-running `node` call has only run 0.4 s.
+  assert.deepEqual(slowCalls(calls, 3000, 6, 16_900), [
+    { tool: 'bash', ok: true, ms: 8000, running: false },
+    { tool: 'grep', ok: false, ms: 7000, running: false }
+  ])
+  assert.deepEqual(slowCalls(calls, 7500, 6, 16_900).map((call) => call.tool), ['bash'])
+  // A call still running counts its time so far, so a stuck tool shows up where it hurts.
+  assert.deepEqual(slowCalls(trackTools([], [{ tool: 'bash', ok: true, running: true }], 0), 3000, 6, 5000), [
+    { tool: 'bash', ok: true, ms: 5000, running: true }
+  ])
+  assert.equal(slowCalls(calls, 0, 6, 16_900).length, 3)
+})
+
+test('a message that is only an attachment is titled by its file', () => {
+  assert.equal(attachmentTitle([{ name: 'default.txt', kind: 'file' }]), '📎 default.txt')
+  assert.equal(
+    attachmentTitle([
+      { name: 'a.txt', kind: 'file' },
+      { name: 'b.zip', kind: 'file' }
+    ]),
+    '📎 a.txt 等 2 个'
+  )
+  assert.equal(attachmentTitle([{ name: 'image-1.png', kind: 'image' }]), '🖼 image-1.png')
+  assert.equal(attachmentTitle([], 2), '（2 个附件）')
+  assert.equal(attachmentTitle([]), '（空消息）')
 })
 
 test('a follow-up answer excludes what the session already said', () => {

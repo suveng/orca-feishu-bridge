@@ -129350,10 +129350,53 @@ function summarizeWorkers(workers) {
   return counts;
 }
 __name(summarizeWorkers, "summarizeWorkers");
-function recentTools(entries) {
-  return entries.filter((entry) => entry.kind === "tool" && entry.name).map((entry) => ({ tool: entry.name, ok: entry.state !== "failed" }));
+function recentTools(entries, prompt) {
+  let start = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry.kind !== "message" || entry.role !== "user") continue;
+    if (prompt && entry.text && entry.text.trim() !== prompt.trim()) continue;
+    start = index + 1;
+    break;
+  }
+  return entries.slice(start).filter((entry) => entry.kind === "tool" && entry.name).map((entry) => ({
+    tool: entry.name,
+    ok: entry.state !== "failed",
+    ...entry.state === "running" ? { running: true } : {}
+  }));
 }
 __name(recentTools, "recentTools");
+function trackTools(calls, steps, now) {
+  const next = calls.slice(0, steps.length);
+  for (const [index, step] of steps.entries()) {
+    const known = next[index];
+    if (known && known.tool === step.tool) {
+      if (known.endedAt === void 0 && !step.running) known.endedAt = now;
+      known.ok = step.ok;
+      continue;
+    }
+    next[index] = { tool: step.tool, ok: step.ok, startedAt: now };
+  }
+  return next;
+}
+__name(trackTools, "trackTools");
+function slowCalls(calls, minMs, limit = 6, now = Date.now()) {
+  return calls.map((call) => ({
+    tool: call.tool,
+    ok: call.ok,
+    ms: (call.endedAt ?? now) - call.startedAt,
+    running: call.endedAt === void 0
+  })).filter((call) => call.ms >= minMs).sort((left, right) => right.ms - left.ms).slice(0, limit);
+}
+__name(slowCalls, "slowCalls");
+function attachmentTitle(attachments, declared = attachments.length) {
+  if (attachments.length === 0) return declared > 0 ? `\uFF08${declared} \u4E2A\u9644\u4EF6\uFF09` : "\uFF08\u7A7A\u6D88\u606F\uFF09";
+  const icon = /* @__PURE__ */ __name((kind) => kind === "image" ? "\u{1F5BC}" : kind === "audio" ? "\u{1F3A4}" : kind === "media" ? "\u{1F3AC}" : "\u{1F4CE}", "icon");
+  const first = attachments[0];
+  const more = attachments.length > 1 ? ` \u7B49 ${attachments.length} \u4E2A` : "";
+  return `${icon(first.kind)} ${first.name}${more}`;
+}
+__name(attachmentTitle, "attachmentTitle");
 function compactSteps(steps, limit = 4) {
   const runs = [];
   for (const step of steps) {
@@ -129424,8 +129467,8 @@ function buildRunCard(input) {
       content: `<font color='grey'>${escapeMarkdown(`${input.progress}${tools}`)}</font>`
     });
   }
-  if (input.steps && input.steps.length > 0) {
-    elements.push(executionPanel(input.steps, running));
+  if (input.tools && input.tools.count > 0) {
+    elements.push(executionPanel(input.tools, running));
   }
   if (input.workers && input.workers.total > 0) {
     elements.push({
@@ -129479,17 +129522,19 @@ function buildRunCard(input) {
   };
 }
 __name(buildRunCard, "buildRunCard");
-function executionPanel(steps, running) {
-  const failed = steps.filter((step) => !step.ok).length;
-  const title = `\u6267\u884C\u8FC7\u7A0B \xB7 ${steps.length} \u6B65${failed ? ` \xB7 ${failed} \u4E2A\u5931\u8D25` : ""}`;
-  const lines = steps.slice(-40).map((step, index) => {
-    const mark = step.ok ? "" : " \u2717";
-    return `${index + 1}. \`${truncate(step.tool, 40)}\`${mark}`;
-  });
+function executionPanel(tools, running) {
+  const failed = tools.failed > 0 ? ` \xB7 ${tools.failed} \u4E2A\u5931\u8D25` : "";
+  const slow = tools.slow.length > 0 ? ` \xB7 \u6162\u8C03\u7528 ${tools.slow.length} \u6761` : "";
+  const title = `\u6267\u884C\u8FC7\u7A0B \xB7 \u672C\u56DE\u5408 ${tools.count} \u6B65${failed}${slow}`;
+  const lines = tools.slow.length > 0 ? tools.slow.map((call, index) => {
+    const mark = call.ok ? "" : " \u2717";
+    const tail = call.running ? " \xB7 \u8FDB\u884C\u4E2D" : "";
+    return `${index + 1}. \`${truncate(call.tool, 40)}\` \xB7 ${formatDuration(call.ms)}${tail}${mark}`;
+  }) : [`\u672C\u56DE\u5408\u6CA1\u6709\u8D85\u8FC7 ${formatDuration(tools.minMs)} \u7684\u8C03\u7528`];
   return {
     tag: "collapsible_panel",
     element_id: "steps",
-    expanded: running && steps.length <= 4,
+    expanded: running && tools.slow.length <= 4,
     header: {
       title: { tag: "markdown", content: `**${title}**` },
       vertical_align: "center",
@@ -131834,6 +131879,7 @@ __name(normalizeRun, "normalizeRun");
 // src/bridge/turn.ts
 import os3 from "node:os";
 var MIN_UPDATE_GAP_MS = 1e3;
+var PROGRESS_REFRESH_MS = 5e3;
 function newRunId() {
   return `r_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -131882,7 +131928,7 @@ var TurnRunner = class {
       threadId: request.message.threadId,
       messageId: request.message.messageId,
       sessionKey: request.key,
-      question: request.message.text.trim().slice(0, 200) || (request.attachments.length > 0 ? `\uFF08${request.attachments.length} \u4E2A\u9644\u4EF6\uFF09` : "\uFF08\u7A7A\u6D88\u606F\uFF09"),
+      question: request.message.text.trim().slice(0, 200) || attachmentTitle(request.attachments),
       state: "launching",
       startedAt,
       workspaceName: request.workspace.name,
@@ -131899,6 +131945,12 @@ var TurnRunner = class {
       body: clipMiddleBytes(body, RUNNING_BODY_MAX_BYTES),
       progress,
       steps: steps2,
+      tools: {
+        count: steps2.length,
+        failed: steps2.filter((step) => !step.ok).length,
+        slow: slowCalls(calls, settings.slowCallMs),
+        minMs: settings.slowCallMs
+      },
       workers: workerCounts ?? void 0,
       runId: id,
       streaming,
@@ -131906,6 +131958,8 @@ var TurnRunner = class {
     }), "runningCard");
     let answer = "";
     let steps = [];
+    let calls = [];
+    let lastActivityAt = startedAt;
     let workers = null;
     const dispatchedRuns = /* @__PURE__ */ new Set();
     const runsBefore = new Set((await this.deps.cli.listRuns().catch(() => [])).map((run2) => run2.id));
@@ -131988,10 +132042,14 @@ var TurnRunner = class {
       let readError = null;
       let readErrorStreak = 0;
       const deadline = startedAt + settings.turnTimeoutSec * 1e3;
-      const applyRead = /* @__PURE__ */ __name((read) => {
+      const applyRead = /* @__PURE__ */ __name((read, now) => {
         const body2 = turnAnswer(read.entries, baseline);
         if (body2) answer = body2;
-        steps = recentTools(read.entries);
+        const fresh = recentTools(read.entries, request.prompt);
+        const grew = fresh.length !== steps.length || fresh.some((step, index) => step.running !== steps[index]?.running);
+        if (grew || body2) lastActivityAt = now;
+        steps = fresh;
+        calls = trackTools(calls, steps, now);
         if (read.state === "working") seenWorking = true;
         if (read.state === "done" && answer) doneReads += 1;
         else doneReads = 0;
@@ -132025,7 +132083,7 @@ var TurnRunner = class {
         try {
           const read = await this.deps.cli.readSession(sessionId, 40);
           readError = null;
-          applyRead(read);
+          applyRead(read, Date.now());
           if (read.state === "blocked" || read.state === "waiting") {
             needsInput = true;
             break;
@@ -132066,10 +132124,13 @@ var TurnRunner = class {
           break;
         }
         const elapsed = Date.now() - now;
-        const progress = `\u23F3 \u5DF2\u7528 ${formatDuration(Date.now() - startedAt)}${readError ? ` \xB7 \u8BFB\u53D6\u5931\u8D25\uFF1A${readError}` : ""}`;
+        const idle = Date.now() - lastActivityAt;
+        const progress = `\u23F3 \u5DF2\u7528 ${formatDuration(Date.now() - startedAt)} \xB7 \u6700\u8FD1\u6D3B\u52A8 ${formatDuration(idle)}\u524D${steps.length > 0 ? ` \xB7 \u672C\u56DE\u5408 ${steps.length} \u6B65` : ""}${readError ? ` \xB7 \u8BFB\u53D6\u5931\u8D25\uFF1A${readError}` : ""}`;
         const counts = workers;
-        const stepsKey = `${steps.map((step) => `${step.tool}:${step.ok}`).join(",")}|${counts?.running ?? -1}/${counts?.done ?? -1}/${counts?.failed ?? -1}`;
-        if ((answer !== lastCardBody || stepsKey !== lastCardSteps) && Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS) {
+        const stepsKey = `${steps.map((step) => `${step.tool}:${step.ok}:${step.running ? 1 : 0}`).join(",")}|${counts?.running ?? -1}/${counts?.done ?? -1}/${counts?.failed ?? -1}`;
+        const changed = answer !== lastCardBody || stepsKey !== lastCardSteps;
+        const due = changed ? Date.now() - lastUpdateAt >= MIN_UPDATE_GAP_MS : Date.now() - lastUpdateAt >= PROGRESS_REFRESH_MS;
+        if (due) {
           lastCardBody = answer;
           lastCardSteps = stepsKey;
           lastUpdateAt = Date.now();
@@ -132082,7 +132143,8 @@ var TurnRunner = class {
         const read = await this.deps.cli.readSession(sessionId, 100);
         const complete = turnAnswer(read.entries, baseline);
         if (complete.length >= answer.length) answer = complete;
-        steps = recentTools(read.entries);
+        steps = recentTools(read.entries, request.prompt);
+        calls = trackTools(calls, steps, Date.now());
       } catch (caught) {
         log(`final read failed: ${errorText2(caught)}`);
       }
@@ -132133,6 +132195,12 @@ var TurnRunner = class {
         status,
         body: byteLength(body) > CARD_BODY_MAX_BYTES ? clipMiddleBytes(body, CARD_BODY_MAX_BYTES) : body,
         steps,
+        tools: {
+          count: steps.length,
+          failed: steps.filter((step) => !step.ok).length,
+          slow: slowCalls(calls, settings.slowCallMs),
+          minMs: settings.slowCallMs
+        },
         workers: workers ?? void 0,
         footer: runFooter({
           workspaceName: request.workspace.name,
@@ -132292,7 +132360,7 @@ var Slots = class {
 };
 var PLUGIN_BUILD = {
   version: true ? "0.2.2" : "dev",
-  commit: true ? "6774f6f" : "dev"
+  commit: true ? "6a20228" : "dev"
 };
 var BridgeService = class {
   static {
@@ -132500,6 +132568,7 @@ var BridgeService = class {
       cardStreaming: boolSetting(raw.cardStreaming, true),
       pollIntervalMs: clampNumber(raw.pollIntervalMs, 1500, 800, 6e3),
       turnTimeoutSec: clampNumber(raw.turnTimeoutSec, 1800, 60, 7200),
+      slowCallMs: clampNumber(raw.slowCallMs, 3e3, 500, 6e4),
       maxConcurrent: clampNumber(raw.maxConcurrent, 3, 1, 12),
       debugLog: boolSetting(raw.debugLog, false),
       notifyNeedsInput: boolSetting(raw.notifyNeedsInput, true),
