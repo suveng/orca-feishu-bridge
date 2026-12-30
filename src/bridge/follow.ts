@@ -86,6 +86,8 @@ export class SessionFollower {
     baseline: string
     target: FollowTarget
     runIds?: string[]
+    /** Text already delivered for this baseline, so the first tick cannot repeat it. */
+    lastSent?: string
   }): boolean {
     if (!input.sessionId) return false
     const at = this.now()
@@ -93,7 +95,7 @@ export class SessionFollower {
       key: input.key,
       sessionId: input.sessionId,
       baseline: input.baseline,
-      lastSent: '',
+      lastSent: input.lastSent ?? '',
       runIds: input.runIds ?? [],
       target: input.target,
       startedAt: at,

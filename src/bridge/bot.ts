@@ -9,7 +9,7 @@ import path from 'node:path'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { FeishuApi, FeishuError, type FeishuTarget } from '../feishu/api.ts'
 import { buildHelpCard, buildNoticeCard } from '../feishu/card.ts'
-import { extractTextFromContent, parseInboundMessage } from '../feishu/parse.ts'
+import { describeInboundEvent, extractTextFromContent, parseInboundMessage } from '../feishu/parse.ts'
 import type { OrcaCli } from '../orca/cli.ts'
 import { buildRunCard, runFooter } from '../feishu/card.ts'
 import { CardSession } from '../feishu/card-session.ts'
@@ -110,7 +110,8 @@ export class BotRuntime {
     this.api = api
     this.secret = secret
     this.follower = new SessionFollower({
-      read: (sessionId) => host.cli.readSession(sessionId, 20),
+      // Same window as the turn reads, so a shift in the transcript cannot look like new text.
+      read: (sessionId) => host.cli.readSession(sessionId, 40),
       deliver: async (entry, text) => {
         // Files the agent points at in a follow-up belong in this chat too (workspace + temp dir only).
         const roots = [this.host.store.getBinding(entry.key)?.workspacePath ?? '', os.tmpdir()]
@@ -488,6 +489,13 @@ export class BotRuntime {
 
   private async handleRawMessage(raw: unknown): Promise<void> {
     const message = parseInboundMessage(raw, this.bot.id)
+    if (this.host.settings().debugLog) {
+      // Without this an attachment that never arrived leaves no trace: the turn simply has none.
+      const parsed = message
+        ? `${message.messageType} 文字 ${message.text.length} 字 附件 ${message.attachments.length} 个`
+        : '未解析'
+      this.host.log('bot', `${this.bot.name}: 入站 ${describeInboundEvent(raw)} → ${parsed}`)
+    }
     if (!message) return
     if (this.dedupe(message.messageId)) return
     if (this.shouldDropBacklog(message)) {
@@ -848,7 +856,7 @@ export class BotRuntime {
   ): void {
     const minutes = this.host.settings().followUpMinutes
     if (!sessionId || minutes <= 0) return
-    this.follower.watch({ key, sessionId, baseline, target, runIds })
+    this.follower.watch({ key, sessionId, baseline, target, runIds, lastSent: baseline })
     this.ensureWatchTimer()
   }
 

@@ -218,6 +218,10 @@ test('a follow-up answer excludes what the session already said', () => {
     turnAnswer([...history, { kind: 'message', role: 'user', text: '第二问' }, { kind: 'message', role: 'assistant', text: '第二答' }], baseline),
     '第二答'
   )
-  // A shifted window cannot be subtracted, so the newest message wins.
+  // A shifted window cannot be subtracted, so the newest message wins…
   assert.equal(turnAnswer([{ kind: 'message', role: 'assistant', text: '新答' }], baseline), '新答')
+  // …unless the newest message is already part of what we delivered: the window moved, the chat
+  // did not grow. That is what re-sent a whole answer as 续报 right after the turn card.
+  assert.equal(turnAnswer([{ kind: 'message', role: 'assistant', text: '第一答' }], baseline), '')
+  assert.equal(turnAnswer([{ kind: 'message', role: 'assistant', text: '前一段' }, { kind: 'message', role: 'assistant', text: '第一答' }], baseline), '')
 })

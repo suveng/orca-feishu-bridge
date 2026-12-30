@@ -129376,7 +129376,9 @@ function turnAnswer(entries, baseline) {
   const messages = entries.filter(
     (entry) => entry.kind === "message" && entry.role !== "user" && typeof entry.text === "string"
   );
-  return (messages.at(-1)?.text ?? "").trim();
+  const newest = (messages.at(-1)?.text ?? "").trim();
+  if (newest && baseline.includes(newest)) return "";
+  return newest;
 }
 __name(turnAnswer, "turnAnswer");
 function answerSinceLastPrompt(entries) {
@@ -130208,6 +130210,8 @@ function textOfPostNode(node) {
       return "[\u56FE\u7247]";
     case "media":
       return "[\u89C6\u9891]";
+    case "file":
+      return asString(node.file_name) ?? "[\u6587\u4EF6]";
     case "emotion":
       return "";
     default:
@@ -130289,7 +130293,15 @@ function extractAttachments(messageType, rawContent) {
         const record = asRecord(node);
         if (!record) continue;
         const imageKey = asString(record.image_key);
-        if (asString(record.tag) === "img" && imageKey) out.push({ kind: "image", fileKey: imageKey });
+        if (imageKey) {
+          out.push({ kind: "image", fileKey: imageKey });
+          continue;
+        }
+        const fileKey = asString(record.file_key);
+        if (!fileKey) continue;
+        const tag = asString(record.tag);
+        const kind = tag === "media" ? "media" : tag === "audio" ? "audio" : "file";
+        out.push({ kind, fileKey, name: asString(record.file_name) });
       }
     }
     return out;
@@ -130322,6 +130334,38 @@ function stripMentionKeys(text, mentions) {
   return out.replace(/[ \t]{2,}/g, " ").trim();
 }
 __name(stripMentionKeys, "stripMentionKeys");
+function describeInboundEvent(raw) {
+  const root = asRecord(raw);
+  const event = asRecord(root?.event) ?? root;
+  const message = asRecord(event?.message);
+  const content = parseJson(asString(message?.content));
+  const tags = /* @__PURE__ */ new Set();
+  const keys = /* @__PURE__ */ new Set();
+  const walk = /* @__PURE__ */ __name((value, depth) => {
+    if (depth > 4) return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, depth + 1);
+      return;
+    }
+    const record = asRecord(value);
+    if (!record) return;
+    for (const [key, item] of Object.entries(record)) {
+      keys.add(key);
+      if (key === "tag" && typeof item === "string") tags.add(item);
+      else if (typeof item !== "string") walk(item, depth + 1);
+    }
+  }, "walk");
+  walk(content, 0);
+  const type = asString(message?.message_type) ?? "unknown";
+  const sender = asString(asRecord(event?.sender)?.sender_type) ?? "user";
+  const id = asString(message?.message_id) ?? "";
+  const parts = [`type=${type}`, `sender=${sender}`];
+  if (tags.size > 0) parts.push(`tags=[${[...tags].join(",")}]`);
+  if (keys.size > 0) parts.push(`keys=[${[...keys].join(",")}]`);
+  parts.push(`id=\u2026${id.slice(-6)}`);
+  return parts.join(" ");
+}
+__name(describeInboundEvent, "describeInboundEvent");
 function parseInboundMessage(raw, botId) {
   const root = asRecord(raw);
   if (!root) return null;
@@ -130480,7 +130524,7 @@ var SessionFollower = class {
       key: input.key,
       sessionId: input.sessionId,
       baseline: input.baseline,
-      lastSent: "",
+      lastSent: input.lastSent ?? "",
       runIds: input.runIds ?? [],
       target: input.target,
       startedAt: at,
@@ -130761,7 +130805,8 @@ var BotRuntime = class {
     this.api = api;
     this.secret = secret;
     this.follower = new SessionFollower({
-      read: /* @__PURE__ */ __name((sessionId) => host.cli.readSession(sessionId, 20), "read"),
+      // Same window as the turn reads, so a shift in the transcript cannot look like new text.
+      read: /* @__PURE__ */ __name((sessionId) => host.cli.readSession(sessionId, 40), "read"),
       deliver: /* @__PURE__ */ __name(async (entry, text) => {
         const roots = [this.host.store.getBinding(entry.key)?.workspacePath ?? "", os2.tmpdir()];
         const files = await resolveOutbound(text, roots).catch(() => []);
@@ -131102,6 +131147,10 @@ var BotRuntime = class {
   }
   async handleRawMessage(raw) {
     const message = parseInboundMessage(raw, this.bot.id);
+    if (this.host.settings().debugLog) {
+      const parsed = message ? `${message.messageType} \u6587\u5B57 ${message.text.length} \u5B57 \u9644\u4EF6 ${message.attachments.length} \u4E2A` : "\u672A\u89E3\u6790";
+      this.host.log("bot", `${this.bot.name}: \u5165\u7AD9 ${describeInboundEvent(raw)} \u2192 ${parsed}`);
+    }
     if (!message) return;
     if (this.dedupe(message.messageId)) return;
     if (this.shouldDropBacklog(message)) {
@@ -131389,7 +131438,7 @@ ${sample}` : "Orca \u91CC\u8FD8\u6CA1\u6709\u5DE5\u4F5C\u533A\u3002",
   watchSession(key, sessionId, baseline, target, runIds = []) {
     const minutes = this.host.settings().followUpMinutes;
     if (!sessionId || minutes <= 0) return;
-    this.follower.watch({ key, sessionId, baseline, target, runIds });
+    this.follower.watch({ key, sessionId, baseline, target, runIds, lastSent: baseline });
     this.ensureWatchTimer();
   }
   closeWatcher(key) {

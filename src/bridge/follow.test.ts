@@ -44,6 +44,29 @@ test('stops after the idle window without new output', async () => {
   assert.deepEqual(sent, [])
 })
 
+test('the answer a turn already delivered is not repeated as a follow-up', async () => {
+  let now = 0
+  const sent: string[] = []
+  const answer = '第一段\n\n第二段'
+  // The follow reads a shorter window than the turn did, so the baseline cannot be subtracted.
+  const follower = new SessionFollower({
+    read: readOf([message('第二段')]),
+    deliver: async (_entry, text) => void sent.push(text),
+    now: () => now
+  })
+  follower.watch({
+    key: 'k',
+    sessionId: 's1',
+    baseline: answer,
+    lastSent: answer,
+    target: { chatId: 'c1' }
+  })
+  await follower.tick()
+  now = 4000
+  await follower.tick()
+  assert.deepEqual(sent, [])
+})
+
 test('a chat without a session is not followed', async () => {
   const follower = new SessionFollower({ read: readOf([]), deliver: async () => undefined })
   assert.equal(follower.watch({ key: 'k', sessionId: null, baseline: '', target: { chatId: 'c1' } }), false)

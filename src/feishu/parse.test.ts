@@ -1,5 +1,12 @@
 import { assert, test } from 'orca/testing'
-import { extractAttachments, extractTextFromContent, isBotMentioned, parseInboundMessage, stripMentionKeys } from './parse.ts'
+import {
+  describeInboundEvent,
+  extractAttachments,
+  extractTextFromContent,
+  isBotMentioned,
+  parseInboundMessage,
+  stripMentionKeys
+} from './parse.ts'
 
 const BOT_OPEN_ID = 'ou_bot'
 
@@ -88,6 +95,36 @@ test('collects images and files from a message', () => {
   assert.deepEqual(extractAttachments('post', post), [{ kind: 'image', fileKey: 'img_2' }])
 })
 
+test('collects a file or video dropped into a rich post, next to its text', () => {
+  const post = JSON.stringify({
+    content: [
+      [{ tag: 'text', text: '看下这个' }],
+      [{ tag: 'file', file_key: 'f_9', file_name: 'a.csv' }],
+      [{ tag: 'media', file_key: 'f_10', file_name: 'b.mp4' }]
+    ]
+  })
+  assert.deepEqual(extractAttachments('post', post), [
+    { kind: 'file', fileKey: 'f_9', name: 'a.csv' },
+    { kind: 'media', fileKey: 'f_10', name: 'b.mp4' }
+  ])
+  assert.equal(extractTextFromContent('post', post), '看下这个\na.csv\n[视频]')
+})
+
+test('describes an inbound event without echoing its content', () => {
+  const post = event({
+    messageType: 'post',
+    content: JSON.stringify({
+      content: [[{ tag: 'text', text: '保密的正文' }, { tag: 'file', file_key: 'f_secret' }]]
+    })
+  })
+  const line = describeInboundEvent(post)
+  assert.equal(line.includes('保密的正文'), false)
+  assert.equal(line.includes('f_secret'), false)
+  assert.equal(line.includes('type=post'), true)
+  assert.equal(line.includes('tags=[text,file]'), true)
+  assert.equal(line.includes('file_key'), true)
+})
+
 test('keeps only the text the user typed after mentions', () => {
   assert.equal(
     stripMentionKeys('hey @_user_1 take a look', [{ key: '@_user_1' }]),
@@ -100,4 +137,5 @@ test('survives malformed payloads', () => {
   assert.equal(parseInboundMessage({ event: {} }, 'b1'), null)
   assert.equal(extractTextFromContent('text', '{not json'), '')
   assert.deepEqual(extractAttachments('text', 'nope'), [])
+  assert.equal(describeInboundEvent(null).includes('type=unknown'), true)
 })

@@ -238,7 +238,8 @@ export function compactSteps(steps: ToolStep[], limit = 4): string {
 /**
  * The answer *this* turn produced. `orca agent read` returns a window of the whole transcript, so
  * the text seen before the turn started is subtracted; when the window has shifted (a long
- * conversation), the newest assistant message is the safest answer.
+ * conversation dropped its head), the newest assistant message is the safest answer — unless the
+ * baseline already ends with it, which means the window moved and nothing new was said.
  */
 export function turnAnswer(
   entries: { kind: string; role?: string; text?: string }[],
@@ -251,7 +252,10 @@ export function turnAnswer(
   const messages = entries.filter(
     (entry) => entry.kind === 'message' && entry.role !== 'user' && typeof entry.text === 'string'
   )
-  return (messages.at(-1)?.text ?? '').trim()
+  const newest = (messages.at(-1)?.text ?? '').trim()
+  // The window shifted rather than the chat growing: the answer is already in what we delivered.
+  if (newest && baseline.includes(newest)) return ''
+  return newest
 }
 
 /**

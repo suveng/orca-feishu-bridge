@@ -42,6 +42,8 @@ function textOfPostNode(node: AnyRecord): string {
       return '[图片]'
     case 'media':
       return '[视频]'
+    case 'file':
+      return asString(node.file_name) ?? '[文件]'
     case 'emotion':
       return ''
     default:
@@ -120,6 +122,8 @@ export function extractAttachments(messageType: string, rawContent: string | und
     return key ? [{ kind: 'media', fileKey: key, name: asString(content.file_name) }] : []
   }
   if (messageType === 'post') {
+    // A rich post can carry more than an `img` node: a file or a video dropped into the composer
+    // arrives with its own `file_key`, and dropping it runs the turn without the attachment.
     const out: InboundAttachment[] = []
     const rows = Array.isArray(content.content) ? (content.content as unknown[]) : []
     for (const row of rows) {
@@ -128,7 +132,15 @@ export function extractAttachments(messageType: string, rawContent: string | und
         const record = asRecord(node)
         if (!record) continue
         const imageKey = asString(record.image_key)
-        if (asString(record.tag) === 'img' && imageKey) out.push({ kind: 'image', fileKey: imageKey })
+        if (imageKey) {
+          out.push({ kind: 'image', fileKey: imageKey })
+          continue
+        }
+        const fileKey = asString(record.file_key)
+        if (!fileKey) continue
+        const tag = asString(record.tag)
+        const kind: InboundAttachment['kind'] = tag === 'media' ? 'media' : tag === 'audio' ? 'audio' : 'file'
+        out.push({ kind, fileKey, name: asString(record.file_name) })
       }
     }
     return out
@@ -166,6 +178,42 @@ export function isBotMentioned(mentions: InboundMention[], botOpenId: string | n
   if (mentions.length === 0) return false
   if (!botOpenId) return true
   return mentions.some((mention) => mention.openId === botOpenId)
+}
+
+/**
+ * One line describing an inbound event's shape for the debug log: message type, post node tags and
+ * the object keys it carried. Keys and tags only — never the text or the file/image keys.
+ */
+export function describeInboundEvent(raw: unknown): string {
+  const root = asRecord(raw)
+  const event = asRecord(root?.event) ?? root
+  const message = asRecord(event?.message)
+  const content = parseJson(asString(message?.content))
+  const tags = new Set<string>()
+  const keys = new Set<string>()
+  const walk = (value: unknown, depth: number): void => {
+    if (depth > 4) return
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, depth + 1)
+      return
+    }
+    const record = asRecord(value)
+    if (!record) return
+    for (const [key, item] of Object.entries(record)) {
+      keys.add(key)
+      if (key === 'tag' && typeof item === 'string') tags.add(item)
+      else if (typeof item !== 'string') walk(item, depth + 1)
+    }
+  }
+  walk(content, 0)
+  const type = asString(message?.message_type) ?? 'unknown'
+  const sender = asString(asRecord(event?.sender)?.sender_type) ?? 'user'
+  const id = asString(message?.message_id) ?? ''
+  const parts = [`type=${type}`, `sender=${sender}`]
+  if (tags.size > 0) parts.push(`tags=[${[...tags].join(',')}]`)
+  if (keys.size > 0) parts.push(`keys=[${[...keys].join(',')}]`)
+  parts.push(`id=…${id.slice(-6)}`)
+  return parts.join(' ')
 }
 
 /**
