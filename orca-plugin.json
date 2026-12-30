@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "id": "orca-feishu-bridge",
+  "id": "feishu-bridge",
   "name": "Feishu Agent Bridge",
   "version": "0.1.0",
   "description": "在飞书 / Lark 里直接和 Orca 的 Coding Agent 对话：长连接接入、按私聊/群/话题分会话、流式卡片回复、停止按钮、附件落盘、斜杠指令。",
